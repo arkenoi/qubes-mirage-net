@@ -17,7 +17,8 @@
 # kernel does; the checksums only catch a broken copy. Run again on an
 # existing core-net-u, install updates its kernel, memory and vcpus but keeps
 # its kernelopts (a static --ipv4=..., say) and autostart;
-# LQ_MIRAGE_NET_KERNELOPTS sets kernelopts (default --logs=*:info).
+# LQ_MIRAGE_NET_KERNELOPTS sets kernelopts (default --logs=*:info), and
+# LQ_MIRAGE_NET_NAME=NAME puts --net-name=NAME in them (see below).
 #
 # switch connects the clients only once core-net-u reports a link and an
 # address (liteqube.NetStatus, up to LQ_MIRAGE_NET_WAIT seconds, default
@@ -28,11 +29,16 @@
 # core-net-u, and those an unfinished switch had moved; it leaves alone a
 # qube whose netvm was set to something else since.
 #
-# Connection notifications: core-net-u calls liteqube.SignalWifi (dom0) and
-# liteqube.TorSetAP (core-tor) as core-net does; install writes the qrexec
-# policy for them, /etc/qubes/policy.d/30-lq-mirage-net.policy. While
-# switched, core-tor's liteqube.WifiRequestAP to core-net goes to core-net-u
-# (30-lq-mirage-net-switched.policy, removed by rollback).
+# Connection notifications: core-net-u calls liteqube.SignalWifi (dom0) as
+# core-net does, and liteqube.TorSetAP+NAME (core-tor) only with a network
+# name: core-tor deletes Tor's state (its guards) when NAME differs from the
+# name it has stored, so give that one, LQ_MIRAGE_NET_NAME=$(qvm-run -u root
+# --pass-io core-tor 'cat /rw/config/tor/ap'); liteqube's wired core-net
+# stores its interface, such as eth0. install writes the qrexec policy for
+# them, /etc/qubes/policy.d/30-lq-mirage-net.policy. While switched,
+# core-tor's liteqube.WifiRequestAP to core-net goes to core-net-u
+# (30-lq-mirage-net-switched.policy, removed by rollback). The Tor qube is
+# LQ_MIRAGE_NET_TOR (default core-tor), for install and switch alike.
 #
 # core-net-u is an HVM (PCI passthrough needs one): its stubdomain's QEMU
 # boots hvmboot's vmlinuz with the unikernel as the initramfs, both read
@@ -65,6 +71,8 @@ POLICY=${POLICY_DIR}/30-lq-mirage-net.policy
 REDIRECT=${POLICY_DIR}/30-lq-mirage-net-switched.policy
 # The qube that gets liteqube.TorSetAP (core-net-u's --tor-qube must match).
 TOR=${LQ_MIRAGE_NET_TOR:-core-tor}
+# The network's name for --net-name, if install is to set it.
+NAME=${LQ_MIRAGE_NET_NAME:-}
 SUPPORTED_IDS="8086:15f2 8086:15f3 8086:3100 8086:15f8 8086:15f7 8086:3101 8086:5502 8086:3102 8086:5503 8086:0d9f 8086:125b 8086:125c 8086:125d 8086:125e 8086:125f 8086:15fd"
 
 die() { echo "lq-mirage-net: $*" >&2; exit 1; }
@@ -72,14 +80,36 @@ die() { echo "lq-mirage-net: $*" >&2; exit 1; }
 run() { echo "+ $*" || true; "$@"; }
 # Text that came from a qube, without terminal control sequences.
 printable() { tr -cd '[:print:]\n'; }
-is_qube_name() { [[ "$1" =~ ^[A-Za-z][A-Za-z0-9_.-]{0,30}$ ]]; }
+# LC_ALL=C: in another locale [A-Za-z] can match letters such as é
+is_qube_name() { local LC_ALL=C; [[ "$1" =~ ^[A-Za-z][A-Za-z0-9_.-]{0,30}$ ]]; }
 for q in "${VM}" "${OLD}" "${TOR}"; do is_qube_name "${q}" || die "${q}: not a qube name"; done
+# as the unikernel takes --net-name
+is_net_name() { local LC_ALL=C; [[ "$1" =~ ^[A-Za-z0-9_.-]{1,31}$ ]]; }
+[ -z "${NAME}" ] || is_net_name "${NAME}" || die "LQ_MIRAGE_NET_NAME ${NAME}: 1 to 31 of A-Z a-z 0-9 _ - ."
+
+# Kernel options $1 with --net-name=$2 in place of any --net-name they had.
+with_net_name() {
+    local -a w; local o out="" skip=""
+    read -ra w <<< "$1"
+    for o in "${w[@]}"; do
+        if [ -n "${skip}" ]; then skip=""; continue; fi
+        case "${o}" in
+            --net-name) skip=1 ;;
+            --net-name=*) ;;
+            *) out="${out:+${out} }${o}" ;;
+        esac
+    done
+    echo "${out:+${out} }--net-name=$2"
+}
 
 # A qrexec policy file from stdin: shown, checked, put in place. A policy
 # file that does not parse makes dom0 deny every qrexec call, so it is
 # checked with qubes-policy-lint (in R4.2 and R4.3) and then renamed into
 # place: no half-written file is ever read. 1 (nothing changed) on failure.
 write_policy() {
+    # at the end of a pipeline, in a subshell of its own: a dead terminal
+    # or "| tee" must not kill it halfway (and leave its temp file)
+    trap '' PIPE
     local file=$1 tmp; tmp=$(mktemp)
     cat > "${tmp}"
     echo "qrexec policy ${file}:"; sed 's/^/  /' "${tmp}"
@@ -216,6 +246,20 @@ cmd_check() {
     local f; for f in "${POLICY}" "${REDIRECT}"; do
         if [ -e "${f}" ]; then echo "== ${f}:"; grep -v '^#' "${f}" | sed 's/^/  /'; else echo "== ${f}: none"; fi
     done
+    warn_redirect
+}
+
+# Switched (VM autostarts, or runs while OLD does not) but without the
+# redirect: a failed policy write in switch, or a file removed by hand.
+warn_redirect() {
+    [ ! -e "${REDIRECT}" ] || return 0
+    qvm-check --quiet "${VM}" 2>/dev/null || return 0
+    if [ "$(qvm-prefs "${VM}" autostart 2>/dev/null)" = True ] \
+        || { qvm-check --quiet --running "${VM}" 2>/dev/null && ! qvm-check --quiet --running "${OLD}" 2>/dev/null; }; then
+        echo "warning: ${VM} stands in for ${OLD}, but ${REDIRECT} is missing:" \
+             "${TOR}'s liteqube.WifiRequestAP at its boot would try to start ${OLD}." \
+             "rollback, then switch, writes it; its one rule: liteqube.WifiRequestAP * ${TOR} ${OLD} allow target=${VM}" >&2
+    fi
 }
 
 cmd_install() {
@@ -244,6 +288,7 @@ cmd_install() {
     rm -rf "${tmp}"; trap - EXIT
 
     if ! qvm-check --quiet "${VM}" 2>/dev/null; then
+        [ -z "${NAME}" ] || KOPTS=$(with_net_name "${KOPTS}" "${NAME}")
         run qvm-create --class StandaloneVM --label "${LABEL}" \
             --property virt_mode=hvm --property kernel="${KERNEL}" \
             --property kernelopts="${KOPTS}" \
@@ -256,6 +301,7 @@ cmd_install() {
         # stubdomain boots no kernel without them)
         local cur; cur=$(qvm-prefs "${VM}" kernelopts 2>/dev/null || true)
         [ -n "${LQ_MIRAGE_NET_KERNELOPTS:+set}" ] || [ -z "${cur}" ] || KOPTS=${cur}
+        [ -z "${NAME}" ] || KOPTS=$(with_net_name "${KOPTS}" "${NAME}")
         run qvm-prefs --quiet --set "${VM}" kernel "${KERNEL}"
         # "--": qvm-prefs takes a value that starts with "--" and has no
         # space for an option of its own, and refuses it
@@ -278,9 +324,16 @@ cmd_install() {
         if qvm-check --quiet "${TOR}" 2>/dev/null; then
             echo "liteqube.TorSetAP  *  ${VM}  ${TOR}  allow autostart=no"
         fi
+        # @anyvm does not match dom0
+        echo "liteqube.TorSetAP  *  ${VM}  @adminvm  deny notify=no"
         echo "liteqube.TorSetAP  *  ${VM}  @anyvm  deny notify=no"
     } | write_policy "${POLICY}" || echo "no notifications: ${POLICY} not written" >&2
     echo "installed ${KDIR}; qube ${VM} (HVM, ${MEM} MB, kernelopts '${KOPTS}')"
+    case " ${KOPTS} " in
+        *" --net-name"*) ;;
+        *) echo "no --net-name: ${VM} sends ${TOR} no liteqube.TorSetAP, and Tor keeps its state as it is" \
+                "(LQ_MIRAGE_NET_NAME=the name in ${TOR}'s /rw/config/tor/ap sends it)" ;;
+    esac
     echo "next: $0 switch"
 }
 
@@ -391,6 +444,7 @@ rollback_after() {
 }
 
 cmd_status() {
+    warn_redirect
     if ! qvm-check --quiet --running "${VM}" 2>/dev/null; then echo "${VM} is not running"; return 0; fi
     qvm-run --no-autostart --pass-io --no-gui --service "${VM}" liteqube.NetStatus < /dev/null | printable; echo
 }

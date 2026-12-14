@@ -37,6 +37,6 @@ while IFS= read -r l; do
     *) echo "FAIL ${l#*TEST notify FAIL }"; fail=1 ;;
   esac
 done < <(grep -a -E 'TEST notify (ok|FAIL) ' console.log)
-[ "$n" -eq 13 ] || { echo "FAIL $n scenario results, want 13"; fail=1; }
+[ "$n" -eq 17 ] || { echo "FAIL $n scenario results, want 17"; fail=1; }
 grep -q -E 'Fatal error|exception|Solo5: abort' console.log && { echo "FAIL exception/abort in console"; fail=1; }
 exit $fail

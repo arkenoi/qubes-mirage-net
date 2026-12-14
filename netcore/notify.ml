@@ -3,9 +3,12 @@
    liteqube.WifiMonitor, liteqube.WifiRequestAP). dom0's liteqube.SignalWifi
    gets ST-0 and AP- (no network) when the link goes down, ST-30 while
    there is a link but no lease, and AP-<name> then ST-100 once a lease (or
-   a static address) is held; the Tor qube's liteqube.TorSetAP gets <name>
-   then, so that Tor keeps its guards per network. If the uplink cannot be
-   brought up, dom0's liteqube.Error gets the reason.
+   a static address) is held. Only if a name is given (--net-name) does the
+   Tor qube's liteqube.TorSetAP get <name> then: liteqube's core-tor stops
+   Tor and deletes its state (guards, cached directory) when the name
+   differs from the one it has stored (/rw/config/tor/ap). It was meant to
+   keep a copy per name, but liteqube never saves one. If the uplink cannot
+   be brought up, dom0's liteqube.Error gets the reason.
 
    A state goes out once it has held [debounce], so a link glitch, or a
    lease confirmed at once after the link comes back, sends nothing; in the
@@ -13,8 +16,12 @@
    popup. Each state sent costs a token: [burst] of them, one more every
    [refill]; with none left, the latest state waits for one. So a flapping
    cable or a hostile DHCP server cannot turn into a flood of qrexec calls
-   and popups in dom0. A service whose qrexec policy refuses us is not
-   called again: dom0 shows a popup for every refused call.
+   and popups in dom0. A dom0 service whose qrexec policy refuses us is not
+   called again: dom0 shows a popup for a refusal under a plain deny (or no
+   rule at all). A refused TorSetAP is only logged: under the policy
+   lq-mirage-net.sh installs, the Tor qube refuses without a popup while it
+   is not running (allow autostart=no), and asks itself once it runs
+   (liteqube.WifiRequestAP).
 
    New for qubes-mirage-net. *)
 
@@ -35,8 +42,8 @@ type result = [ `Ok | `Denied | `Error of string ]
 
 (* Times in nanoseconds. *)
 type config = {
-  name : string;  (** the network, in AP-<name> and TorSetAP+<name> *)
-  tor : string option;  (** the qube that gets liteqube.TorSetAP *)
+  name : string;  (** the network, in AP-<name> (and TorSetAP+<name>) *)
+  tor : string option;  (** the qube that gets liteqube.TorSetAP+<name>; None: no TorSetAP *)
   debounce : int64;  (** a state must hold this long before it is sent *)
   boot_grace : int64;  (** from start, while only "connected" is sent *)
   burst : int;  (** states sent back to back at most *)
@@ -50,7 +57,7 @@ let sec n = Int64.mul (Int64.of_int n) 1_000_000_000L
 let default_config =
   {
     name = "Ethernet";
-    tor = Some "core-tor";
+    tor = None;
     debounce = sec 3;
     boot_grace = sec 15;
     burst = 4;
@@ -105,8 +112,9 @@ type t = {
   mutable credit_at : int64;
   mutable signal_ok : bool;
   mutable error_ok : bool;
-  mutable tor_ok : bool;
-  mutable last_ap : int64 option;
+  mutable tor_refused : int;
+  mutable ap_wanted : bool;  (* a liteqube.WifiRequestAP waits for its answer *)
+  mutable last_ap : int64 option;  (* when one was answered last *)
   mutable calls : int;
   mutable failures : int;
 }
@@ -126,26 +134,36 @@ let call t ~vm ~service ~on_denied =
   in
   (match r with
    | `Ok -> ()
-   | `Denied ->
-       Log.warn (fun m -> m "%s refused %s (no qrexec policy for this qube?): not calling it again" vm service);
-       on_denied ()
+   | `Denied -> on_denied ()
    | `Error e ->
        t.failures <- t.failures + 1;
        Log.warn (fun m -> m "%s %s: %s" vm service e));
   Lwt.return_unit
 
+(* A dom0 service that refused us: not called again (see the top). *)
+let dom0_refused service off () =
+  Log.warn (fun m -> m "dom0 refused %s (no qrexec policy for this qube?): not calling it again" service);
+  off ()
+
 let signal t code =
   if not t.signal_ok then Lwt.return_unit
-  else call t ~vm:"dom0" ~service:("liteqube.SignalWifi+" ^ code) ~on_denied:(fun () -> t.signal_ok <- false)
+  else
+    call t ~vm:"dom0" ~service:("liteqube.SignalWifi+" ^ code)
+      ~on_denied:(dom0_refused "liteqube.SignalWifi" (fun () -> t.signal_ok <- false))
 
+(* Not switched off by a refusal, unlike the dom0 services (see the top). *)
 let tor_set_ap t =
   match t.config.tor with
-  | Some vm when t.tor_ok ->
-      call t ~vm ~service:("liteqube.TorSetAP+" ^ t.config.name) ~on_denied:(fun () -> t.tor_ok <- false)
-  | _ -> Lwt.return_unit
+  | Some vm ->
+      call t ~vm ~service:("liteqube.TorSetAP+" ^ t.config.name) ~on_denied:(fun () ->
+          t.tor_refused <- t.tor_refused + 1;
+          Log.info (fun m ->
+              m "%s refused liteqube.TorSetAP (not running? it asks with liteqube.WifiRequestAP once it runs)" vm))
+  | None -> Lwt.return_unit
 
 (* What core-net sends for each state, in its order; [tor]: the Tor qube
-   too, as on a change (liteqube.WifiMonitor's answer leaves it out). *)
+   too, as on a change (liteqube.WifiMonitor's answer leaves it out). That
+   TorSetAP answers a pending liteqube.WifiRequestAP as well. *)
 let announce t ~tor = function
   | Disconnected ->
       let* () = signal t "ST-0" in
@@ -154,7 +172,11 @@ let announce t ~tor = function
   | Connected ->
       let* () = signal t ("AP-" ^ t.config.name) in
       let* () = signal t "ST-100" in
-      if tor then tor_set_ap t else Lwt.return_unit
+      if tor then begin
+        t.ap_wanted <- false;
+        tor_set_ap t
+      end
+      else Lwt.return_unit
 
 (* A token now, or how long until there is one. *)
 let take_token t =
@@ -210,7 +232,7 @@ and drain t =
           if t.error_ok then
             call t ~vm:"dom0"
               ~service:("liteqube.Error+" ^ clean ~max:100 ("Ethernet failed: " ^ why))
-              ~on_denied:(fun () -> t.error_ok <- false)
+              ~on_denied:(dom0_refused "liteqube.Error" (fun () -> t.error_ok <- false))
           else Lwt.return_unit)
   | None ->
       let s = state t in
@@ -225,6 +247,14 @@ and drain t =
         with_token (fun () ->
             t.resend <- false;
             announce t ~tor:false s)
+      else if (not fresh) && s = Connected && t.ap_wanted then begin
+        (* the Tor qube asked, and "connected" is still what it was told:
+           no token, request_ap limits these *)
+        t.ap_wanted <- false;
+        t.last_ap <- Some (t.now ());
+        let* () = tor_set_ap t in
+        drain t
+      end
       else Lwt.return_unit (* nothing new, or not yet: a timer flushes *)
 
 (* [state t] changed: it is stable once it has held [debounce]. *)
@@ -259,7 +289,8 @@ let create ?(sleep = real_sleep) ?(now = real_now) ?(config = default_config) ~s
       config; send; sleep; now; link; bound; gen = 0; stable = false; grace_over = false; sent = None;
       resend = false; failure = None; busy = false; again = false;
       credit = Int64.mul (Int64.of_int config.burst) config.refill; credit_at = t0;
-      signal_ok = true; error_ok = true; tor_ok = true; last_ap = None; calls = 0; failures = 0;
+      signal_ok = true; error_ok = true; tor_refused = 0; ap_wanted = false; last_ap = None; calls = 0;
+      failures = 0;
     }
   in
   changed t;
@@ -276,15 +307,21 @@ let refresh t =
   Lwt.async (fun () -> flush t)
 
 (* The Tor qube asks which network this is (liteqube.WifiRequestAP), at its
-   boot: answered with TorSetAP if the connection has been announced, at
-   most once every [ap_interval]; otherwise the announcement brings it. *)
+   boot: answered with TorSetAP as soon as "connected" has been announced
+   and still holds (after a glitch, once the state has held [debounce]
+   again), or by the next "connected" announcement. A request within
+   [ap_interval] of the last one answered is dropped. *)
 let request_ap t =
-  let now = t.now () in
-  let due = match t.last_ap with None -> true | Some l -> Int64.compare (Int64.sub now l) t.config.ap_interval >= 0 in
-  if t.sent = Some Connected && state t = Connected && due then begin
-    t.last_ap <- Some now;
-    Lwt.async (fun () -> tor_set_ap t)
-  end
+  match t.config.tor with
+  | None -> Log.info (fun m -> m "liteqube.WifiRequestAP: no --net-name, so no liteqube.TorSetAP")
+  | Some _ ->
+      let due =
+        match t.last_ap with None -> true | Some l -> Int64.compare (Int64.sub (t.now ()) l) t.config.ap_interval >= 0
+      in
+      if due && not t.ap_wanted then begin
+        t.ap_wanted <- true;
+        Lwt.async (fun () -> flush t)
+      end
 
 (* The uplink could not be brought up: report disconnected, and why. *)
 let failed t why =
@@ -295,9 +332,12 @@ let pp_status ppf t =
   let refused =
     List.filter_map
       (fun (ok, s) -> if ok then None else Some s)
-      [ (t.signal_ok, "SignalWifi"); (t.tor_ok, "TorSetAP"); (t.error_ok, "Error") ]
+      [ (t.signal_ok, "SignalWifi"); (t.error_ok, "Error") ]
   in
-  Fmt.pf ppf "notify=%s calls=%d failed=%d%s"
+  Fmt.pf ppf "notify=%s calls=%d failed=%d%s%s"
     (match t.sent with None -> "none" | Some s -> state_name s)
     t.calls t.failures
     (match refused with [] -> "" | l -> " refused=" ^ String.concat "," l)
+    (match t.config.tor with
+     | None -> " torsetap=off"
+     | Some _ -> if t.tor_refused = 0 then "" else Fmt.str " torsetap_refused=%d" t.tor_refused)

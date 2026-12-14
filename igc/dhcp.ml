@@ -152,20 +152,36 @@ let rec acquire ?(tries = 0) t =
 (* One renewal attempt (DHCPREQUEST for the current address). [`Unbound]:
    charrua has left the bound state (a NAK sent it back to DISCOVER, before
    this attempt or during its wait, and that exchange was lost), so only
-   [acquire] can get a lease now. *)
-let renew_once t =
+   [acquire] can get a lease now. [`Relinked]: the link came back up since
+   [since] (a [t.relinks] count taken before) while it waited for the
+   answer, so the caller confirms the lease anew ([since] defaults to the
+   count now). Only the wait is raced, never the send (a cancel would reach
+   the driver's TX path). *)
+let renew_once ?since t =
+  let since = Option.value since ~default:t.relinks in
   match Dhcp_client.renew t.client with
   | `Noop -> Lwt.return `Unbound
   | `Response (c, req) ->
       t.client <- c;
-      let since = t.acks in
+      let acks = t.acks in
       let* () = send_pkt t req in
-      let* ok = wait_ack t ~seconds:10 ~since in
-      Lwt.return (if ok then `Acked else if Dhcp_client.lease t.client = None then `Unbound else `No_answer)
+      if t.relinks <> since then Lwt.return `Relinked
+      else
+        let* r =
+          Lwt.pick
+            [
+              Lwt.map (fun ok -> `Answered ok) (wait_ack t ~seconds:10 ~since:acks);
+              Lwt.map (fun () -> `Relinked) (Lwt_condition.wait t.relinked);
+            ]
+        in
+        match r with
+        | `Relinked -> Lwt.return `Relinked
+        | `Answered ok ->
+            Lwt.return (if ok then `Acked else if Dhcp_client.lease t.client = None then `Unbound else `No_answer)
 
 (* Sleep [seconds], or less if the link comes back up meanwhile; at once if
    it already came back since [since] (a [t.relinks] count taken before a
-   renewal attempt, whose wait for an answer watches no link). *)
+   renewal attempt). *)
 let sleep_or_relink t ~since seconds =
   if t.relinks <> since then Lwt.return `Relinked
   else
@@ -208,6 +224,7 @@ let maintain ?(on_bound = fun _ -> ()) t ~on_change =
     let* r = renew_once t in
     match (r, t.current) with
     | `Acked, Some l' -> check l l'
+    | `Relinked, _ -> relinked l
     | _ ->
         Log.warn (fun m -> m "no answer for the lease after the link came back: starting over");
         restart l
@@ -222,11 +239,12 @@ let maintain ?(on_bound = fun _ -> ()) t ~on_change =
     end
     else
       let since = t.relinks in
-      let* r = renew_once t in
+      let* r = renew_once t ~since in
       match (r, t.current) with
       | `Acked, Some l' ->
           Log.info (fun m -> m "renewed %a" pp_lease l');
           check l l'
+      | `Relinked, _ -> relinked l
       | `Unbound, _ ->
           Log.warn (fun m -> m "lease refused or lost: starting over");
           restart l

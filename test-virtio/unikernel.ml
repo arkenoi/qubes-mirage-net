@@ -253,19 +253,21 @@ let ms n = Int64.mul (Int64.of_int n) 1_000_000L
 
 (* --mode=notify. Each scenario: a notifier made at time 0 (default
    config: 3 s debounce, 15 s boot grace, 4 tokens and one per 15 s, 10 s
-   between WifiRequestAP answers, 20 s call timeout), events at given
-   milliseconds, and the calls it made, as "ms vm service". *)
+   between WifiRequestAP answers, 20 s call timeout; with TorSetAP to
+   core-tor, as with --net-name=Ethernet, unless it says otherwise), events
+   at given milliseconds, and the calls it made, as "ms vm service". *)
 let notify_unit () =
   let failures = ref 0 in
-  let scenario name ?(send = fun ~vm:_ ~service:_ -> Lwt.return `Ok) ?(link = false) ?(bound = false) ~until events
-      verdict =
+  let with_tor = { Notify.default_config with tor = Some "core-tor" } in
+  let scenario name ?(config = with_tor) ?(send = fun ~vm:_ ~service:_ -> Lwt.return `Ok) ?(link = false)
+      ?(bound = false) ~until events verdict =
     Clock.reset ();
     let calls = ref [] in
     let send ~vm ~service =
       calls := Fmt.str "%Ld %s %s" (Int64.div !Clock.t 1_000_000L) vm service :: !calls;
       send ~vm ~service
     in
-    let n = Notify.create ~sleep:Clock.sleep ~now:Clock.now ~send ~link ~bound () in
+    let n = Notify.create ~sleep:Clock.sleep ~now:Clock.now ~config ~send ~link ~bound () in
     let rec go = function
       | [] -> Clock.run_to (ms until)
       | (at, f) :: rest ->
@@ -356,6 +358,42 @@ let notify_unit () =
       ]
       (exactly (connected 5000 @ [ tor 6000; tor 16000 ]))
   in
+  let refuse_tor_first =
+    let first = ref true in
+    fun ~vm:_ ~service ->
+      if !first && String.starts_with ~prefix:"liteqube.TorSetAP" service then begin
+        first := false;
+        Lwt.return `Denied
+      end
+      else Lwt.return `Ok
+  in
+  let* () =
+    scenario "TorSetAP refused (core-tor not running yet), then Tor asks: answered" ~send:refuse_tor_first
+      ~link:true ~bound:true ~until:30_000
+      [ (10_000, Notify.request_ap) ]
+      (exactly (connected 3000 @ [ tor 10000 ]))
+  in
+  let refuse_tor ~vm:_ ~service =
+    Lwt.return (if String.starts_with ~prefix:"liteqube.TorSetAP" service then `Denied else `Ok)
+  in
+  let* () =
+    scenario "TorSetAP refused every time: still sent with each connection" ~send:refuse_tor ~link:true ~bound:true
+      ~until:60_000
+      [ (10_000, link false); (20_000, link true) ]
+      (exactly (connected 3000 @ disconnected 13000 @ connected 23000))
+  in
+  let* () =
+    scenario "Tor asks during a 1 s link glitch: answered once the state has held again" ~link:true ~bound:true
+      ~until:30_000
+      [ (10_000, link false); (10_500, Notify.request_ap); (11_000, link true) ]
+      (exactly (connected 3000 @ [ tor 14000 ]))
+  in
+  let* () =
+    scenario "no --net-name: no TorSetAP, not even when Tor asks" ~config:Notify.default_config ~link:true
+      ~bound:true ~until:30_000
+      [ (10_000, Notify.request_ap) ]
+      (exactly [ sw 3000 "AP-Ethernet"; sw 3000 "ST-100" ])
+  in
   let* () =
     scenario "uplink failure: disconnected, and the reason" ~until:60_000
       [ (0, fun n -> Notify.failed n "no uplink: igc: no I225/I226 (PCI 8086:15f3?)") ]
@@ -444,7 +482,7 @@ let slirp () =
   let* () = upload tcp host 8002 (16 * 1024 * 1024) in
   mem "after-upload";
   let* r = Igc.Dhcp.renew_once dhcp in
-  Log.info (fun m -> m "TEST dhcp-renew %s" (match r with `Acked -> "ok" | `No_answer | `Unbound -> "FAIL"));
+  Log.info (fun m -> m "TEST dhcp-renew %s" (match r with `Acked -> "ok" | `No_answer | `Unbound | `Relinked -> "FAIL"));
   Log.info (fun m -> m "TEST ready-for-echo");
   every 10 (fun () ->
       let s = N.get_stats_counters nic in
@@ -462,7 +500,7 @@ let raw () =
      the default 4 tokens, and the rate limit is tested in --mode=notify *)
   let notifier = ref None in
   let on_nic nic =
-    let config = { Notify.default_config with burst = 50 } in
+    let config = { Notify.default_config with burst = 50; tor = Some "core-tor" (* as --net-name=Ethernet *) } in
     let n = Notify.create ~config ~send:console_send ~link:(Option.is_some (N.link nic)) ~bound:false () in
     N.on_link_change nic (fun l -> Notify.set_link n (Option.is_some l));
     notifier := Some n

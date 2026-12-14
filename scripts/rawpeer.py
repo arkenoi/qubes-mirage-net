@@ -436,8 +436,10 @@ def raw_suite(a):
     if not check(m is not None, "guest up (DHCP lease from the peer)"):
         return
     got, _ = wait_notify(a.console, 0, CONNECTED, 10)
-    check(got[:3] == CONNECTED, "notified at boot: connected, once (AP-Ethernet, ST-100, TorSetAP), nothing before",
-          "; ".join(got[:4]))
+    time.sleep(4)  # a second announcement would have come by now (3 s debounce)
+    got = notify_lines(a.console)
+    check(got == CONNECTED, "notified at boot: connected, once (AP-Ethernet, ST-100, TorSetAP), nothing before",
+          "; ".join(got[:6]))
     gmac = w.guest_mac
     info("guest MAC", gmac)
     rx_test = a.rx_test
@@ -706,7 +708,8 @@ def raw_suite(a):
 
         # -- the link drops and returns while a renewal waits for its answer
         #    (the server ignores that REQUEST): the client confirms the lease
-        #    when its 10 s wait ends, not half the remaining lease later
+        #    as soon as it sees the link back (it samples it once a second),
+        #    not when that 10 s wait ends, nor half the remaining lease later
         def dhcp_event(start, pred, timeout):
             end = time.time() + timeout
             while time.time() < end:
@@ -718,6 +721,7 @@ def raw_suite(a):
         n1 = len(dhcp.events)
         dhcp.ignore = 1
         t_ign = dhcp_event(n1, lambda k: k.endswith("ignored"), 35)
+        t_on = None
         if t_ign is not None:
             time.sleep(1)
             def downs():
@@ -728,12 +732,14 @@ def raw_suite(a):
             while time.time() < end and downs() == n_down:
                 time.sleep(0.1)
             hmp(a.monitor, "set_link peer on")
+            t_on = time.time()
         t_next = dhcp_event(n1, lambda k: k.startswith("request") and not k.endswith("ignored"), 40)
         info("DHCP around a flap during a renewal",
              ", ".join("%s@%.1f" % (k, t - (t_ign or t)) for t, k in dhcp.events[n1:]))
-        check(t_ign is not None and t_next is not None and t_next - t_ign <= 15,
-              "link back during an unanswered renewal: lease confirmed when its wait ends",
-              "next REQUEST %s s after the ignored one" % ("%.1f" % (t_next - t_ign) if t_ign and t_next else "never"))
+        check(t_on is not None and t_next is not None and t_next - t_on <= 5,
+              "link back during an unanswered renewal: lease confirmed at once, not when its 10 s wait ends",
+              "next REQUEST %s s after the link came back (%s s after the ignored one)"
+              % (("%.1f" % (t_next - t_on), "%.1f" % (t_next - t_ign)) if t_on and t_next else ("never", "-")))
 
         # -- notifications from the driver's link hook and DHCP's bound hook
         #    (3 s debounce; the guest's notifier has 50 tokens, so the rate

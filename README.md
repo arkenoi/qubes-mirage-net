@@ -149,6 +149,22 @@ Running `install` again, with a new build, updates core-net-u's kernel,
 memory and vcpus but keeps its kernelopts and autostart;
 `LQ_MIRAGE_NET_KERNELOPTS=...` (not empty) sets kernelopts.
 
+**The network's name, and Tor's state.** Without `--net-name`, core-net-u
+sends core-tor no `liteqube.TorSetAP`, and Tor goes on with its state as it
+is (core-tor's `rc.local` starts it). With `--net-name=NAME` it sends
+`liteqube.TorSetAP+NAME` at each connection and when core-tor asks, as
+core-net does. liteqube's core-tor stops Tor and deletes its state
+(`/var/lib/tor`: guards, cached directory) whenever NAME differs from the
+name it has stored in `/rw/config/tor/ap`. It was meant to keep a copy per
+name, but liteqube's save step never runs: its shutdown unit runs
+`liteqube.SetAP`, which does not exist, and no caller sends the empty name
+that saves. So give the stored name; liteqube's wired core-net stores its
+interface (`eth0`, `ens6`):
+`LQ_MIRAGE_NET_NAME=$(qvm-run -u root --pass-io core-tor 'cat /rw/config/tor/ap') ./lq-mirage-net.sh install BUILDQUBE`
+puts `--net-name=NAME` in kernelopts, in place of any there. dom0's popups
+then show NAME too ("Connected to eth0"; without `--net-name`, "Connected
+to Ethernet").
+
 `install` also writes the qrexec policy for core-net-u's connection
 notifications (see [What it does](#what-it-does)),
 `/etc/qubes/policy.d/30-lq-mirage-net.policy`. It shows the file first,
@@ -157,11 +173,17 @@ into place, since a policy file that does not parse makes dom0 deny every
 qrexec call. The rules: `liteqube.SignalWifi`
 and `liteqube.Error` to dom0; `liteqube.TorSetAP` to core-tor
 (`LQ_MIRAGE_NET_TOR`; it must match `--tor-qube`), without starting it;
-`TorSetAP` to any other qube denied without a popup. While switched,
-`30-lq-mirage-net-switched.policy` sends core-tor's
-`liteqube.WifiRequestAP`, which names core-net, to core-net-u: otherwise
-core-tor's boot would try to start core-net, which cannot have the NIC
-while core-net-u runs. `rollback` removes that file first.
+`TorSetAP` to dom0 or any other qube denied without a popup. While
+switched, `30-lq-mirage-net-switched.policy` sends core-tor's
+`liteqube.WifiRequestAP`, which names core-net, to core-net-u (core-tor
+here is `LQ_MIRAGE_NET_TOR` too): otherwise core-tor's boot would try to
+start core-net, which cannot have the NIC while core-net-u runs.
+`rollback` removes that file first; `check` and `status` warn if
+core-net-u stands in for core-net without it (a policy write that failed
+during `switch`). Run liteqube's `upgrade.sh` after `rollback`, not while
+switched: while that file exists, upgrade.sh counts it as a rule for
+`liteqube.WifiRequestAP` and does not add liteqube's own (core-tor to
+core-net) if that is missing.
 
 ### Where it can fail, in boot order
 
@@ -192,14 +214,15 @@ Kernel options (`qvm-prefs core-net-u kernelopts -- '...'`, kept
 non-empty; the `--` lets qvm-prefs take a value that starts with `--`):
 `--logs=*:info` (default), `--logs=*:debug`, `--ipv4=192.168.1.10/24
 --ipv4-gw=192.168.1.1 --ipv4-dns=192.168.1.1` instead of DHCP,
-`--nat-table-size=N`, `--net-name=NAME` (default `Ethernet`),
+`--nat-table-size=N`, `--net-name=NAME` (dom0 shows `Ethernet` without
+it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
 `--tor-qube=QUBE` (default `core-tor`; empty: none), `--notify=false`.
 
 ## What it does
 
 - **Uplink**: DHCP (renews at T1; after a NAK, starts over; after a link
-  flap, confirms the lease at once, or within 10 s if a renewal was waiting
-  for its answer), or a static address. Forwarded packets go to the
+  flap, confirms the lease at once, a renewal that was waiting for its
+  answer included), or a static address. Forwarded packets go to the
   destination itself if it is on the LAN, otherwise to the gateway. A next
   hop in the ARP cache is used at once; at most 64 packets wait for
   unresolved ones, and while 64 wait, only the gateway, the resolvers and
@@ -261,21 +284,27 @@ non-empty; the `--` lets qvm-prefs take a value that starts with `--`):
   down 3 s (liteqube's dom0 handler, written for WiFi, shows "WiFi
   Disconnected"); `ST-30` while there is a link but no lease ("WiFi
   Connecting"); `AP-Ethernet` and `ST-100` once a lease or the static
-  address is held ("Connected to Ethernet"). Then `liteqube.TorSetAP+Ethernet`
-  to core-tor, which keeps Tor's guards per network name. They come from
+  address is held ("Connected to Ethernet"). With `--net-name=NAME`,
+  `AP-NAME` instead, then `liteqube.TorSetAP+NAME` to core-tor (NAME must
+  be the name core-tor has stored, see
+  [Try it in dom0](#try-it-in-dom0-not-yet-run-on-real-qubes); without
+  `--net-name`, no `TorSetAP`). They come from
   the driver's link-change hook and the DHCP client's lease hook. A state
   is sent once it has held 3 s, so a glitch, or a lease confirmed at once
   after the link comes back, sends nothing. In the first 15 s only
   "connected" is sent, so a normal boot gives one popup. At most 4 states
   go back to back, then one per 15 s, the latest winning, so a flapping
   cable or a hostile DHCP server cannot flood dom0 with calls and popups.
-  A call the policy refuses is not made again (dom0 shows a popup for every
-  refusal). If the uplink cannot be brought up, `liteqube.Error` carries
-  the reason. `liteqube.WifiMonitor` (from dom0) sends the state again;
-  `liteqube.WifiRequestAP` (core-tor, at its boot) gets `TorSetAP` once
-  connected. `--net-name` sets the name: core-tor keeps separate guards per
-  name, so to keep core-net's across `switch` and `rollback`, give the name
-  core-net uses (liteqube's wired core-net: its interface, such as `eth0`).
+  A dom0 service that refuses a call is not called again: dom0 shows a
+  popup for a refusal by a plain `deny`, or by no rule at all. A refused
+  `TorSetAP` is only logged and counted (`torsetap_refused=` in
+  `liteqube.NetStatus`): under `install`'s policy core-tor refuses it,
+  without a popup, while it is not running (`autostart=no`), and asks
+  itself once it runs. If the uplink cannot be brought up, `liteqube.Error`
+  carries the reason. `liteqube.WifiMonitor` (from dom0) sends the state
+  again; `liteqube.WifiRequestAP` (core-tor, at its boot) gets `TorSetAP`
+  as soon as "connected" has been announced and still holds (asked during
+  a glitch: once the state has held 3 s again), at most once per 10 s.
   `--notify=false` turns them off. The calls go through a copy of
   mirage-qubes' qrexec agent (`unikernel/qrexec_agent.ml`): mirage-qubes
   2.0.0 cannot make one (its request id fails its own length check, its V3
@@ -283,15 +312,16 @@ non-empty; the `--` lets qvm-prefs take a value that starts with `--`):
   id out of range); 2.1.0 fixes these but speaks only qrexec V4 (Qubes
   4.3), while the copy speaks V3 (Qubes 4.2; 4.3 still accepts it). Neither
   tells dom0 when a call is over (`MSG_CONNECTION_TERMINATED`), so each
-  call would keep one of dom0's vchan ports for that qube for good; the
-  copy does. **Never run on Qubes**: tested against a fake clock, and with
+  call to dom0 would keep one of dom0's vchan ports for that qube for
+  good; the copy does. **Never run on Qubes**: tested against a fake clock, and with
   the console standing in for qrexec.
 - qrexec: `qubes.WaitForSession`, `qubes.SetDateTime` (ignored),
   `liteqube.WifiMonitor` and `liteqube.WifiRequestAP` (above), and
   `liteqube.NetStatus` (one line: link, address, counters including
   `rx_busy_drops`, `arp_drops`, `link_down_drops`, `async_errors`, free
   memory, and the notifications: last state sent, calls, failures, refused
-  services; or `FAILED: why`). A service name may come with a `+argument`.
+  dom0 services, refused `TorSetAP` calls or `torsetap=off`; or
+  `FAILED: why`). A service name may come with a `+argument`.
 
 ## Tests (QEMU, `scripts/test-all.sh`)
 
@@ -330,7 +360,7 @@ non-empty; the `--` lets qvm-prefs take a value that starts with `--`):
   - Link flap via QEMU `set_link`: the lease is confirmed at once, the "new
     network" NAKs it, the client re-DISCOVERs and reports the new address.
     A flap while a renewal waits for its (withheld) answer: the lease is
-    confirmed when that wait ends. A NAK, then a lost DISCOVER: DISCOVER
+    confirmed at once, not when that 10 s wait ends. A NAK, then a lost DISCOVER: DISCOVER
     again when the renewal's 10 s wait ends, not half the remaining lease
     later.
   - Notifications, wired as in the Xen unikernel with the console standing
@@ -366,12 +396,17 @@ non-empty; the `--` lets qvm-prefs take a value that starts with `--`):
     385 here).
   - 2000 random frames from the client.
 - **notify** (`test-notify.sh`): `netcore/notify.ml` against a fake clock,
-  13 scenarios: boot with and without a link or a lease; a 1 s flap and 10 s
+  17 scenarios: boot with and without a link or a lease; a 1 s flap and 10 s
   down; a minute of 1 s flaps (nothing sent); 2 minutes of 4 s changes
-  (rate limited, ends connected); a refused service; `WifiMonitor` and
-  `WifiRequestAP`; an uplink failure's message; a call that hangs (timed
-  out at 20 s) and slow calls (order kept). Against a notifier without its
-  debounce and rate limit, 11 of the 13 fail.
+  (rate limited, ends connected); a refused dom0 service (not called
+  again); `TorSetAP` refused once, then core-tor asks (answered), and
+  refused every time (still sent with each connection); `WifiMonitor`;
+  `WifiRequestAP` (rate limited; asked during a 1 s glitch, answered once
+  the state has held again); no `--net-name` (no `TorSetAP`, even when
+  asked); an uplink failure's message; a call that hangs (timed out at
+  20 s) and slow calls (order kept). Against a notifier without its
+  debounce and rate limit, 11 of the first 13 failed; the 4 added with the
+  fixes below fail against the notifier before them (91a8df6).
 - **router-hostile** (`test-peer.sh router-hostile`): a second client
   (10.137.0.51, logging whatever reaches it) and a lease whose gateway and
   resolver are that client's address. Neither the first client's packet to
@@ -550,6 +585,39 @@ checked by a separate agent) found, and this version fixes:
   printed; the dom0 fakes accepting more than the real tools (no
   `qvm-create`, R4.2's list format only, lax argument parsing); and
   wording in the licence note and comments.
+
+After publication, a review of the connection notifications (91a8df6:
+the notifier, the qrexec calls, the dom0 script; each finding then checked
+by a separate agent) found, and this version fixes:
+
+- a `TorSetAP` refused because core-tor was not running yet (the normal
+  boot order: under `install`'s `autostart=no` rule a qube still starting
+  is refused, without a popup) switched `TorSetAP` off for good, so
+  core-tor's own `WifiRequestAP` was never answered;
+- the default name `Ethernet` differs from every name liteqube's core-net
+  stores, and core-tor deletes Tor's state on a name change rather than
+  keeping it per name (liteqube never saves it), so a default `switch` with
+  core-tor running, and the `rollback` after it, each reset Tor's guards.
+  `TorSetAP` now needs an explicit `--net-name` (`LQ_MIRAGE_NET_NAME`);
+- a `WifiRequestAP` that came while the state was briefly not "connected"
+  was dropped, with no announcement to follow;
+- when the link came back during a renewal's 10 s wait for an answer,
+  "connected" (and `TorSetAP`) went out before the lease was confirmed,
+  which waited for the end of that wait; now the wait ends with the link's
+  return and the lease is confirmed at once;
+- `TorSetAP` to dom0 matched no rule, so a call to it (`--tor-qube=dom0`)
+  showed a popup; a broken output pipe during `switch` could kill the
+  policy writer, leaving no redirect and a temp file behind, and nothing
+  noticed a missing redirect later; the qube name check followed the
+  locale;
+- tests: the raw suite's "connected once at boot" did not check "once";
+  two dom0 checks did not test what they said (the rename into place, and
+  the redirect's removal by a rollback after it was written);
+- wording: the README and the comments said every refusal shows a popup
+  and that core-tor keeps guards per name. 91a8df6's commit message says
+  so too, and also that `TorSetAP` anywhere else is denied without a popup
+  (not to dom0) and that every call would hold a dom0 vchan port (only
+  calls to dom0).
 
 Left open (documented, judged not worth an untestable change):
 

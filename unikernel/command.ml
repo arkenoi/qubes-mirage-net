@@ -43,7 +43,8 @@ let handler ~user:_ cmd flow =
       !wifi_monitor ();
       Lwt.return 0
   (* the Tor qube at its boot, to core-net (lq-mirage-net.sh's policy sends
-     it here while core-net-u stands in): answered with liteqube.TorSetAP *)
+     it here while core-net-u stands in): answered with liteqube.TorSetAP,
+     with --net-name only *)
   | Some "liteqube.WifiRequestAP" ->
       !request_ap ();
       Lwt.return 0

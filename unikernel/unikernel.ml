@@ -47,7 +47,7 @@ let notify =
     Arg.info
       ~doc:
         "Connection notifications as liteqube's core-net sends them: liteqube.SignalWifi to dom0, \
-         liteqube.TorSetAP to the Tor qube (--notify=false: none)."
+         liteqube.TorSetAP to the Tor qube (with --net-name only) (--notify=false: none)."
       [ "notify" ]
   in
   Mirage_runtime.register_arg Arg.(value & opt bool true doc)
@@ -56,25 +56,31 @@ let net_name =
   let doc =
     Arg.info
       ~doc:
-        "The network's name in the notifications (Connected to NAME) and for the Tor qube, which keeps its \
-         guards per name: 1 to 31 of A-Z a-z 0-9 _ - ."
+        "The network's name: dom0 shows it (Connected to NAME; without this option, Ethernet), and only with \
+         this option does the Tor qube get liteqube.TorSetAP+NAME. liteqube's core-tor deletes Tor's state \
+         (guards, cached directory) when NAME differs from the name it has stored (/rw/config/tor/ap; \
+         liteqube's wired core-net stores its interface, such as eth0), so give that name. 1 to 31 of \
+         A-Z a-z 0-9 _ - ."
       [ "net-name" ]
   in
-  Mirage_runtime.register_arg Arg.(value & opt string "Ethernet" doc)
+  Mirage_runtime.register_arg Arg.(value & opt (some string) None doc)
 
 let tor_qube =
-  let doc = Arg.info ~doc:"The qube that gets liteqube.TorSetAP; empty: none." [ "tor-qube" ] in
+  let doc =
+    Arg.info ~doc:"The qube that gets liteqube.TorSetAP (with --net-name only); empty: none." [ "tor-qube" ]
+  in
   Mirage_runtime.register_arg Arg.(value & opt string "core-tor" doc)
 
 let notify_config () =
-  let name = net_name () in
   if not (notify ()) then Ok None
-  else if not (Notify.valid_name name) then Error (Fmt.str "--net-name %S: 1 to 31 of A-Z a-z 0-9 _ - ." name)
   else
-    match tor_qube () with
-    | "" -> Ok (Some { Notify.default_config with name; tor = None })
-    | q when Notify.valid_qube q -> Ok (Some { Notify.default_config with name; tor = Some q })
-    | q -> Error (Fmt.str "--tor-qube %S: not a qube name" q)
+    let tor = match tor_qube () with "" -> Ok None | q when Notify.valid_qube q -> Ok (Some q) | q -> Error q in
+    match (net_name (), tor) with
+    | Some name, _ when not (Notify.valid_name name) ->
+        Error (Fmt.str "--net-name %S: 1 to 31 of A-Z a-z 0-9 _ - ." name)
+    | _, Error q -> Error (Fmt.str "--tor-qube %S: not a qube name" q)
+    | None, Ok _ -> Ok (Some { Notify.default_config with tor = None })
+    | Some name, Ok tor -> Ok (Some { Notify.default_config with name; tor })
 
 (* A qrexec call from this qube, as qrexec-client-vm makes it with no input:
    `Ok once the service has exited 0. The connection is closed however the
@@ -210,6 +216,11 @@ let start () =
   match notify_config () with
   | Error e -> degraded ~agent_listener ~shutdown_rq (bad_options e)
   | Ok notify_config -> (
+  (match notify_config with
+   | Some { Notify.tor = Some q; name; _ } ->
+       Log.info (fun m -> m "notifications: to dom0, and liteqube.TorSetAP+%s to %s" name q)
+   | Some _ -> Log.info (fun m -> m "notifications: to dom0; no liteqube.TorSetAP (no --net-name)")
+   | None -> Log.info (fun m -> m "notifications: off"));
   let notifier ~link =
     Option.map (fun config -> Notify.create ~config ~send:(qrexec_call qrexec) ~link ~bound:false ()) notify_config
   in

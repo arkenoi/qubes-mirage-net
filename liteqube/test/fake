@@ -11,7 +11,8 @@
 # it is running, this one included, unless they ignore SIGINT), and
 # hangup_on_sleep kills the script(1) the caller runs under, which hangs up
 # its terminal; interrupt_in_rollback sends that SIGINT when a qube is shut
-# down with --force (only rollback does that).
+# down with --force (only rollback does that); interrupt_on_done sends it
+# as switch removes its rollback list, its last step.
 # Like the real ones: qvm-run starts a halted qube unless --no-autostart;
 # qvm-prefs takes a value that starts with "-" and has no space for an
 # option, and refuses it, unless "--" came before; qvm-pci lists devices as
@@ -145,11 +146,15 @@ lspci)
     0000:00:14.3|00:14.3) echo "00:14.3 0280: 8086:7af0 (rev 11)" ;;
     0000:00:1c.4|00:1c.4) echo "00:1c.4 0604: 8086:7a38 (rev 11)" ;;
   esac ;;
-sudo) "$@" ;;
+sudo)
+  if [ -e "$SIM/interrupt_on_done" ] && [ "${1-}" = rm ] && [ "${3-}" = "$SIM/lqstate/clients" ]; then
+    rm -f "$SIM/interrupt_on_done"; ctrl_c; fi
+  "$@" ;;
 qubes-policy-lint)
   [ "$*" = - ] || { echo "fake lint: want the policy on stdin" >&2; exit 2; }
   cat > "$SIM/linted"
-  [ ! -e "$SIM/fail_lint" ] || { echo "fake lint: refused" >&2; exit 1; } ;;
+  # the real one prints its errors on stdout
+  [ ! -e "$SIM/fail_lint" ] || { echo "fake lint: refused"; exit 1; } ;;
 xl) echo "virt_caps : pv hvm hvm_directio pv_directio hap iommu_hap_pt_share" ;;
 sleep)
   if [ -e "$SIM/crash_on_sleep" ]; then rm -f "$SIM/running/$(cat "$SIM/crash_on_sleep")" "$SIM/crash_on_sleep"; fi
