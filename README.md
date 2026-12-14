@@ -82,7 +82,11 @@ Unprivileged (no sudo), with the toolchain that
 `scripts/bootstrap-toolchain.sh` and `scripts/build-libseccomp.sh` set up:
 opam 2.4.1, a switch `mtor` with OCaml 5.3.0 on a pinned opam-repository,
 gmp and libseccomp in `~/.local`. `scripts/env.sh` selects that switch;
-edit it for another. Built with mirage 4.10.1 and solo5 0.9.3.
+edit it for another. Built with mirage 4.10.1 and solo5 0.9.3. The
+netback is mirage-net-xen 2.1.9, with mirage-xen 9.0.1: newer than that
+opam-repository commit, so `unikernel/config.ml` pins both to their
+release tags' commits and `make lock` takes them from there (nothing else
+changes in the lock; the switch is not touched).
 
 ```sh
 . scripts/env.sh
@@ -313,6 +317,11 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   error, a fragment, no verdict) is checked in software as before, and the
   IPv4 header always is. `hw=[...]` counts the NIC's verdicts
   (`csum_good`, `csum_ip`, `csum_bad`, `csum_none`).
+  The netback (2.1.9) marks every frame it gives a client as
+  `data_validated`, so the client's kernel does not check its checksums
+  again: true here only because every packet the router forwards has
+  been verified, from either side, and the packets it makes itself are
+  built with full checksums.
 - **EEE** (Energy Efficient Ethernet) is turned off on the I225/I226, as
   FreeBSD's igc does by default: no EEE in the autonegotiation
   advertisement, no low-power idle (the boot log shows IPCNFG and EEER

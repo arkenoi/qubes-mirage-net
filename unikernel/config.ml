@@ -22,7 +22,12 @@ let main =
         package ~min:"2.3.0" ~sublibs:[ "mirage" ] "arp";
         package ~min:"3.0.0" "ethernet";
         package "shared-memory-ring" ~min:"3.0.0";
-        package "mirage-net-xen" ~min:"2.1.4";
+        (* 2.1.9 (and the mirage-xen 9.0.1 it needs, for grant copies) is
+           newer than the opam-repository commit the toolchain pins: pinned
+           here, to the release tags' commits, so that make lock takes them
+           without moving that pin *)
+        package "mirage-net-xen" ~min:"2.1.9" ~pin_version:"2.1.9"
+          ~pin:"git+https://github.com/mirage/mirage-net-xen.git#03d7ac1065c395f7a0e351ac5e2e0a64a0562d1c";
         package "ipaddr" ~min:"5.2.0";
         package "macaddr";
         package "mirage-net";
@@ -31,7 +36,8 @@ let main =
         package "mirage-qubes" ~min:"0.9.1" ~max:"2.1.0";
         package ~min:"3.0.1" "mirage-nat";
         package "mirage-logs";
-        package "mirage-xen" ~min:"8.0.0";
+        package "mirage-xen" ~min:"9.0.1" ~pin_version:"9.0.1"
+          ~pin:"git+https://github.com/mirage/mirage-xen.git#b2590f51d43dff8fc67c4f7355b270071857e619";
         package ~min:"6.4.0" "dns-client";
         package "dns";
         package "pf-qubes";

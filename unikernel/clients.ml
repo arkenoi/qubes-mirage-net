@@ -9,7 +9,7 @@
    firewall, except that the routing core is shared with the QEMU tests. *)
 
 open Lwt.Infix
-module Netback = Backend.Make (Xenstore.Make (Xen_os.Xs))
+module Netback = Netif.Make (Xenstore.Make (Xen_os.Xs))
 module ClientEth = Ethernet.Make (Netback)
 module Router = Netcore.Router
 
@@ -143,7 +143,7 @@ let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qube
 let add_client ~router ~resolver vif client_ip qubesDB ~cleanup_tasks =
   Log.info (fun f -> f "add client vif %a with IP %a" Dao.ClientVif.pp vif Ipaddr.V4.pp client_ip);
   let { Dao.ClientVif.domid; device_id } = vif in
-  Netback.make ~domid ~device_id >>= fun backend ->
+  Netback.make_backend ~domid ~device_id >>= fun backend ->
   ClientEth.connect backend >>= fun eth ->
   let client_mac = Netback.frontend_mac backend in
   let gateway_ip = Router.client_gw router in
