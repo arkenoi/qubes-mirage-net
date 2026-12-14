@@ -73,19 +73,18 @@ let relink t =
   t.relinks <- t.relinks + 1;
   Lwt_condition.broadcast t.relinked ()
 
-(* Poll [is_up] once a second (the driver refreshes its link state from its
-   receive loop) and [relink] on every down -> up transition. *)
-let watch_link t ~is_up =
-  let rec loop was_up =
-    let* () = Mirage_sleep.ns 1_000_000_000L in
-    let up = is_up () in
-    if up && not was_up then begin
+(* For the driver's link hook (it samples the link once a second and
+   reports a shorter flap as down, then up): [relink] on every up after a
+   down. [up]: whether the link is up now. *)
+let link_hook t ~up =
+  let was_up = ref up in
+  fun l ->
+    let up = Option.is_some l in
+    if up && not !was_up then begin
       Log.info (fun m -> m "link up");
       relink t
     end;
-    loop up
-  in
-  loop (is_up ())
+    was_up := up
 
 (* Ethernet II / IPv4 / UDP with destination port 68, first fragment. *)
 let is_reply frame =
@@ -133,9 +132,13 @@ let wait_ack t ~seconds ~since =
   loop ()
 
 (* DISCOVER until a lease arrives (4 s apart, as charrua's own client);
-   logged the first time, then once a minute. *)
-let rec acquire ?(tries = 0) t =
-  let client, discover = Dhcp_client.create ~requests (fresh_xid t.mac) t.mac in
+   logged the first time, then once a minute. Each try puts charrua back in
+   its selecting state but keeps the first try's transaction id (RFC 2131
+   4.1 leaves that to the client), so the OFFER of a server slower than 4 s
+   still matches. *)
+let rec acquire ?(tries = 0) ?xid t =
+  let xid = match xid with Some x -> x | None -> fresh_xid t.mac in
+  let client, discover = Dhcp_client.create ~requests xid t.mac in
   t.client <- client;
   let since = t.acks in
   if tries mod 15 = 0 then
@@ -147,7 +150,7 @@ let rec acquire ?(tries = 0) t =
   | true, Some l ->
       Log.info (fun m -> m "lease %a" pp_lease l);
       Lwt.return l
-  | _ -> acquire ~tries:(tries + 1) t
+  | _ -> acquire ~tries:(tries + 1) ~xid t
 
 (* One renewal attempt (DHCPREQUEST for the current address). [`Unbound]:
    charrua has left the bound state (a NAK sent it back to DISCOVER, before

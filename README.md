@@ -60,7 +60,7 @@ kernelopts is non-empty). So:
 | **total** | **about 192**, against about 528 for core-net today (384 + 128 + 16 VGA) |
 
 Under QEMU the OCaml heap stays near 2 MB; the NIC's rings and buffers
-(about 1.5 MB) are allocated outside it. The rest is bounded by: the NAT
+(about 2.5 MB) are allocated outside it. The rest is bounded by: the NAT
 table (`--nat-table-size`, default 16384 TCP and UDP entries plus 256 for
 ICMP, two per connection, about 5 MB when full by estimate); the fragment
 caches (256 KB per link); at most 1024 frames from the uplink in flight, 64
@@ -297,7 +297,20 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
 - **Checksums**: IPv4 header, TCP, UDP and ICMP are verified (after
   reassembly) before NAT, on both sides. mirage-nat rewrites checksums
   without checking them, so without this a corrupted packet would be
-  forwarded with a valid checksum.
+  forwarded with a valid checksum. A client qube's netfront offloads its
+  TCP and UDP checksums by default (Linux, TX checksum offload on): it
+  sends only the folded pseudo-header sum and flags the frame for the
+  netback to finish, and the vendored netback drops that flag. From
+  clients, so, a TCP or UDP checksum field holding exactly that sum is
+  taken as left to us (`csum_offloaded` in `liteqube.NetStatus`), and the
+  forwarded copy gets a full one; from the uplink it is a wrong checksum.
+  Without this, every TCP connection and UDP datagram from a Linux client
+  would be dropped as `bad_checksum` (ping works either way). QEMU's test
+  client is virtio, so the suite builds such packets itself.
+- **EEE** (Energy Efficient Ethernet) is turned off on the I225/I226, as
+  FreeBSD's igc does by default: no EEE in the autonegotiation
+  advertisement, no low-power idle (the boot log shows IPCNFG and EEER
+  after). Not testable in QEMU.
 - **Polling** (no interrupts): back-to-back while frames come; after
   traffic (a unicast frame received, any frame sent) every 50 µs for 8
   rounds, as an answer is likely, then every 1 ms; from a second after the
@@ -308,15 +321,14 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   Broadcast and multicast frames are delivered but are not traffic, so a
   LAN's ARP chatter does not keep the driver at 1 ms. The cost: a frame
   that comes unprompted after a quiet second waits up to 10 ms, and of a
-  burst in that time the frames past the RX ring's 512 are lost (`no_desc`
-  in `hw=[...]`; 512 full-size frames last 6 ms at 1 Gbit/s, 2.5 ms at
-  2.5 Gbit/s). The link is sampled once a second, by the clock.
+  burst in that time the frames past the RX ring's 1024 are lost
+  (`no_desc` in `hw=[...]`; 1024 full-size frames last 12 ms at 1 Gbit/s,
+  5 ms at 2.5 Gbit/s). The link is sampled once a second, by the clock.
   `liteqube.NetStatus` shows `poll=[sleeps=N woken=N idle_ms=N]`: the
   rate of `sleeps` is the driver's wake-ups per second, `woken` counts the
   long sleeps a write ended.
 - **Not done**: IPv6 (not routed, as in the firewall), WiFi, jumbo frames,
-  offloads, MSI/interrupts, Wake-on-LAN, EEE (left as the NIC powers up;
-  FreeBSD's igc turns it off).
+  offloads, MSI/interrupts, Wake-on-LAN.
 - **Notifications**, as liteqube's core-net sends them with NetworkManager
   (its wired variant sends only `liteqube.TorSetAP+<interface>` at ifup).
   To dom0's `liteqube.SignalWifi`: `ST-0` and `AP-` once the link has been
@@ -403,13 +415,19 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
     not parse, about 500 of them, reaches the console at most three times);
     a 20000-frame flood (QEMU paces it: no test reaches the 1024-frame cap
     or the cap on writers waiting for TX descriptors).
+  - DHCP at boot from a server whose first 3 OFFERs come 5 s late (default
+    layout only): the lease from the first, 5 s after the first DISCOVER,
+    as the client's retries (4 s apart) keep their transaction id.
   - DHCP renewal at T1, a NAK, then a new lease.
   - Link flap via QEMU `set_link`: the lease is confirmed at once, the "new
     network" NAKs it, the client re-DISCOVERs and reports the new address.
     A flap while a renewal waits for its (withheld) answer: the lease is
     confirmed at once, not when that 10 s wait ends. A NAK, then a lost DISCOVER: DISCOVER
     again when the renewal's 10 s wait ends, not half the remaining lease
-    later.
+    later. Six 50 ms flaps (QEMU renegotiates for 500 ms after each, so
+    550 ms outages, which the once-a-second sample alone sees about half
+    of): each seen through ICR's latched link change and the lease
+    confirmed at once.
   - Polling when idle (default layout only), from the debug lines' sleep
     counts and the guest's clock: about 100 sleeps a second from a second
     after the last traffic (97 here), also with an ARP broadcast for another
@@ -426,6 +444,10 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   - Gateway ARP.
   - UDP and TCP (256 KB echo) through NAT; a 3000-byte UDP datagram in
     fragments, reassembled, NATed and re-fragmented.
+  - UDP and a 64 KB TCP echo from a client that offloads its checksums
+    (the field holding the pseudo-header sum only, as Linux's netfront
+    sends them): forwarded with full checksums (QEMU's user network checks
+    them), and counted.
   - Bad UDP, TCP and IP-header checksums dropped, not forwarded with fresh
     ones; a datagram with a spoofed source address dropped (judged at the
     host, which gets the genuine datagram sent just before it, not the
@@ -730,11 +752,13 @@ above; and the escape test checked for ESC only.
 
 Left open (documented, judged not worth an untestable change):
 
-- A9: the link is sampled about once a second, so a shorter flap is not seen
-  and the lease is then confirmed at T1 as usual (latching ICR.LSC would
-  need real hardware to check read-to-clear behaviour).
-- A10: DHCP DISCOVER uses a fresh transaction id every 4 s, so a server that
-  needs longer than that to answer is never heard.
+- A9 (done, QEMU only): a flap shorter than the once-a-second link sample
+  is seen through ICR's latched link change (`link_flaps` in `hw=[...]`)
+  and reported as a down and an up, so the lease is confirmed at once. The
+  bit is cleared by writing it back, not left to the read: whether a read
+  clears it with no interrupt asserted is untested on an I226.
+- A10 (done): DHCP DISCOVER retries keep their transaction id, so a server
+  that needs longer than the 4 s between them is heard.
 - B11: when a client's rules change, its NAT entries for new outbound
   packets go, but replies on existing flows still arrive until evicted
   (inherited; Linux netvms keep established flows too).

@@ -183,13 +183,13 @@ let status uplink router notifier () =
   let c = Router.counters router in
   let s = Igc.Nic.get_stats_counters nic in
   Fmt.str
-    "link=%s uplink=[%a] mac=%a rx_pkts=%lu tx_pkts=%lu rx_errors=%d rx_busy_drops=%d hw=[%a] poll=[%a] bad_checksum=%d \
+    "link=%s uplink=[%a] mac=%a rx_pkts=%lu tx_pkts=%lu rx_errors=%d rx_busy_drops=%d hw=[%a] poll=[%a] bad_checksum=%d csum_offloaded=%d \
      unparseable=%d dns_redirected=%d arp_drops=%d link_down_drops=%d async_errors=%d mem_free=%.0f%% %s"
     (Option.value ~default:"down" (Igc.Nic.link nic))
     Fmt.(option ~none:(any "none") Uplink.pp_addr)
     (Uplink.addr uplink) Macaddr.pp (Uplink.mac uplink) s.Mirage_net.rx_pkts s.Mirage_net.tx_pkts
     (Igc.Nic.rx_errors nic) (Igc.Nic.rx_busy_drops nic) Igc.Nic.pp_counters (Igc.Nic.hw_counters nic) Igc.Nic.pp_poller nic
-    c.Router.bad_checksum c.unparseable c.dns_redirected (Uplink.arp_drops uplink) (Uplink.link_down_drops uplink)
+    c.Router.bad_checksum !Netcore.Verify.offloaded c.unparseable c.dns_redirected (Uplink.arp_drops uplink) (Uplink.link_down_drops uplink)
     !async_errors
     (100. *. Memory_pressure.fraction_free ())
     (notify_status notifier)

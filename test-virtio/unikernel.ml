@@ -520,7 +520,7 @@ let raw () =
       Igc.Dhcp.maintain ?on_bound:(Option.map Notify.set_bound !notifier) dhcp ~on_change:(fun l ->
           Log.info (fun m -> m "TEST dhcp-changed %a" Igc.Dhcp.pp_lease l);
           Lwt.return_unit));
-  Lwt.async (fun () -> Igc.Dhcp.watch_link dhcp ~is_up:(fun () -> Option.is_some (N.link nic)));
+  N.on_link_change nic (Igc.Dhcp.link_hook dhcp ~up:(Option.is_some (N.link nic)));
   Log.info (fun m -> m "TEST raw-ready %a" Ipaddr.V4.Prefix.pp lease.cidr);
   every 10 (fun () -> mem "periodic");
   fst (Lwt.wait ())
@@ -635,8 +635,8 @@ module Main (Client : Mirage_net.S) = struct
         let c = Router.counters r in
         let s = N.get_stats_counters (Uplink.nic uplink) in
         Log.info (fun m ->
-            m "debug %a rx %ld tx %ld; router bad_checksum=%d unparseable=%d dns_redirected=%d arp_drops=%d ms=%Ld"
-              N.pp_state (Uplink.nic uplink) s.rx_pkts s.tx_pkts c.bad_checksum c.unparseable c.dns_redirected
+            m "debug %a rx %ld tx %ld; router bad_checksum=%d csum_offloaded=%d unparseable=%d dns_redirected=%d arp_drops=%d ms=%Ld"
+              N.pp_state (Uplink.nic uplink) s.rx_pkts s.tx_pkts c.bad_checksum !Netcore.Verify.offloaded c.unparseable c.dns_redirected
               (Uplink.arp_drops uplink) (Int64.div (now ()) 1_000_000L)));
     every 10 (fun () -> mem "periodic");
     Log.info (fun m -> m "TEST router-ready");

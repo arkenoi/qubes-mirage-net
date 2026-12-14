@@ -29,8 +29,16 @@ let rctl = 0x00100
 let tctl = 0x00400
 let icr = 0x01500
 let imc = 0x0150C
+
+(* The 82576's interrupt cause and mask clear registers at their legacy
+   (e1000) offsets: QEMU's igb has them only there (reads at 0x1500 return
+   0), and Linux's igb uses these on real 82576s. *)
+let icr_82576 = 0x000C0
+let imc_82576 = 0x000D8
 let eimc = 0x01528
 let rxcsum = 0x05000
+let ipcnfg = 0x0E38 (* internal PHY configuration *)
+let eeer = 0x0E30 (* Energy Efficient Ethernet *)
 let mta i = 0x05200 + (4 * i)
 let ral i = 0x05400 + (8 * i)
 let rah i = 0x05404 + (8 * i)
@@ -172,3 +180,13 @@ let rnbc = 0x040A0
 let ruc = 0x040A4
 let roc = 0x040AC
 let rlpml = 0x05004
+
+(* IPCNFG / EEER (igc_defines.h): EEE in the autonegotiation advertisement,
+   low-power idle; ICR's link status change cause *)
+let ipcnfg_eee_2_5g_an = 0x10
+let ipcnfg_eee_1g_an = 0x08
+let ipcnfg_eee_100m_an = 0x04
+let eeer_tx_lpi_en = 0x10000
+let eeer_rx_lpi_en = 0x20000
+let eeer_lpi_fc = 0x40000
+let icr_lsc = 0x04

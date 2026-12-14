@@ -271,9 +271,7 @@ let dhcp ?on_bound t ~on_change =
         Log.err (fun m -> m "%s stopped: %s" what (Printexc.to_string e));
         Lwt.return_unit)
   in
-  Lwt.async (fun () ->
-      logged "link watch" (fun () ->
-          Igc.Dhcp.watch_link t.dhcp ~is_up:(fun () -> Option.is_some (N.link t.nic))));
+  N.on_link_change t.nic (Igc.Dhcp.link_hook t.dhcp ~up:(Option.is_some (N.link t.nic)));
   Lwt.async (fun () ->
       logged "DHCP lease maintenance" (fun () ->
           Igc.Dhcp.maintain ?on_bound t.dhcp ~on_change:(fun l ->

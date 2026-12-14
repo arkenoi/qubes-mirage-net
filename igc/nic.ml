@@ -229,11 +229,14 @@ let phy_autoneg hw =
 (* --- MAC reset (igc_disable_pcie_master_generic, igc_reset_hw_i225,
        igc_get_auto_rd_done_generic) --- *)
 
+let icr hw = match hw.family with I225 -> Regs.icr | I82576 -> Regs.icr_82576
+let imc hw = match hw.family with I225 -> Regs.imc | I82576 -> Regs.imc_82576
+
 let reset hw =
   wr hw Regs.ctrl (rd hw Regs.ctrl lor Regs.ctrl_gio_master_disable);
   let* ok = poll ~tries:800 ~us:100 (fun () -> rd hw Regs.status land Regs.status_gio_master_enable = 0) in
   if not ok then Log.warn (fun m -> m "PCIe master requests still pending before reset");
-  wr hw Regs.imc 0xffff_ffff;
+  wr hw (imc hw) 0xffff_ffff;
   wr hw Regs.rctl 0;
   wr hw Regs.tctl Regs.tctl_psp;
   flush hw;
@@ -247,8 +250,8 @@ let reset hw =
   (* "When auto config read does not complete, do not return with an error.
      This can happen in situations where there is no eeprom." *)
   if not ok then Log.info (fun m -> m "NVM auto-read not reported done after reset");
-  wr hw Regs.imc 0xffff_ffff;
-  ignore (rd hw Regs.icr);
+  wr hw (imc hw) 0xffff_ffff;
+  ignore (rd hw (icr hw));
   Lwt.return_unit
 
 (* --- Device --- *)
@@ -259,7 +262,7 @@ let pp_error ppf = function
   | #Mirage_net.Net.error as e -> Mirage_net.Net.pp_error ppf e
   | `Hw s -> Fmt.pf ppf "igc: %s" s
 
-let n_rx = 512
+let n_rx = 1024
 let n_tx = 256
 let buf_size = 2048
 let desc_size = 16
@@ -336,6 +339,7 @@ type t = {
   mutable sleeps : int; (* the poller's sleeps; each ends in a wake-up *)
   mutable woken : int; (* long sleeps that [wake] ended early *)
   mutable link_checks : int; (* link samples, about one a second *)
+  mutable link_flaps : int; (* down-and-up between two samples, from ICR.LSC *)
   hwc : counters;
   mutable link_hooks : (string option -> unit) list;
 }
@@ -611,15 +615,27 @@ let pp_state ppf t =
   let hw = t.hw in
   Fmt.pf ppf
     "RDH=%d RDT=%d rx_next=%d TDH=%d TDT=%d tx_clean=%d tx_tail=%d rx_errors=%d rx_multi=%d \
-     rx_inflight=%d rx_busy_drops=%d tx_waiters=%d %a link_checks=%d STATUS=%#x %a"
+     rx_inflight=%d rx_busy_drops=%d tx_waiters=%d %a link_checks=%d link_flaps=%d STATUS=%#x %a"
     (rd hw Regs.rdh) (rd hw Regs.rdt) t.rx_next (rd hw Regs.tdh) (rd hw Regs.tdt) t.tx_clean t.tx_tail
-    t.rx_errors t.rx_multi t.rx_inflight t.rx_busy_drops t.tx_waiters pp_poller t t.link_checks (rd hw Regs.status)
+    t.rx_errors t.rx_multi t.rx_inflight t.rx_busy_drops t.tx_waiters pp_poller t t.link_checks t.link_flaps
+    (rd hw Regs.status)
     pp_counters
     (hw_counters t)
 
+(* ICR's link status change cause latches with every interrupt masked. Set
+   while STATUS shows the link it showed last time, the link went down and
+   came back in between, which the hooks then see as a down and an up.
+   ICR is read-to-clear and write-1-to-clear (igc_regs.h: RC/W1C); whether
+   a read alone clears it when no interrupt was ever asserted depends on
+   GPIE.NSICR (FreeBSD sets it for MSI-X and in legacy mode trusts a read
+   only with INT_ASSERTED), so the bit is written back as well. Untested on
+   an I226: QEMU's igb (the 82576 offset, not the I225's) latches it and
+   clears it on any read. *)
 let check_link t =
+  let flapped = rd t.hw (icr t.hw) land Regs.icr_lsc <> 0 in
+  if flapped then wr t.hw (icr t.hw) Regs.icr_lsc;
   let l = link_status t.hw in
-  if l <> t.link then begin
+  let report l =
     t.link <- l;
     (match l with
      | Some s -> Log.info (fun m -> m "link up, %s" s)
@@ -627,6 +643,17 @@ let check_link t =
     List.iter
       (fun f -> try f l with e -> Log.warn (fun m -> m "link hook raised %s" (Printexc.to_string e)))
       t.link_hooks
+  in
+  if l <> t.link then begin
+    (* the change just seen may have latched the cause again after the read *)
+    wr t.hw (icr t.hw) Regs.icr_lsc;
+    report l
+  end
+  else if flapped && l <> None then begin
+    t.link_flaps <- t.link_flaps + 1;
+    Log.warn (fun m -> m "the link went down and came back since the last sample (ICR.LSC)");
+    report None;
+    report l
   end
 
 let sleep t us =
@@ -700,7 +727,7 @@ let disconnect t =
     t.active <- false;
     wake t;
     let hw = t.hw in
-    wr hw Regs.imc 0xffff_ffff;
+    wr hw (imc hw) 0xffff_ffff;
     wr hw Regs.rctl (rd hw Regs.rctl land lnot Regs.rctl_en);
     wr hw Regs.tctl (rd hw Regs.tctl land lnot Regs.tctl_en);
     wr hw Regs.rxdctl (rd hw Regs.rxdctl land lnot Regs.rxdctl_queue_enable);
@@ -811,8 +838,20 @@ let connect ?(qemu_igb = false) ?rx_test ?(idle_poll_ms = default_idle_poll_ms) 
             wr hw Regs.ctrl
               (ctrl lor Regs.ctrl_slu
               land lnot (Regs.ctrl_frcspd lor Regs.ctrl_frcdpx lor 0x0800_0000 (* RFCE *) lor 0x1000_0000 (* TFCE *)));
-            if family = I225 then
+            if family = I225 then begin
               wr hw Regs.i225_phpm (rd hw Regs.i225_phpm land lnot Regs.phpm_go_linkd);
+              (* igc_set_eee_i225 as FreeBSD runs it by default
+                 (hw.igc.eee_setting=1, which is eee_disable): EEE out of
+                 the advertisement and no low-power idle. Done before
+                 autonegotiation, which carries the advertisement; FreeBSD
+                 does it at the end of igc_if_init. *)
+              wr hw Regs.ipcnfg
+                (rd hw Regs.ipcnfg
+                land lnot (Regs.ipcnfg_eee_2_5g_an lor Regs.ipcnfg_eee_1g_an lor Regs.ipcnfg_eee_100m_an));
+              wr hw Regs.eeer
+                (rd hw Regs.eeer land lnot (Regs.eeer_tx_lpi_en lor Regs.eeer_rx_lpi_en lor Regs.eeer_lpi_fc));
+              Log.info (fun m -> m "EEE off: IPCNFG=%#x EEER=%#x" (rd hw Regs.ipcnfg) (rd hw Regs.eeer))
+            end;
             let* r = phy_power_up hw in
             let* () = match r with Ok () -> Lwt.return_unit | Error e -> fail "PHY power-up" e in
             let* r = phy_autoneg hw in
@@ -830,7 +869,7 @@ let connect ?(qemu_igb = false) ?rx_test ?(idle_poll_ms = default_idle_poll_ms) 
                 rx_discard = false; rx_errors = 0; rx_multi = 0;
                 rx_inflight = 0; rx_busy_drops = 0; tx_waiters = 0; link_hooks = [];
                 idle_poll_us = idle_poll_ms * 1000; traffic = false; waker = None;
-                sleeps = 0; woken = 0; link_checks = 0;
+                sleeps = 0; woken = 0; link_checks = 0; link_flaps = 0;
                 hwc = { crcerrs = 0; mpc = 0; rnbc = 0; ruc = 0; roc = 0 } }
             in
             setup_rings t;

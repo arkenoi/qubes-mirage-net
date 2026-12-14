@@ -377,7 +377,7 @@ let client_handle_arp ~fixed_arp ~(iface : client_link) request =
 (** Handle an IPv4 packet from a client ([cache] is that client's fragment
     reassembly state). *)
 let client_handle_ipv4 cache ~(iface : client_link) ~router resolver packet =
-  let cache', r = Verify.of_ipv4_packet !cache ~now:(Mirage_mtime.elapsed_ns ()) packet in
+  let cache', r = Verify.of_ipv4_packet ~sender_offload:true !cache ~now:(Mirage_mtime.elapsed_ns ()) packet in
   cache := cache';
   match r with
   | Error e ->

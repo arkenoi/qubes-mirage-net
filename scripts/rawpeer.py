@@ -60,17 +60,23 @@ def ipv4(src, dst, proto, payload, ttl=64, ident=None, df=False, mf=False, off=0
 def pseudo(src, dst, proto, length):
     return csum(ip2b(src) + ip2b(dst) + struct.pack("!BBH", 0, proto, length))
 
-def udp(src, dst, sport, dport, payload, bad=False, zero=False):
+def udp(src, dst, sport, dport, payload, bad=False, zero=False, partial=False):
+    """[partial]: as a sender with TX checksum offload leaves it, the folded
+    pseudo-header sum only, for the netback to complete."""
     h = struct.pack("!HHHH", sport, dport, 8 + len(payload), 0)
     c = 0 if zero else (cks(h + payload, pseudo(src, dst, 17, 8 + len(payload))) or 0xFFFF)
+    if partial:
+        c = pseudo(src, dst, 17, 8 + len(payload))
     if bad:
         c ^= 0x1234
     return h[:6] + struct.pack("!H", c) + payload
 
-def tcp(src, dst, sport, dport, seq, ack, flags, payload=b"", win=65535, bad=False):
+def tcp(src, dst, sport, dport, seq, ack, flags, payload=b"", win=65535, bad=False, partial=False):
     h = struct.pack("!HHIIBBHHH", sport, dport, seq & 0xFFFFFFFF, ack & 0xFFFFFFFF, 5 << 4,
                     flags, win, 0, 0)
     c = cks(h + payload, pseudo(src, dst, 6, len(h) + len(payload)))
+    if partial:
+        c = pseudo(src, dst, 6, len(h) + len(payload))
     if bad:
         c ^= 0x00F0
     return h[:16] + struct.pack("!H", c) + h[18:] + payload
@@ -297,6 +303,20 @@ def wait_notify(path, start, want, timeout):
             return got, time.time() - t0
         time.sleep(0.2)
 
+def hmp_pair(sock_path, first, second, gap):
+    """Two monitor commands [gap] seconds apart, over one connection."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock_path)
+    s.settimeout(2)
+    try:
+        s.recv(4096)
+        s.sendall(first.encode() + b"\n")
+        time.sleep(gap)
+        s.sendall(second.encode() + b"\n")
+        time.sleep(0.3)
+    finally:
+        s.close()
+
 def hmp(sock_path, cmd):
     """One QEMU human-monitor command over its unix socket."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -379,6 +399,8 @@ class Dhcp:
         self.ignore = 0  # REQUESTs to leave unanswered
         self.nak_next = 0  # REQUESTs to NAK, whatever they ask for
         self.ignore_discover = 0  # DISCOVERs to leave unanswered
+        self.slow_offers = 0  # DISCOVERs whose OFFER is held back 5 s
+        self.discovers = []  # (time, xid)
         self.events = []  # (time, what)
         self.requests_seen = 0
         wire.handlers.append(self.handle)
@@ -430,7 +452,12 @@ class Dhcp:
                 self.events.append((now, "discover ignored"))
                 return True
             self.events.append((now, "discover"))
-            self.reply(xid, chaddr, self.addr, 2, self.lease)
+            self.discovers.append((now, xid))
+            if self.slow_offers > 0:
+                self.slow_offers -= 1
+                threading.Timer(5, self.reply, (xid, chaddr, self.addr, 2, self.lease)).start()
+            else:
+                self.reply(xid, chaddr, self.addr, 2, self.lease)
         elif msgtype == 3:  # REQUEST
             self.requests_seen += 1
             n = self.requests_seen
@@ -461,6 +488,11 @@ def raw_suite(a):
     w = Wire(a.my_port, a.qemu_port, min_len=60)
     PEER_MAC, GW, GUEST, GUEST2, HOST = "02:00:00:00:00:01", "10.9.0.1", "10.9.0.15", "10.9.0.16", "10.9.0.7"
     dhcp = Dhcp(w, PEER_MAC, GW, GUEST, GUEST2, lease=30)
+    # at boot, a server slower than the client's 4 s DISCOVER retry (the
+    # first 3 OFFERs come 5 s late; then on time, so a client that cannot
+    # take a late one still gets a lease, at its 4th try)
+    if a.rx_test == "none":
+        dhcp.slow_offers = 3
 
     def arp_responder(p):  # answer for the gateway and the test host
         if p.arp and p.arp[0] == 1 and p.arp[4] in (GW, HOST):
@@ -472,6 +504,21 @@ def raw_suite(a):
     m = tail(a.console, r"TEST raw-ready", 300)
     if not check(m is not None, "guest up (DHCP lease from the peer)"):
         return
+    if a.rx_test == "none":
+        # its retries keep the transaction id, so the late OFFER matches (a
+        # fresh id per try would have the client ignore every late one)
+        ev = [(t, k) for t, k in dhcp.events if k == "discover" or k.startswith("ack")]
+        t0 = ev[0][0] if ev else time.time()
+        t_ack = next((t for t, k in ev if k.startswith("ack")), None)
+        xs = list(dhcp.discovers)
+        info("DHCP at boot, the server 5 s late",
+             ", ".join("%s@%.1f" % (k, t - t0) for t, k in ev[:6])
+             + "; DISCOVER xids " + " ".join("%08x" % x for _, x in xs))
+        check(t_ack is not None and t_ack - t0 <= 7,
+              "a server that takes 5 s to OFFER: lease from the first one, about 5 s after the first DISCOVER",
+              "no ACK" if t_ack is None else "%.1f s" % (t_ack - t0))
+        check(len(xs) >= 2 and len({x for _, x in xs}) == 1, "DISCOVER retries keep their transaction id",
+              "%d DISCOVERs, %d ids" % (len(xs), len({x for _, x in xs})))
     got, _ = wait_notify(a.console, 0, CONNECTED, 10)
     time.sleep(4)  # a second announcement would have come by now (3 s debounce)
     got = notify_lines(a.console)
@@ -857,6 +904,27 @@ def raw_suite(a):
                   "idle, the link is still sampled about once a second (by the clock, not by poll rounds)",
                   "samples per second: " + fmt_rates([x for x in lc if x is not None]))
 
+        # -- link flaps shorter than the once-a-second sample: seen through
+        #    ICR's latched link change, so each has the lease confirmed at
+        #    once, as a longer one does. QEMU renegotiates for 500 ms when
+        #    the link comes back, so a 50 ms flap is a 550 ms outage: a
+        #    sample alone would see about half of them (all 6: about 3%)
+        def n_of(pat):
+            return len(re.findall(pat, open(a.console, errors="replace").read()))
+        seen = []
+        for i in range(6):
+            time.sleep(1)
+            n_dn, n_lsc, n_ev = n_of(r"link down"), n_of(r"\(ICR\.LSC\)"), len(dhcp.events)
+            hmp_pair(a.monitor, "set_link peer off", "set_link peer on", 0.05)
+            t_req = dhcp_event(n_ev, lambda k: k.startswith("request"), 4)
+            how = "missed" if n_of(r"link down") == n_dn else "ICR.LSC" if n_of(r"\(ICR\.LSC\)") > n_lsc else "sample"
+            seen.append((how, t_req is not None))
+        check(all(h != "missed" and q for h, q in seen),
+              "six 50 ms link flaps (550 ms outages): each seen and the lease confirmed at once",
+              "; ".join("%s, %s" % (h, "REQUEST" if q else "no REQUEST") for h, q in seen))
+        r, _ = ping(64, seq=7103, timeout=5)
+        check(r is not None, "traffic flows after the short flaps")
+
         allowed = set(CONNECTED + DISCONNECTED + CONNECTING)
         odd = [c for c in notify_lines(a.console) if c not in allowed]
         check(not odd, "every notification is one of the 6 calls core-net makes", "; ".join(odd[:3]))
@@ -872,8 +940,9 @@ class MiniTcp:
     """Just enough TCP for a client behind the router: handshake, windowed
     send with go-back-N retransmission, in-order receive, FIN."""
 
-    def __init__(self, w, mac, gw_mac, src, dst, sport, dport):
+    def __init__(self, w, mac, gw_mac, src, dst, sport, dport, partial=False):
         self.w, self.mac, self.gw, self.src, self.dst = w, mac, gw_mac, src, dst
+        self.partial = partial  # checksums left to the netback (TX offload)
         self.sport, self.dport = sport, dport
         self.iss = random.randint(0, 1 << 31)
         self.snd_una = self.snd_nxt = self.iss
@@ -884,7 +953,7 @@ class MiniTcp:
     def seg(self, flags, payload=b"", seq=None):
         s = self.snd_nxt if seq is None else seq
         pkt = ipv4(self.src, self.dst, 6, tcp(self.src, self.dst, self.sport, self.dport, s,
-                                                 self.rcv_nxt or 0, flags, payload))
+                                                 self.rcv_nxt or 0, flags, payload, partial=self.partial))
         self.w.send(eth(self.gw, self.mac, 0x0800, pkt))
 
     def mine(self, p):
@@ -1017,9 +1086,9 @@ def router_suite(a):
         w.send(eth(gmac, CMAC, 0x0800, pkt))
 
     def udp_roundtrip(payload, dst=HOST, dport=8004, sport=None, bad=False, zero=False, badip=False,
-                      src=CIP, timeout=3, fragments=False):
+                      src=CIP, timeout=3, fragments=False, partial=False):
         sport = sport or random.randint(20000, 60000)
-        seg = udp(src, dst, sport, dport, payload, bad=bad, zero=zero)
+        seg = udp(src, dst, sport, dport, payload, bad=bad, zero=zero, partial=partial)
         if fragments:
             for f in fragment(src, dst, 17, seg):
                 send_ip(f)
@@ -1168,6 +1237,27 @@ def router_suite(a):
         t0 = time.time()
         check(t.echo(blob), "256 KB TCP echo through NAT", "%.1f s" % (time.time() - t0))
         t.seg(0x11)
+    # a client with TX checksum offload (Linux's netfront default, so every
+    # Qubes client) sends TCP and UDP with the pseudo-header sum only; the
+    # router completes it (mirage-nat writes a full one), and QEMU's slirp,
+    # which verifies checksums, must accept what comes out
+    odata = os.urandom(700)
+    r = udp_roundtrip(odata, partial=True)
+    check(r is not None and r["data"] == odata and r["ck"],
+          "UDP from a client that offloads its checksum (pseudo-header sum only): forwarded with a full one")
+    t4 = MiniTcp(w, CMAC, gmac, CIP, HOST, random.randint(20000, 60000), 8003, partial=True)
+    p = t4.connect()
+    blob = os.urandom(64 * 1024)
+    check(p is not None and t4.echo(blob), "64 KB TCP echo from a client that offloads its checksums")
+    t4.seg(0x11)
+    n_dbg = len(debug_lines(a.console))
+    end = time.time() + 6
+    while time.time() < end and len(debug_lines(a.console)) <= n_dbg:
+        time.sleep(0.2)
+    last = debug_lines(a.console)[-1:]
+    n_off = counter(last[0], "csum_offloaded") if last else None
+    check(n_off is not None and n_off >= 1 + 45, "those packets counted as offloaded (csum_offloaded)",
+          "csum_offloaded=%s" % n_off)
     t2 = MiniTcp(w, CMAC, gmac, CIP, HOST, random.randint(20000, 60000), 8003)
     bad = ipv4(CIP, HOST, 6, tcp(CIP, HOST, t2.sport, 8003, 1, 0, 0x02, bad=True))
     send_ip(bad)
