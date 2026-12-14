@@ -9,10 +9,14 @@
 #                                         gateway and resolver are the client's
 #                                         address (what a rogue DHCP server
 #                                         could hand out)
+#   test-peer.sh router-idle              the router polling its uplink every
+#                                         1 s when idle (--idle-poll-ms)
+# QMN_EXTRA_ARGS: more unikernel arguments, QMN_IMG another image (for
+# negative controls).
 # Frames travel between QEMU and the peer as UDP datagrams on 127.0.0.1.
 set -uo pipefail
 Q="$(dirname "$(realpath "$0")")"
-IMG="$Q/../test-virtio/dist/igc-test.virtio"
+IMG="${QMN_IMG:-$Q/../test-virtio/dist/igc-test.virtio}"
 SUITE=${1:-raw}
 RXT=${2:-none}
 QP=${QP:-9301}; HP=${HP:-9302}; INBOUND=${INBOUND:-9208}
@@ -32,7 +36,9 @@ else
   NET="-netdev user,id=up,hostfwd=tcp:127.0.0.1:$INBOUND-:22 -device igb,netdev=up $PEER -device virtio-net-pci,netdev=peer,$VNET"
   ARGS="--mode=router --logs=*:info,nat-trace:debug"
   [ "$SUITE" = router-hostile ] && ARGS="$ARGS --uplink=hostile"
+  [ "$SUITE" = router-idle ] && ARGS="$ARGS --idle-poll-ms=1000"
 fi
+ARGS="$ARGS ${QMN_EXTRA_ARGS:-}"
 # the peer must be listening before the guest's first DHCP DISCOVER
 python3 "$Q/rawpeer.py" "$SUITE" --qemu-port "$QP" --my-port "$HP" --console console.log \
   --rx-test "$RXT" --inbound-port "$INBOUND" --monitor "$PWD/mon.sock" > peer.log 2>&1 &

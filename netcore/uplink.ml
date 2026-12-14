@@ -72,8 +72,8 @@ let dns t = match t.stack with Some s -> s.addr.dns | None -> []
 let arp_drops t = t.arp_drops
 let link_down_drops t = t.link_down_drops
 
-let connect ?qemu_igb ?rx_test () =
-  let* nic = N.connect ?qemu_igb ?rx_test () in
+let connect ?qemu_igb ?rx_test ?idle_poll_ms () =
+  let* nic = N.connect ?qemu_igb ?rx_test ?idle_poll_ms () in
   let* eth = E.connect nic in
   let* arp = A.connect eth in
   let send_errors = ref 0 in

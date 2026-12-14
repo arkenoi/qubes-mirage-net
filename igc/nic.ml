@@ -8,7 +8,7 @@
    LICENSE.freebsd-igc. One RX and one TX queue,
    advanced descriptors, 2 KB buffers copied in both directions, no offloads,
    no interrupts: the device is polled, back-to-back while frames flow and
-   every [idle_poll_us] when idle.
+   less often the longer there has been no traffic (see [listen]).
 
    The same data path runs on QEMU's emulated 82576 ("-device igb"), which
    shares the queue registers and descriptor formats; the test harness uses
@@ -263,7 +263,18 @@ let n_rx = 512
 let n_tx = 256
 let buf_size = 2048
 let desc_size = 16
-let idle_poll_us = 1000
+
+(* Polling with the receive ring empty (see [listen]): [fast_polls] times
+   [fast_poll_us] apart after traffic, as a reply is likely; then every
+   [poll_us]; after [deep_idle_after] ns without traffic, every
+   [idle_poll_ms] ([connect]'s argument), a sleep that the next frame
+   written ends. The link is sampled every [link_check_ns]. *)
+let fast_polls = 8
+let fast_poll_us = 50
+let poll_us = 1000
+let deep_idle_after = 1_000_000_000L
+let default_idle_poll_ms = 10
+let link_check_ns = 1_000_000_000L
 
 (* Bounds on work queued behind a slow consumer: frames whose handler has
    not finished (it may wait on ARP, a full client ring, ...), and writers
@@ -319,6 +330,12 @@ type t = {
   mutable rx_inflight : int; (* frames handed to the listener, not finished *)
   mutable rx_busy_drops : int; (* frames dropped at the [max_rx_inflight] cap *)
   mutable tx_waiters : int; (* writers waiting for a free TX descriptor *)
+  idle_poll_us : int; (* the poller's sleep after [deep_idle_after] without traffic *)
+  mutable traffic : bool; (* a unicast frame delivered or any frame written since the poller last looked *)
+  mutable waker : unit Lwt.u option; (* set while the poller is in that long sleep: [wake] ends it *)
+  mutable sleeps : int; (* the poller's sleeps; each ends in a wake-up *)
+  mutable woken : int; (* long sleeps that [wake] ended early *)
+  mutable link_checks : int; (* link samples, about one a second *)
   hwc : counters;
   mutable link_hooks : (string option -> unit) list;
 }
@@ -337,6 +354,10 @@ let on_link_change t f = t.link_hooks <- t.link_hooks @ [ f ]
 let rx_errors t = t.rx_errors
 let rx_busy_drops t = t.rx_busy_drops
 let rx_multi t = t.rx_multi
+
+(* The poller's sleeps (their rate is the driver's wake-ups per second when
+   idle), the long ones a write ended early, and the long sleep's length. *)
+let pp_poller ppf t = Fmt.pf ppf "sleeps=%d woken=%d idle_ms=%d" t.sleeps t.woken (t.idle_poll_us / 1000)
 
 (* Fold the clear-on-read hardware drop counters into [t.hwc]. *)
 let hw_counters t =
@@ -471,6 +492,15 @@ let wait_slot t =
         Lwt.return_unit)
   end
 
+(* End the poller's long sleep, if it is in one; the poller then resumes
+   from the scheduler, not from the caller's stack (see [long_sleep]). *)
+let wake t =
+  match t.waker with
+  | None -> ()
+  | Some u ->
+      t.waker <- None;
+      Lwt.wakeup_later u ()
+
 let rec write t ~size fill =
   if not t.active then Lwt.return (Error `Disconnected)
   else if size <= 0 || size > max_tx_frame then Lwt.return (Error `Invalid_length)
@@ -506,6 +536,9 @@ let rec write t ~size fill =
         t.tx_tail <- (i + 1) mod n_tx;
         wr t.hw Regs.tdt t.tx_tail;
         Mirage_net.Stats.tx t.stats (Int64.of_int len);
+        (* an answer may follow: poll at once, and often for a while *)
+        t.traffic <- true;
+        wake t;
         Lwt.return (Ok ())
       end
     end
@@ -546,6 +579,11 @@ let rx_poll t budget fn =
           let frame = Cstruct.create_unsafe len in
           Cstruct.blit t.rx_bufs (i * buf_size) frame 0 len;
           Mirage_net.Stats.rx t.stats (Int64.of_int len);
+          (* Broadcast and multicast (the destination's group bit) are
+             delivered as well, but not counted as traffic: a LAN's
+             background chatter must not keep the poller out of its long
+             sleep. *)
+          if Cstruct.get_uint8 frame 0 land 1 = 0 then t.traffic <- true;
           t.rx_inflight <- t.rx_inflight + 1;
           Lwt.async (fun () ->
               Lwt.finalize
@@ -573,9 +611,10 @@ let pp_state ppf t =
   let hw = t.hw in
   Fmt.pf ppf
     "RDH=%d RDT=%d rx_next=%d TDH=%d TDT=%d tx_clean=%d tx_tail=%d rx_errors=%d rx_multi=%d \
-     rx_inflight=%d rx_busy_drops=%d tx_waiters=%d STATUS=%#x %a"
+     rx_inflight=%d rx_busy_drops=%d tx_waiters=%d %a link_checks=%d STATUS=%#x %a"
     (rd hw Regs.rdh) (rd hw Regs.rdt) t.rx_next (rd hw Regs.tdh) (rd hw Regs.tdt) t.tx_clean t.tx_tail
-    t.rx_errors t.rx_multi t.rx_inflight t.rx_busy_drops t.tx_waiters (rd hw Regs.status) pp_counters
+    t.rx_errors t.rx_multi t.rx_inflight t.rx_busy_drops t.tx_waiters pp_poller t t.link_checks (rd hw Regs.status)
+    pp_counters
     (hw_counters t)
 
 let check_link t =
@@ -590,21 +629,65 @@ let check_link t =
       t.link_hooks
   end
 
+let sleep t us =
+  t.sleeps <- t.sleeps + 1;
+  Hw.sleep_us us
+
+(* [t.idle_poll_us], or until [wake]. [wake] runs in a writer, on whose
+   stack the poller must not go on (it would deliver frames from inside
+   [write]): woken, it yields first. *)
+let long_sleep t =
+  let woken, waker = Lwt.wait () in
+  t.waker <- Some waker;
+  t.sleeps <- t.sleeps + 1;
+  let* () = Lwt.pick [ Hw.sleep_us t.idle_poll_us; woken ] in
+  match t.waker with
+  | Some _ ->
+      t.waker <- None;
+      Lwt.return_unit
+  | None ->
+      t.woken <- t.woken + 1;
+      Lwt.pause ()
+
+(* With frames in the ring, look again at once. Otherwise, by the time since
+   the last traffic (a unicast frame received, any frame written):
+   [fast_polls] rounds [fast_poll_us] apart, then every [poll_us] until
+   [deep_idle_after], then [long_sleep]. The link is sampled by the clock,
+   as a round takes from microseconds to [t.idle_poll_us]. *)
 let listen t ~header_size:_ fn =
-  let last_link_check = ref 0 in
-  let rec loop idle =
+  let start = Mirage_mtime.elapsed_ns () in
+  let last_link = ref start and last_traffic = ref start in
+  let rec loop fast =
     if not t.active then Lwt.return (Ok ())
     else begin
       let n = rx_poll t 64 fn in
       tx_reclaim t;
-      incr last_link_check;
-      if !last_link_check >= 1000 then (last_link_check := 0; check_link t);
+      let now = Mirage_mtime.elapsed_ns () in
+      if Int64.sub now !last_link >= link_check_ns then begin
+        last_link := now;
+        t.link_checks <- t.link_checks + 1;
+        check_link t
+      end;
+      let fast =
+        if t.traffic then begin
+          t.traffic <- false;
+          last_traffic := now;
+          0
+        end
+        else fast
+      in
       if n > 0 then
         let* () = Lwt.pause () in
-        loop 0
+        loop fast
+      else if fast < fast_polls then
+        let* () = sleep t fast_poll_us in
+        loop (fast + 1)
+      else if Int64.sub now !last_traffic < deep_idle_after then
+        let* () = sleep t poll_us in
+        loop fast
       else
-        let* () = Hw.sleep_us (if idle < 8 then 50 else idle_poll_us) in
-        loop (idle + 1)
+        let* () = long_sleep t in
+        loop fast
     end
   in
   loop 0
@@ -615,6 +698,7 @@ let listen t ~header_size:_ fn =
 let disconnect t =
   if t.active then begin
     t.active <- false;
+    wake t;
     let hw = t.hw in
     wr hw Regs.imc 0xffff_ffff;
     wr hw Regs.rctl (rd hw Regs.rctl land lnot Regs.rctl_en);
@@ -644,7 +728,10 @@ let find ~qemu_igb =
   List.iter (fun d -> Log.info (fun m -> m "PCI %a" Pci.pp d)) devs;
   List.find_map (fun d -> Option.map (fun f -> (d, f)) (family_of ~qemu_igb d)) devs
 
-let connect ?(qemu_igb = false) ?rx_test () =
+let connect ?(qemu_igb = false) ?rx_test ?(idle_poll_ms = default_idle_poll_ms) () =
+  if idle_poll_ms < 1 || idle_poll_ms > 1000 then
+    Lwt.fail (Invalid_argument "Igc.Nic.connect: idle_poll_ms must be 1 to 1000")
+  else
   match find ~qemu_igb with
   | None -> Lwt.fail_with "igc: no supported Intel I225/I226 controller on the PCI bus"
   | Some (pci, (family, model)) -> (
@@ -742,13 +829,15 @@ let connect ?(qemu_igb = false) ?rx_test () =
                 rx_test; rx_limit = (if rx_test = Some `Split then 1024 else buf_size);
                 rx_discard = false; rx_errors = 0; rx_multi = 0;
                 rx_inflight = 0; rx_busy_drops = 0; tx_waiters = 0; link_hooks = [];
+                idle_poll_us = idle_poll_ms * 1000; traffic = false; waker = None;
+                sleeps = 0; woken = 0; link_checks = 0;
                 hwc = { crcerrs = 0; mpc = 0; rnbc = 0; ruc = 0; roc = 0 } }
             in
             setup_rings t;
             (* igc_if_init ends by taking control from firmware again (igc_get_hw_control). *)
             wr hw Regs.ctrl_ext (rd hw Regs.ctrl_ext lor Regs.ctrl_ext_drv_load);
             ignore (hw_counters t);
-            Log.info (fun m -> m "MAC %a, RX %d x %d B, TX %d x %d B, polling%s" Macaddr.pp mac n_rx t.rx_limit n_tx buf_size
+            Log.info (fun m -> m "MAC %a, RX %d x %d B, TX %d x %d B, polling (idle: every %d ms)%s" Macaddr.pp mac n_rx t.rx_limit n_tx buf_size idle_poll_ms
                          (match rx_test with None -> "" | Some `Split -> " (TEST: 1 KB RX buffers)"
                                              | Some `Jumbo -> " (TEST: LPE, RLPML 9018)"));
             (* Wait up to 5 s for link so the first DHCP packets are not lost. *)

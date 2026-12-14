@@ -327,6 +327,43 @@ def counter(line, name):
     m = re.search(r"\b%s=(\d+)" % re.escape(name), line)
     return int(m.group(1)) if m else None
 
+def debug_lines(path):
+    try:
+        with open(path, errors="replace") as f:
+            return [line.strip() for line in f if " debug " in line]
+    except FileNotFoundError:
+        return []
+
+def watch(path, seconds, during=None):
+    """The debug lines of the next [seconds], with the guest's clock (ms=);
+    [during], if given, runs meanwhile, until the end."""
+    n0 = len(debug_lines(path))
+    end = time.time() + seconds
+    if during:
+        during(end)
+    while time.time() < end:
+        time.sleep(0.1)
+    pts = [(counter(l, "ms"), l) for l in debug_lines(path)[n0:]]
+    return [p for p in pts if p[0] is not None]
+
+def rates(pts, name):
+    """The increase of counter [name] per second between consecutive debug
+    lines, by the guest's clock, however fast TCG runs. For sleeps=, the
+    driver's wake-ups per second."""
+    vals = [(ms, counter(l, name)) for ms, l in pts]
+    vals = [v for v in vals if v[1] is not None]
+    return [(c2 - c1) * 1000.0 / (m2 - m1) for (m1, c1), (m2, c2) in zip(vals, vals[1:]) if m2 > m1]
+
+def mean_rate(pts, name):
+    vals = [(ms, counter(l, name)) for ms, l in pts]
+    vals = [v for v in vals if v[1] is not None]
+    if len(vals) < 2 or vals[-1][0] <= vals[0][0]:
+        return None
+    return (vals[-1][1] - vals[0][1]) * 1000.0 / (vals[-1][0] - vals[0][0])
+
+def fmt_rates(rates):
+    return ", ".join("%.1f" % r for r in rates) or "no debug lines"
+
 # ---------------------------------------------------------------- DHCP server
 
 class Dhcp:
@@ -696,12 +733,16 @@ def raw_suite(a):
         dhcp.addr = GUEST3
         dhcp.lease = 40  # renewal at 20 s, for the test after this one
         n0 = len(dhcp.events)
+        t_off = time.time()
         hmp(a.monitor, "set_link peer off")
         down = tail(a.console, r"link down", 10)
+        t_down = time.time() - t_off
         hmp(a.monitor, "set_link peer on")
         m = tail(a.console, r"TEST dhcp-changed 10\.9\.0\.17", 40)
         info("DHCP after the link flap", ", ".join(k for _, k in dhcp.events[n0:]))
-        check(down is not None, "link loss seen by the driver")
+        check(down is not None and t_down <= 2.0,
+              "link loss seen by the driver within 2 s (it samples the link once a second)",
+              "%.1f s" % t_down)
         check(m is not None, "link back: lease re-confirmed at once, NAK, new address (not at T1, an hour away)")
         r, _ = ping(64, seq=7100, timeout=3)
         check(r is not None, "traffic flows after the link flap")
@@ -787,6 +828,34 @@ def raw_suite(a):
               "%s s after the NAK" % ("%.1f" % (t_disc - t_nak) if t_nak and t_disc else "never"))
         r, _ = ping(64, seq=7102, timeout=5)
         check(r is not None, "traffic flows after the NAK")
+
+        # -- polling when idle (once, in the default layout): a second after
+        #    the last traffic the driver sleeps 10 ms between polls, about
+        #    100 wake-ups a second where it had 1000; broadcasts for other
+        #    hosts (a LAN's ARP chatter) are delivered but do not end that
+        if rx_test == "none":
+            time.sleep(1.5)
+            quiet = watch(a.console, 6.5)
+            r = rates(quiet, "sleeps")
+            check(r and 20 <= min(r) <= 150,
+                  "idle: about 100 wake-ups a second (10 ms polls a second after the last traffic), not 1000",
+                  "sleeps per second between debug lines: " + fmt_rates(r))
+            NOISE = "02:00:00:00:00:09"
+            def noise(end):
+                while time.time() < end:
+                    w.send(eth(BCAST, NOISE, 0x0806, arp(1, NOISE, "10.9.0.98", "00:00:00:00:00:00", "10.9.0.99")))
+                    time.sleep(0.3)
+            noisy = watch(a.console, 6.5, noise)
+            r = rates(noisy, "sleeps")
+            check(r and 20 <= min(r) <= 150,
+                  "an ARP broadcast for another host every 300 ms does not keep the driver from its 10 ms polls",
+                  "sleeps per second: " + fmt_rates(r))
+            # rounds are 10 ms apart here: a link check every so many rounds
+            # would come about every 10 s
+            lc = [mean_rate(quiet, "link_checks"), mean_rate(noisy, "link_checks")]
+            check(None not in lc and all(0.6 <= x <= 1.5 for x in lc),
+                  "idle, the link is still sampled about once a second (by the clock, not by poll rounds)",
+                  "samples per second: " + fmt_rates([x for x in lc if x is not None]))
 
         allowed = set(CONNECTED + DISCONNECTED + CONNECTING)
         odd = [c for c in notify_lines(a.console) if c not in allowed]
@@ -994,6 +1063,35 @@ def router_suite(a):
     r = udp_roundtrip(data)
     check(r is not None and r["data"] == data and r["src"] == HOST and r["ck"], "UDP through NAT and back")
 
+    if a.suite == "router-idle":
+        # the unikernel runs with --idle-poll-ms=1000: a second after the
+        # last traffic the uplink is polled every second, but a client's
+        # packet going out ends that sleep, so the answer is not held for it
+        time.sleep(1.5)
+        r = rates(watch(a.console, 6.5), "sleeps")
+        check(r and 0.5 <= min(r) <= 5, "idle with --idle-poll-ms=1000: about 1 wake-up a second",
+              "sleeps per second between debug lines: " + fmt_rates(r))
+        before = debug_lines(a.console)[-1:]
+        rtts = []
+        for i in range(5):
+            # half-way through the first long sleep (it starts a second after
+            # the last answer): one the poller ended itself would be at once
+            # followed by fast polls, as the write marks traffic, and would
+            # hide a missing wake
+            time.sleep(1.5)
+            t0 = time.time()
+            r = udp_roundtrip(b"after a quiet spell %d" % i, timeout=3)
+            rtts.append(time.time() - t0 if r is not None and r["data"].startswith(b"after") else None)
+        time.sleep(2.5)  # a debug line after the last one
+        after = debug_lines(a.console)[-1:]
+        woken = counter(after[0], "woken") - counter(before[0], "woken") if before and after else None
+        ok = sorted(x for x in rtts if x is not None)
+        check(len(ok) == 5 and ok[2] < 0.15,
+              "a client's packet ends the uplink's 1 s sleep: the answer after a quiet spell is not held",
+              "round trips (ms): " + ", ".join("%.0f" % (x * 1000) if x is not None else "lost" for x in rtts))
+        check(woken is not None and woken >= 3, "those sleeps were ended by the writes", "woken +%s" % woken)
+        return
+
     # An ICMP error from a client is translated by the inner header it
     # carries (mirage-nat), so a client can aim one at any NAT entry,
     # another client's included: it must never be sent on a client link.
@@ -1163,7 +1261,7 @@ def router_suite(a):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("suite", choices=["raw", "router", "router-hostile"])
+    ap.add_argument("suite", choices=["raw", "router", "router-hostile", "router-idle"])
     ap.add_argument("--qemu-port", type=int, required=True)
     ap.add_argument("--my-port", type=int, required=True)
     ap.add_argument("--console", required=True)

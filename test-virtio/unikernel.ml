@@ -41,6 +41,10 @@ let rx_test =
   let doc = Arg.info ~doc:"none, split (1 KB RX buffers) or jumbo (LPE)" [ "rx-test" ] in
   Mirage_runtime.register_arg Arg.(value & opt string "none" doc)
 
+let idle_poll_ms =
+  let doc = Arg.info ~doc:"the uplink's poll interval after a second without traffic" [ "idle-poll-ms" ] in
+  Mirage_runtime.register_arg Arg.(value & opt int Igc.Nic.default_idle_poll_ms doc)
+
 let client_ip =
   let doc = Arg.info ~doc:"router mode: the test client's address" [ "client-ip" ] in
   Mirage_runtime.register_arg Arg.(value & opt string "10.137.0.50" doc)
@@ -431,7 +435,7 @@ let notify_unit () =
 (* The plain stack used by the slirp and raw modes; [on_nic] sees the NIC
    before its receive loop starts. *)
 let plain_stack ?(on_nic = ignore) () =
-  let* nic = N.connect ~qemu_igb:true ?rx_test:(rx_test_mode ()) () in
+  let* nic = N.connect ~qemu_igb:true ?rx_test:(rx_test_mode ()) ~idle_poll_ms:(idle_poll_ms ()) () in
   on_nic nic;
   let* eth = E.connect nic in
   let* arp = A.connect eth in
@@ -460,7 +464,7 @@ let plain_stack ?(on_nic = ignore) () =
       Lwt.return_unit);
   every 2 (fun () ->
       let s = N.get_stats_counters nic in
-      Log.info (fun m -> m "debug %a rx %ld tx %ld" N.pp_state nic s.rx_pkts s.tx_pkts));
+      Log.info (fun m -> m "debug %a rx %ld tx %ld ms=%Ld" N.pp_state nic s.rx_pkts s.tx_pkts (Int64.div (now ()) 1_000_000L)));
   let t0 = now () in
   let* lease = Igc.Dhcp.acquire dhcp in
   Log.info (fun m -> m "TEST dhcp-lease %a secs=%.2f" Igc.Dhcp.pp_lease lease (secs t0));
@@ -572,7 +576,7 @@ module Main (Client : Mirage_net.S) = struct
 
   let router client_net =
     let open Netcore in
-    let* uplink = Uplink.connect ~qemu_igb:true ?rx_test:(rx_test_mode ()) () in
+    let* uplink = Uplink.connect ~qemu_igb:true ?rx_test:(rx_test_mode ()) ~idle_poll_ms:(idle_poll_ms ()) () in
     let nat = My_nat.create ~max_entries:5000 in
     let config =
       {
@@ -631,9 +635,9 @@ module Main (Client : Mirage_net.S) = struct
         let c = Router.counters r in
         let s = N.get_stats_counters (Uplink.nic uplink) in
         Log.info (fun m ->
-            m "debug %a rx %ld tx %ld; router bad_checksum=%d unparseable=%d dns_redirected=%d arp_drops=%d"
+            m "debug %a rx %ld tx %ld; router bad_checksum=%d unparseable=%d dns_redirected=%d arp_drops=%d ms=%Ld"
               N.pp_state (Uplink.nic uplink) s.rx_pkts s.tx_pkts c.bad_checksum c.unparseable c.dns_redirected
-              (Uplink.arp_drops uplink)));
+              (Uplink.arp_drops uplink) (Int64.div (now ()) 1_000_000L)));
     every 10 (fun () -> mem "periodic");
     Log.info (fun m -> m "TEST router-ready");
     fst (Lwt.wait ())

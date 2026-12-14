@@ -28,6 +28,16 @@ let nat_table_size =
   in
   Mirage_runtime.register_arg Arg.(value & opt int 16_384 doc)
 
+let idle_poll_ms =
+  let doc =
+    Arg.info
+      ~doc:
+        "After a second without uplink traffic, poll the NIC every this many ms (1 to 1000) instead of every \
+         1 ms; a frame sent ends the wait at once. 1 polls every 1 ms throughout."
+      [ "idle-poll-ms" ]
+  in
+  Mirage_runtime.register_arg Arg.(value & opt int Igc.Nic.default_idle_poll_ms doc)
+
 let ipv4 =
   let doc =
     Arg.info ~doc:"Static uplink address with its prefix length (192.168.1.10/24); default: DHCP." [ "ipv4" ]
@@ -173,12 +183,12 @@ let status uplink router notifier () =
   let c = Router.counters router in
   let s = Igc.Nic.get_stats_counters nic in
   Fmt.str
-    "link=%s uplink=[%a] mac=%a rx_pkts=%lu tx_pkts=%lu rx_errors=%d rx_busy_drops=%d hw=[%a] bad_checksum=%d \
+    "link=%s uplink=[%a] mac=%a rx_pkts=%lu tx_pkts=%lu rx_errors=%d rx_busy_drops=%d hw=[%a] poll=[%a] bad_checksum=%d \
      unparseable=%d dns_redirected=%d arp_drops=%d link_down_drops=%d async_errors=%d mem_free=%.0f%% %s"
     (Option.value ~default:"down" (Igc.Nic.link nic))
     Fmt.(option ~none:(any "none") Uplink.pp_addr)
     (Uplink.addr uplink) Macaddr.pp (Uplink.mac uplink) s.Mirage_net.rx_pkts s.Mirage_net.tx_pkts
-    (Igc.Nic.rx_errors nic) (Igc.Nic.rx_busy_drops nic) Igc.Nic.pp_counters (Igc.Nic.hw_counters nic)
+    (Igc.Nic.rx_errors nic) (Igc.Nic.rx_busy_drops nic) Igc.Nic.pp_counters (Igc.Nic.hw_counters nic) Igc.Nic.pp_poller nic
     c.Router.bad_checksum c.unparseable c.dns_redirected (Uplink.arp_drops uplink) (Uplink.link_down_drops uplink)
     !async_errors
     (100. *. Memory_pressure.fraction_free ())
@@ -230,12 +240,13 @@ let start () =
   let notifier ~link =
     Option.map (fun config -> Notify.create ~config ~send:(qrexec_call qrexec) ~link ~bound:false ()) notify_config
   in
-  match static_addr () with
+  let idle_ms = idle_poll_ms () in
+  match if idle_ms < 1 || idle_ms > 1000 then Error "--idle-poll-ms: 1 to 1000" else static_addr () with
   | Error e -> degraded ?notifier:(notifier ~link:false) ~agent_listener ~shutdown_rq (bad_options e)
   | Ok static -> (
       let* uplink =
         Lwt.catch
-          (fun () -> Lwt.map Result.ok (Uplink.connect ()))
+          (fun () -> Lwt.map Result.ok (Uplink.connect ~idle_poll_ms:idle_ms ()))
           (fun e -> Lwt.return (Error (Printexc.to_string e)))
       in
       match uplink with

@@ -238,7 +238,8 @@ non-empty; the `--` lets qvm-prefs take a value that starts with `--`):
 --ipv4-gw=192.168.1.1 --ipv4-dns=192.168.1.1` instead of DHCP,
 `--nat-table-size=N`, `--net-name=NAME` (dom0 shows `Ethernet` without
 it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
-`--tor-qube=QUBE` (default `core-tor`; empty: none), `--notify=false`.
+`--tor-qube=QUBE` (default `core-tor`; empty: none), `--notify=false`,
+`--idle-poll-ms=N` (1 to 1000, default 10; see Polling below).
 
 ## What it does
 
@@ -297,9 +298,25 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   reassembly) before NAT, on both sides. mirage-nat rewrites checksums
   without checking them, so without this a corrupted packet would be
   forwarded with a valid checksum.
+- **Polling** (no interrupts): back-to-back while frames come; after
+  traffic (a unicast frame received, any frame sent) every 50 µs for 8
+  rounds, as an answer is likely, then every 1 ms; from a second after the
+  last traffic, every 10 ms (`--idle-poll-ms`), a sleep that the next frame
+  sent ends at once, so its answer is not held. Idle, that is about 100
+  wake-ups a second instead of about 900 (in QEMU 97 against 870, counted
+  by the guest).
+  Broadcast and multicast frames are delivered but are not traffic, so a
+  LAN's ARP chatter does not keep the driver at 1 ms. The cost: a frame
+  that comes unprompted after a quiet second waits up to 10 ms, and of a
+  burst in that time the frames past the RX ring's 512 are lost (`no_desc`
+  in `hw=[...]`; 512 full-size frames last 6 ms at 1 Gbit/s, 2.5 ms at
+  2.5 Gbit/s). The link is sampled once a second, by the clock.
+  `liteqube.NetStatus` shows `poll=[sleeps=N woken=N idle_ms=N]`: the
+  rate of `sleeps` is the driver's wake-ups per second, `woken` counts the
+  long sleeps a write ended.
 - **Not done**: IPv6 (not routed, as in the firewall), WiFi, jumbo frames,
-  offloads, MSI/interrupts (polled: back-to-back under load, every 1 ms when
-  idle), Wake-on-LAN, EEE tuning.
+  offloads, MSI/interrupts, Wake-on-LAN, EEE (left as the NIC powers up;
+  FreeBSD's igc turns it off).
 - **Notifications**, as liteqube's core-net sends them with NetworkManager
   (its wired variant sends only `liteqube.TorSetAP+<interface>` at ifup).
   To dom0's `liteqube.SignalWifi`: `ST-0` and `AP-` once the link has been
@@ -393,6 +410,11 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
     confirmed at once, not when that 10 s wait ends. A NAK, then a lost DISCOVER: DISCOVER
     again when the renewal's 10 s wait ends, not half the remaining lease
     later.
+  - Polling when idle (default layout only), from the debug lines' sleep
+    counts and the guest's clock: about 100 sleeps a second from a second
+    after the last traffic (97 here), also with an ARP broadcast for another
+    host every 300 ms; the link still sampled about once a second there, by
+    the clock (a check every so many poll rounds would come every 10 s).
   - Notifications, wired as in the Xen unikernel with the console standing
     in for qrexec: connected once at boot and nothing before, then nothing
     more through the renewals and flaps above; disconnected
@@ -443,6 +465,18 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   resolver are that client's address. Neither the first client's packet to
   that "gateway" nor its DNS reaches the second client; an on-link host is
   still reached.
+- **router-idle** (`test-peer.sh router-idle`): the router with
+  `--idle-poll-ms=1000`: about 1 sleep a second when idle (1.0 here); a
+  client's UDP datagram sent half-way through such a sleep gets its answer
+  as fast as without it (2–6 ms here, where the sleep would hold it about
+  500 ms), each write having ended one.
+- The idle-polling checks were also run against broken variants, and each
+  failed the check aimed at it: with `--idle-poll-ms=1` (the old 1 ms
+  polling) both rate checks (about 870 sleeps a second); with broadcasts
+  counted as traffic, the broadcast check (about 880); with the link checked
+  every 1000 rounds instead of by the clock, the sampling check (0.0 and 0.2
+  samples a second); without the write's wake, the round-trip check
+  (507–511 ms) and the wake count (none).
 - Checks added for a fix were also run against the code before that fix,
   and failed there: the isolation checks (the router before the audit), the
   DHCP renewal-flap check, and the dom0 script's checks for `status`, a
