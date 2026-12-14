@@ -1,0 +1,32 @@
+#!/bin/bash
+# Every QEMU test in this tree, one after another (they share ports):
+# slirp (TCP/UDP/DHCP through QEMU's user network), the raw-frame driver
+# suite in each RX layout, the router suite (also under a hostile lease),
+# the boot shim, and the dom0 script against fake Qubes tools. Builds first.
+# Prints one PASS/FAIL line per suite; exit 1 if any failed.
+set -uo pipefail
+Q="$(dirname "$(realpath "$0")")"
+. "$Q/env.sh"
+W=${WORKDIR:-$(mktemp -d)}
+fail=0
+(cd "$Q/../test-virtio" && make build >"$W/build-test.log" 2>&1) || { echo "FAIL build test-virtio"; exit 1; }
+(cd "$Q/../unikernel" && make build >"$W/build-xen.log" 2>&1) || { echo "FAIL build unikernel"; exit 1; }
+(cd "$Q/../hvmboot" && make >"$W/build-hvmboot.log" 2>&1) || { echo "FAIL build hvmboot"; exit 1; }
+suite() {  # name, command...
+  local name=$1 skips; shift
+  mkdir -p "$W/$name"
+  if WORKDIR="$W/$name" "$@" >"$W/$name.out" 2>&1; then
+    skips=$(grep '^INFO SKIP' "$W/$name.out" | sed 's/^INFO SKIP //; s/:.*//' | paste -sd, -)
+    echo "PASS $name: $(grep -c '^PASS' "$W/$name.out") checks${skips:+ (skipped: $skips)}"
+  else echo "FAIL $name:"; grep -E '^FAIL' "$W/$name.out" | sed 's/^/    /'; fail=1; fi
+}
+suite slirp "$Q/test-virtio.sh" 256 pc
+suite raw-none "$Q/test-peer.sh" raw none
+suite raw-split "$Q/test-peer.sh" raw split
+suite raw-jumbo "$Q/test-peer.sh" raw jumbo
+suite router "$Q/test-peer.sh" router
+suite router-hostile "$Q/test-peer.sh" router-hostile
+suite hvmboot "$Q/../hvmboot/test/run.sh" "$Q/../unikernel/dist/qubes-net.xen"
+suite dom0-script "$Q/../liteqube/test/run.sh"
+echo "logs in $W"
+exit $fail

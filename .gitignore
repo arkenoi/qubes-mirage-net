@@ -1,0 +1,7 @@
+scripts/__pycache__/
+hvmboot/*.o
+hvmboot/*.bin
+hvmboot/*.elf
+hvmboot/vmlinuz
+hvmboot/kernel/
+hvmboot/kernel.stage/

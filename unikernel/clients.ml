@@ -1,0 +1,192 @@
+(* From qubes-mirage-firewall 0.9.5's dispatcher.ml (Copyright 2015-2024,
+   the Qubes Mirage Firewall authors), modified for qubes-mirage-net; see
+   LICENSE.qubes-mirage-firewall.md.
+
+   The client side: a netback for every client vif that appears in
+   XenStore (backend/vif/<domid>/<n>), the client's Qubes firewall rules
+   from QubesDB (/qubes-firewall/<ip>/NNNN, re-read on every change), and
+   each frame handed to Netcore.Router. Unchanged in substance from the
+   firewall, except that the routing core is shared with the QEMU tests. *)
+
+open Lwt.Infix
+module Netback = Backend.Make (Xenstore.Make (Xen_os.Xs))
+module ClientEth = Ethernet.Make (Netback)
+module Router = Netcore.Router
+
+let src = Logs.Src.create "clients" ~doc:"Client qubes"
+
+module Log = (val Logs.src_log src : Logs.LOG)
+
+(* Frames waiting for room in one client's RX ring (netback blocks until the
+   client posts buffers): beyond this, dropped, so a client that stops
+   reading cannot fill our memory. *)
+let max_pending_writes = 256
+
+class client_iface eth ~domid ~(gateway_ip : Ipaddr.V4.t) ~client_ip client_mac =
+  let log_header = Fmt.str "dom%d:%a" domid Ipaddr.V4.pp client_ip in
+  object
+    val mutable rules = []
+    val mutable pending = 0
+    val mutable dropped = 0
+    val mutable send_errors = 0 (* per packet, and a hostile client can cause them: rate-limited *)
+    method get_rules : Pf_qubes.Parse_qubes.rule list = rules
+    method set_rules new_db = rules <- Dao.read_rules new_db client_ip
+    method my_mac = ClientEth.mac eth
+    method other_mac = client_mac
+    method my_ip = gateway_ip
+    method other_ip = client_ip
+
+    method writev proto fillfn =
+      if pending >= max_pending_writes then begin
+        dropped <- dropped + 1;
+        if dropped land 1023 = 1 then
+          Log.warn (fun f -> f "%s: not reading its ring, dropping (%d so far)" log_header dropped);
+        Lwt.return_unit
+      end
+      else begin
+        pending <- pending + 1;
+        Lwt.finalize
+          (fun () ->
+            Lwt.catch
+              (fun () ->
+                ClientEth.write eth client_mac proto fillfn >|= function
+                | Ok () -> ()
+                | Error e ->
+                    send_errors <- send_errors + 1;
+                    if send_errors land 1023 = 1 then
+                      Log.warn (fun f -> f "%s: error trying to send: @[%a@] (%d so far)" log_header
+                                   ClientEth.pp_error e send_errors))
+              (fun ex ->
+                (* Usually Netback_shutdown, because the client disconnected;
+                   or a ring the client filled with bad grant references *)
+                send_errors <- send_errors + 1;
+                if send_errors land 1023 = 1 then
+                  Log.warn (fun f -> f "%s: exception trying to send: @[%s@] (%d so far)" log_header
+                               (Printexc.to_string ex) send_errors);
+                Lwt.return_unit))
+          (fun () ->
+            pending <- pending - 1;
+            Lwt.return_unit)
+      end
+
+    method log_header = log_header
+  end
+
+(* Listen on a new client's interface, and follow its firewall rules. *)
+let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qubesDB =
+  let { Dao.ClientVif.domid; device_id } = vif in
+  Log.info (fun f -> f "Client %d:%d (IP: %a) ready" domid device_id Ipaddr.V4.pp client_ip);
+  let link = (iface :> Netcore.Fw_utils.client_link) in
+  let qubesdb_updater =
+    Lwt.catch
+      (fun () ->
+        let rec update current_db current_rules =
+          Qubes.DB.got_new_commit qubesDB (Dao.db_root client_ip) current_db >>= fun new_db ->
+          iface#set_rules new_db;
+          let new_rules = iface#get_rules in
+          if current_rules = new_rules then
+            Log.info (fun m -> m "Rules did not change for %a" Ipaddr.V4.pp client_ip)
+          else begin
+            Log.info (fun m ->
+                m "New firewall rules for %a@.%a" Ipaddr.V4.pp client_ip
+                  Fmt.(list ~sep:(any "@.") Pf_qubes.Parse_qubes.pp_rule)
+                  new_rules);
+            (* the new rules might deny connections the old ones allowed *)
+            Netcore.My_nat.remove_connections router.Router.nat client_ip
+          end;
+          update new_db new_rules
+        in
+        update Qubes.DB.KeyMap.empty [])
+      (function Lwt.Canceled -> Lwt.return_unit | e -> Lwt.fail e)
+  in
+  Cleanup.on_cleanup cleanup_tasks (fun () -> Lwt.cancel qubesdb_updater);
+  let fixed_arp = Netcore.Client_eth.ARP.create ~net:router.Router.clients link in
+  let fragment_cache = ref (Fragments.Cache.empty (256 * 1024)) in
+  let listener =
+    Lwt.catch
+      (fun () ->
+        Netback.listen backend ~header_size:Ethernet.Packet.sizeof_ethernet (fun frame ->
+            match Ethernet.Packet.of_cstruct frame with
+            | Error err ->
+                Log.debug (fun f -> f "%s: invalid Ethernet frame: %s" link#log_header err);
+                Lwt.return_unit
+            | Ok (eth, payload) -> (
+                match eth.Ethernet.Packet.ethertype with
+                | `ARP -> Router.client_handle_arp ~fixed_arp ~iface:link payload
+                | `IPv4 -> Router.client_handle_ipv4 fragment_cache ~iface:link ~router resolver payload
+                | `IPv6 -> Lwt.return_unit (* not routed, as in the firewall *)))
+        >|= Netcore.Fw_utils.or_raise "Listen on client interface" Netback.pp_error)
+      (function Lwt.Canceled -> Lwt.return_unit | e -> Lwt.fail e)
+  in
+  Cleanup.on_cleanup cleanup_tasks (fun () -> Lwt.cancel listener);
+  (* The cleanup tasks cancel both when the client goes away. A client
+     controls its netback rings (Netback.listen raises on a malformed
+     request): whatever it does, it loses its own link, not everyone's. *)
+  Lwt.async (fun () ->
+      Lwt.catch
+        (fun () -> Lwt.pick [ qubesdb_updater; listener ])
+        (fun e ->
+          Log.err (fun f -> f "%s: client link failed (%s): disconnected" link#log_header (Printexc.to_string e));
+          Cleanup.cleanup cleanup_tasks;
+          Lwt.return_unit));
+  Lwt.return_unit
+
+(* A new client vif was found in XenStore: connect to it. *)
+let add_client ~router ~resolver vif client_ip qubesDB ~cleanup_tasks =
+  Log.info (fun f -> f "add client vif %a with IP %a" Dao.ClientVif.pp vif Ipaddr.V4.pp client_ip);
+  let { Dao.ClientVif.domid; device_id } = vif in
+  Netback.make ~domid ~device_id >>= fun backend ->
+  ClientEth.connect backend >>= fun eth ->
+  let client_mac = Netback.frontend_mac backend in
+  let gateway_ip = Router.client_gw router in
+  let iface = new client_iface eth ~domid ~gateway_ip ~client_ip client_mac in
+  let link = (iface :> Netcore.Fw_utils.client_link) in
+  Cleanup.on_cleanup cleanup_tasks (fun () -> Router.remove_client router link);
+  (* waits while an older client still holds the address; cancelled if this
+     one goes first *)
+  let adding = Router.add_client router link in
+  Cleanup.on_cleanup cleanup_tasks (fun () -> Lwt.cancel adding);
+  Lwt.async (fun () ->
+      Lwt.catch
+        (fun () -> adding)
+        (function
+          | Lwt.Canceled -> Lwt.return_unit
+          | ex ->
+              Log.warn (fun f -> f "Error with client %a: %s" Dao.ClientVif.pp vif (Printexc.to_string ex));
+              Lwt.return_unit));
+  Lwt.catch
+    (fun () -> conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qubesDB)
+    (fun exn ->
+      Log.warn (fun f -> f "Error with client %a: %s" Dao.ClientVif.pp vif (Printexc.to_string exn));
+      Lwt.return_unit)
+
+(* Watch XenStore for clients coming and going. *)
+let wait_clients ~router ~resolver qubesDB =
+  let clients : Cleanup.t Dao.VifMap.t ref = ref Dao.VifMap.empty in
+  Dao.watch_clients @@ fun new_set ->
+  Dao.VifMap.iter
+    (fun key cleanup ->
+      if not (Dao.VifMap.mem key new_set) then begin
+        clients := Dao.VifMap.remove key !clients;
+        Log.info (fun f -> f "client %a has gone" Dao.ClientVif.pp key);
+        Cleanup.cleanup cleanup
+      end)
+    !clients;
+  Dao.VifMap.iter
+    (fun key ipaddr ->
+      if not (Dao.VifMap.mem key !clients) then begin
+        let cleanup_tasks = Cleanup.create () in
+        Lwt.async (fun () ->
+            Lwt.catch
+              (fun () -> add_client ~router ~resolver key ipaddr qubesDB ~cleanup_tasks)
+              (function
+                | Xs_protocol.Error _ ->
+                    Log.warn (fun f -> f "Client %a has not terminated its vif initialisation" Dao.ClientVif.pp key);
+                    Lwt.return_unit
+                | e ->
+                    Log.warn (fun f -> f "Client %a: %s" Dao.ClientVif.pp key (Printexc.to_string e));
+                    Lwt.return_unit));
+        clients := Dao.VifMap.add key cleanup_tasks !clients
+      end)
+    new_set;
+  Lwt.return_unit

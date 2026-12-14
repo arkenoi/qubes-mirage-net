@@ -1,0 +1,751 @@
+(* Polling driver for the Intel I225/I226 (igc) 2.5 GbE controller, as a
+   Mirage_net.S network device.
+
+   Transcribed from FreeBSD's sys/dev/igc: the reset, semaphore, PHY and
+   link sequences from igc_i225.c, igc_base.c, igc_mac.c and igc_phy.c
+   (BSD-3-Clause), the ring setup, the settle time after a reset and the
+   firmware handover from if_igc.c (BSD-2-Clause); both notices are in
+   LICENSE.freebsd-igc. One RX and one TX queue,
+   advanced descriptors, 2 KB buffers copied in both directions, no offloads,
+   no interrupts: the device is polled, back-to-back while frames flow and
+   every [idle_poll_us] when idle.
+
+   The same data path runs on QEMU's emulated 82576 ("-device igb"), which
+   shares the queue registers and descriptor formats; the test harness uses
+   that. The I225/I226-specific steps (device reset, GPY PHY reset, 2.5G
+   advertisement, PHPM) only run on real hardware. *)
+
+open Lwt.Syntax
+
+let src = Logs.Src.create "igc" ~doc:"Intel I225/I226 driver"
+
+module Log = (val Logs.src_log src : Logs.LOG)
+
+type family = I225 | I82576
+
+type hw = {
+  pci : Pci.dev;
+  bar : int;
+  family : family;
+  phy_addr : int;
+  mutable clear_semaphore_once : bool;
+}
+
+let rd hw r = Hw.rd32 (hw.bar + r)
+let wr hw r v = Hw.wr32 (hw.bar + r) v
+let flush hw = ignore (rd hw Regs.status)
+let ( let*? ) = Lwt_result.bind
+
+(* Poll [f] every [us] microseconds, at most [tries] times. *)
+let poll ~tries ~us f =
+  let rec go i =
+    if f () then Lwt.return true
+    else if i >= tries then Lwt.return false
+    else
+      let* () = Hw.sleep_us us in
+      go (i + 1)
+  in
+  go 1
+
+(* --- SW/FW semaphores (igc_get_hw_semaphore_i225, igc_put_hw_semaphore_generic,
+       igc_acquire_swfw_sync_i225, igc_release_swfw_sync_i225) --- *)
+
+let semaphore_tries = 2049
+
+let put_hw_semaphore hw =
+  let v = rd hw Regs.swsm in
+  wr hw Regs.swsm (v land lnot (Regs.swsm_smbi lor Regs.swsm_swesmbi))
+
+let get_hw_semaphore hw =
+  (* Reading SWSM with SMBI clear sets SMBI: the read that sees 0 wins it. *)
+  let smbi () = poll ~tries:semaphore_tries ~us:50 (fun () -> rd hw Regs.swsm land Regs.swsm_smbi = 0) in
+  let* got = smbi () in
+  let* got =
+    if got || not hw.clear_semaphore_once then Lwt.return got
+    else begin
+      (* "In rare circumstances, the SW semaphore may already be held
+         unintentionally. Clear the semaphore once before giving up." *)
+      hw.clear_semaphore_once <- false;
+      put_hw_semaphore hw;
+      smbi ()
+    end
+  in
+  if not got then Lwt.return (Error "SWSM.SMBI is stuck set")
+  else
+    let* got =
+      poll ~tries:semaphore_tries ~us:50 (fun () ->
+          wr hw Regs.swsm (rd hw Regs.swsm lor Regs.swsm_swesmbi);
+          rd hw Regs.swsm land Regs.swsm_swesmbi <> 0)
+    in
+    if got then Lwt.return (Ok ())
+    else (
+      put_hw_semaphore hw;
+      Lwt.return (Error "cannot take SWSM.SWESMBI"))
+
+let acquire_swfw_sync hw mask =
+  let fwmask = mask lsl 16 in
+  let rec go i =
+    if i >= 200 then Lwt.return (Error "SW_FW_SYNC timeout")
+    else
+      let*? () = get_hw_semaphore hw in
+      let sync = rd hw Regs.sw_fw_sync in
+      if sync land (fwmask lor mask) = 0 then begin
+        wr hw Regs.sw_fw_sync (sync lor mask);
+        put_hw_semaphore hw;
+        Lwt.return (Ok ())
+      end
+      else begin
+        put_hw_semaphore hw;
+        let* () = Hw.sleep_us 5000 in
+        go (i + 1)
+      end
+  in
+  go 0
+
+let release_swfw_sync hw mask =
+  (* FreeBSD spins forever here; give up after a while instead. *)
+  let rec go i =
+    let* r = get_hw_semaphore hw in
+    match r with
+    | Ok () ->
+        wr hw Regs.sw_fw_sync (rd hw Regs.sw_fw_sync land lnot mask);
+        put_hw_semaphore hw;
+        Lwt.return_unit
+    | Error e when i >= 10 ->
+        Log.err (fun m -> m "release_swfw_sync: %s" e);
+        Lwt.return_unit
+    | Error _ -> go (i + 1)
+  in
+  go 0
+
+let phy_mask hw = if hw.pci.Pci.fn = 1 then 0x04 else Regs.swfw_phy0_sm
+
+(* --- PHY access (igc_read/write_phy_reg_mdic, _gpy, __igc_access_xmdio_reg) --- *)
+
+let mdic_op hw word offset =
+  if offset > 0x1f then Lwt.return (Error (Fmt.str "PHY register %#x out of range" offset))
+  else begin
+    wr hw Regs.mdic (word lor (offset lsl Regs.mdic_reg_shift) lor (hw.phy_addr lsl Regs.mdic_phy_shift));
+    let last = ref 0 in
+    let* () = Hw.sleep_us 50 in
+    let* ready =
+      poll ~tries:(640 * 3) ~us:50 (fun () ->
+          last := rd hw Regs.mdic;
+          !last land Regs.mdic_ready <> 0)
+    in
+    let v = !last in
+    if not ready then Lwt.return (Error "MDI operation did not complete")
+    else if v land Regs.mdic_error <> 0 then Lwt.return (Error (Fmt.str "MDI error (PHY reg %#x)" offset))
+    else if (v land Regs.mdic_reg_mask) lsr Regs.mdic_reg_shift <> offset then
+      Lwt.return (Error "MDI offset mismatch")
+    else Lwt.return (Ok (v land 0xffff))
+  end
+
+let with_phy hw f =
+  let*? () = acquire_swfw_sync hw (phy_mask hw) in
+  let* r = f () in
+  let* () = release_swfw_sync hw (phy_mask hw) in
+  Lwt.return r
+
+(* Clause-22 register, or (MMD lsl 16) lor register for clause-45 through
+   MMDAC/MMDAAD (I225 GPY PHY). *)
+let rec phy_read hw reg =
+  let mmd = (reg lsr 16) land 0xffff and reg = reg land 0xffff in
+  if mmd = 0 then with_phy hw (fun () -> mdic_op hw Regs.mdic_op_read reg)
+  else
+    let*? () = phy_write hw Regs.mmdac mmd in
+    let*? () = phy_write hw Regs.mmdaad reg in
+    let*? () = phy_write hw Regs.mmdac (Regs.mmdac_func_data lor mmd) in
+    let*? v = phy_read hw Regs.mmdaad in
+    let*? () = phy_write hw Regs.mmdac 0 in
+    Lwt.return (Ok v)
+
+and phy_write hw reg data =
+  let mmd = (reg lsr 16) land 0xffff and reg = reg land 0xffff in
+  if mmd = 0 then
+    with_phy hw (fun () -> Lwt_result.map ignore (mdic_op hw (Regs.mdic_op_write lor (data land 0xffff)) reg))
+  else
+    let*? () = phy_write hw Regs.mmdac mmd in
+    let*? () = phy_write hw Regs.mmdaad reg in
+    let*? () = phy_write hw Regs.mmdac (Regs.mmdac_func_data lor mmd) in
+    let*? () = phy_write hw Regs.mmdaad data in
+    phy_write hw Regs.mmdac 0
+
+(* igc_phy_hw_reset_generic *)
+let phy_reset hw =
+  if rd hw Regs.manc land Regs.manc_blk_phy_rst_on_ide <> 0 then begin
+    Log.info (fun m -> m "PHY reset blocked by manageability firmware (MANC), skipping");
+    Lwt.return (Ok ())
+  end
+  else
+    with_phy hw (fun () ->
+        let ctrl = rd hw Regs.ctrl in
+        wr hw Regs.ctrl (ctrl lor Regs.ctrl_phy_rst);
+        flush hw;
+        let* () = Hw.sleep_us 100 in
+        wr hw Regs.ctrl ctrl;
+        flush hw;
+        let* () = Hw.sleep_us 150 in
+        let* () =
+          if hw.family <> I225 then Lwt.return_unit
+          else
+            let* ok = poll ~tries:100 ~us:100 (fun () -> rd hw Regs.i225_phpm land Regs.phpm_rst_compl <> 0) in
+            if not ok then Log.warn (fun m -> m "timeout waiting for PHY reset to complete");
+            Lwt.return_unit
+        in
+        Lwt.return (Ok ()))
+
+(* igc_power_up_phy_copper *)
+let phy_power_up hw =
+  let*? c = phy_read hw Regs.phy_control in
+  let*? () = phy_write hw Regs.phy_control (c land lnot Regs.mii_cr_power_down) in
+  let* () = Hw.sleep_us 300 in
+  Lwt.return (Ok ())
+
+(* igc_phy_setup_autoneg + igc_copper_link_autoneg: advertise every speed
+   the family supports, full duplex only at 1G/2.5G, no PAUSE (flow control
+   off). *)
+let phy_autoneg hw =
+  let*? adv = phy_read hw Regs.phy_autoneg_adv in
+  let*? t1000 = phy_read hw Regs.phy_1000t_ctrl in
+  let adv =
+    adv
+    land lnot (Regs.nway_ar_100tx_fd lor Regs.nway_ar_100tx_hd lor Regs.nway_ar_10t_fd
+               lor Regs.nway_ar_10t_hd lor Regs.nway_ar_asm_dir lor Regs.nway_ar_pause)
+    lor Regs.nway_ar_10t_hd lor Regs.nway_ar_10t_fd lor Regs.nway_ar_100tx_hd lor Regs.nway_ar_100tx_fd
+  in
+  let t1000 = t1000 land lnot (Regs.cr_1000t_hd lor Regs.cr_1000t_fd) lor Regs.cr_1000t_fd in
+  let*? () = phy_write hw Regs.phy_autoneg_adv adv in
+  let*? () = phy_write hw Regs.phy_1000t_ctrl t1000 in
+  let*? () =
+    if hw.family <> I225 then Lwt.return (Ok ())
+    else
+      let*? mg = phy_read hw Regs.aneg_multigbt_an_ctrl in
+      phy_write hw Regs.aneg_multigbt_an_ctrl (mg lor Regs.cr_2500t_fd)
+  in
+  let*? c = phy_read hw Regs.phy_control in
+  phy_write hw Regs.phy_control (c lor Regs.mii_cr_auto_neg_en lor Regs.mii_cr_restart_auto_neg)
+
+(* --- MAC reset (igc_disable_pcie_master_generic, igc_reset_hw_i225,
+       igc_get_auto_rd_done_generic) --- *)
+
+let reset hw =
+  wr hw Regs.ctrl (rd hw Regs.ctrl lor Regs.ctrl_gio_master_disable);
+  let* ok = poll ~tries:800 ~us:100 (fun () -> rd hw Regs.status land Regs.status_gio_master_enable = 0) in
+  if not ok then Log.warn (fun m -> m "PCIe master requests still pending before reset");
+  wr hw Regs.imc 0xffff_ffff;
+  wr hw Regs.rctl 0;
+  wr hw Regs.tctl Regs.tctl_psp;
+  flush hw;
+  let* () = Hw.sleep_us 10_000 in
+  let ctrl = rd hw Regs.ctrl in
+  wr hw Regs.ctrl (ctrl lor (match hw.family with I225 -> Regs.ctrl_dev_rst | I82576 -> Regs.ctrl_rst));
+  (* "Do not access device registers for at least 3 ms after DEV_RST"
+     (if_igc.c, igc_prepare_fatal_error_reset). *)
+  let* () = Hw.sleep_us 3_000 in
+  let* ok = poll ~tries:10 ~us:1000 (fun () -> rd hw Regs.eecd land Regs.eecd_auto_rd <> 0) in
+  (* "When auto config read does not complete, do not return with an error.
+     This can happen in situations where there is no eeprom." *)
+  if not ok then Log.info (fun m -> m "NVM auto-read not reported done after reset");
+  wr hw Regs.imc 0xffff_ffff;
+  ignore (rd hw Regs.icr);
+  Lwt.return_unit
+
+(* --- Device --- *)
+
+type error = [ Mirage_net.Net.error | `Hw of string ]
+
+let pp_error ppf = function
+  | #Mirage_net.Net.error as e -> Mirage_net.Net.pp_error ppf e
+  | `Hw s -> Fmt.pf ppf "igc: %s" s
+
+let n_rx = 512
+let n_tx = 256
+let buf_size = 2048
+let desc_size = 16
+let idle_poll_us = 1000
+
+(* Bounds on work queued behind a slow consumer: frames whose handler has
+   not finished (it may wait on ARP, a full client ring, ...), and writers
+   waiting for a TX descriptor. Beyond them, frames are dropped. *)
+let max_rx_inflight = 1024
+let max_tx_waiters = 64
+
+(* MTU 1500 plus the Ethernet header; the MAC appends the FCS (TX IFCS) and
+   strips it on receive (RCTL.SECRC). *)
+let max_tx_frame = 1514
+
+(* No VLAN support (CTRL.VME clear, Mirage drops 802.1Q frames), so the
+   largest frame delivered is the untagged maximum; with RCTL.LPE clear the
+   MAC already drops longer ones, this also covers the test LPE mode. *)
+let max_rx_frame = 1514
+
+(* 64-byte Ethernet minimum less the FCS. TCTL.PSP pads too; padding here as
+   well keeps stale ring-buffer bytes off the wire (CVE-2003-0001 class). *)
+let min_frame = 60
+
+(* Test-only receive layouts, so a harness can exercise frames that span
+   several buffers: [`Split] makes each buffer 1 KB, [`Jumbo] sets RCTL.LPE
+   with RLPML 9018 so 9000-byte frames reach the ring. *)
+type rx_test = [ `Split | `Jumbo ]
+
+type counters = {
+  mutable crcerrs : int;
+  mutable mpc : int;  (* missed: no room in the FIFO *)
+  mutable rnbc : int; (* arrived with no free descriptor *)
+  mutable ruc : int;  (* undersize *)
+  mutable roc : int;  (* oversize, dropped by the MAC *)
+}
+
+type t = {
+  hw : hw;
+  model : string;
+  mac : Macaddr.t;
+  rx_ring : Cstruct.t;
+  rx_bufs : Cstruct.t;
+  mutable rx_next : int;
+  tx_ring : Cstruct.t;
+  tx_bufs : Cstruct.t;
+  mutable tx_tail : int;
+  mutable tx_clean : int;
+  stats : Mirage_net.stats;
+  mutable active : bool;
+  mutable link : string option;
+  rx_test : rx_test option;
+  rx_limit : int; (* bytes the device may write into one RX buffer *)
+  mutable rx_discard : bool; (* inside a frame that spans RX buffers *)
+  mutable rx_errors : int; (* error-flagged, runt or oversize frames *)
+  mutable rx_multi : int; (* frames dropped for spanning RX buffers *)
+  mutable rx_inflight : int; (* frames handed to the listener, not finished *)
+  mutable rx_busy_drops : int; (* frames dropped at the [max_rx_inflight] cap *)
+  mutable tx_waiters : int; (* writers waiting for a free TX descriptor *)
+  hwc : counters;
+}
+
+let mac t = t.mac
+let mtu _ = 1500
+let get_stats_counters t = t.stats
+let reset_stats_counters t = Mirage_net.Stats.reset t.stats
+let model t = t.model
+let pci t = t.hw.pci
+let link t = t.link
+let rx_errors t = t.rx_errors
+let rx_busy_drops t = t.rx_busy_drops
+let rx_multi t = t.rx_multi
+
+(* Fold the clear-on-read hardware drop counters into [t.hwc]. *)
+let hw_counters t =
+  let c = t.hwc and r x = rd t.hw x in
+  c.crcerrs <- c.crcerrs + r Regs.crcerrs;
+  c.mpc <- c.mpc + r Regs.mpc;
+  c.rnbc <- c.rnbc + r Regs.rnbc;
+  c.ruc <- c.ruc + r Regs.ruc;
+  c.roc <- c.roc + r Regs.roc;
+  c
+
+let pp_counters ppf c =
+  Fmt.pf ppf "crcerrs=%d missed=%d no_desc=%d undersize=%d oversize=%d" c.crcerrs c.mpc c.rnbc c.ruc c.roc
+
+let read_mac hw =
+  let lo = rd hw (Regs.ral 0) and hi = rd hw (Regs.rah 0) in
+  let b = Bytes.create 6 in
+  for i = 0 to 3 do Bytes.set_uint8 b i ((lo lsr (8 * i)) land 0xff) done;
+  Bytes.set_uint8 b 4 (hi land 0xff);
+  Bytes.set_uint8 b 5 ((hi lsr 8) land 0xff);
+  Macaddr.of_octets_exn (Bytes.to_string b)
+
+let write_rar0 hw mac =
+  let s = Macaddr.to_octets mac in
+  let byte i = Char.code s.[i] in
+  wr hw (Regs.ral 0) (byte 0 lor (byte 1 lsl 8) lor (byte 2 lsl 16) lor (byte 3 lsl 24));
+  wr hw (Regs.rah 0) (byte 4 lor (byte 5 lsl 8) lor 0x8000_0000)
+
+let link_status hw =
+  let s = rd hw Regs.status in
+  if s land Regs.status_lu = 0 then None
+  else
+    let speed =
+      if s land Regs.status_speed_2500 <> 0 then "2500"
+      else
+        match s land Regs.status_speed_mask with
+        | 0 -> "10"
+        | x when x = Regs.status_speed_100 -> "100"
+        | _ -> "1000"
+    in
+    Some (Fmt.str "%s Mb/s %s" speed (if s land Regs.status_fd <> 0 then "full-duplex" else "half-duplex"))
+
+let rx_desc t i = Cstruct.sub t.rx_ring (i * desc_size) desc_size
+let tx_desc t i = Cstruct.sub t.tx_ring (i * desc_size) desc_size
+
+let rx_post t i =
+  let d = rx_desc t i in
+  Cstruct.LE.set_uint64 d 0 (Int64.of_int (Hw.addr t.rx_bufs + (i * buf_size)));
+  Cstruct.LE.set_uint64 d 8 0L
+
+(* Data path setup: igc_initialize_transmit_unit and
+   igc_initialize_receive_unit for a single queue. *)
+let setup_rings t =
+  let hw = t.hw in
+  let tx_pa = Hw.addr t.tx_ring in
+  wr hw Regs.tdlen (n_tx * desc_size);
+  wr hw Regs.tdbah (tx_pa lsr 32);
+  wr hw Regs.tdbal (tx_pa land 0xffff_ffff);
+  wr hw Regs.tdt 0;
+  wr hw Regs.tdh 0;
+  wr hw Regs.txdctl (Regs.tx_pthresh lor (Regs.tx_hthresh lsl 8) lor Regs.txdctl_queue_enable);
+  let tctl = rd hw Regs.tctl land lnot Regs.tctl_ct in
+  wr hw Regs.tctl
+    (tctl lor Regs.tctl_psp lor Regs.tctl_rtlc lor Regs.tctl_en
+    lor (Regs.collision_threshold lsl Regs.ct_shift));
+  (* RX: disabled while the ring is set up *)
+  let rctl = rd hw Regs.rctl in
+  wr hw Regs.rctl (rctl land lnot Regs.rctl_en);
+  let rctl =
+    rctl land lnot (3 lsl Regs.rctl_mo_shift)
+    land lnot (Regs.rctl_sbp lor Regs.rctl_lpe lor Regs.rctl_vfe lor Regs.rctl_upe lor Regs.rctl_mpe)
+    lor Regs.rctl_en lor Regs.rctl_bam lor Regs.rctl_secrc
+  in
+  let rctl =
+    if t.rx_test = Some `Jumbo then (wr hw Regs.rlpml 9018; rctl lor Regs.rctl_lpe) else rctl
+  in
+  (* no checksum offload: clear TCP/UDP offload *)
+  wr hw Regs.rxcsum (rd hw Regs.rxcsum land lnot 0x200);
+  let srrctl = (t.rx_limit lsr Regs.srrctl_bsizepkt_shift) lor Regs.srrctl_desctype_adv_onebuf in
+  let rx_pa = Hw.addr t.rx_ring in
+  wr hw Regs.rdlen (n_rx * desc_size);
+  wr hw Regs.rdbah (rx_pa lsr 32);
+  wr hw Regs.rdbal (rx_pa land 0xffff_ffff);
+  wr hw Regs.srrctl srrctl;
+  wr hw Regs.rdh 0;
+  wr hw Regs.rdt 0;
+  let rxdctl = rd hw Regs.rxdctl land lnot 0x1f1f1f in
+  wr hw Regs.rxdctl
+    (rxdctl lor Regs.rx_pthresh lor (Regs.rx_hthresh lsl 8) lor (Regs.rx_wthresh lsl 16)
+    lor Regs.rxdctl_queue_enable);
+  wr hw Regs.rctl rctl;
+  (* Hand all but one descriptor to the device (RDT = n-1). *)
+  for i = 0 to n_rx - 1 do rx_post t i done;
+  Hw.fence ();
+  wr hw Regs.rdt (n_rx - 1)
+
+(* --- TX --- *)
+
+let tx_reclaim t =
+  let rec go () =
+    if t.tx_clean <> t.tx_tail then begin
+      let d = tx_desc t t.tx_clean in
+      if Int32.to_int (Cstruct.LE.get_uint32 d 12) land Regs.txd_stat_dd <> 0 then begin
+        t.tx_clean <- (t.tx_clean + 1) mod n_tx;
+        go ()
+      end
+    end
+  in
+  go ()
+
+(* Wait for a free TX descriptor: at most [max_tx_waiters] writers wait, for
+   up to 100 ms each; none while the link is down, when the MAC does not
+   send and a full ring would only fill with stale frames. *)
+let wait_slot t =
+  let has_slot () =
+    tx_reclaim t;
+    (t.tx_tail + 1) mod n_tx <> t.tx_clean
+  in
+  if has_slot () then Lwt.return true
+  else if t.tx_waiters >= max_tx_waiters || t.link = None then Lwt.return false
+  else begin
+    t.tx_waiters <- t.tx_waiters + 1;
+    let rec go tries =
+      if has_slot () then Lwt.return true
+      else if tries >= 2000 || not t.active then Lwt.return false
+      else
+        let* () = Hw.sleep_us 50 in
+        go (tries + 1)
+    in
+    Lwt.finalize (fun () -> go 0) (fun () ->
+        t.tx_waiters <- t.tx_waiters - 1;
+        Lwt.return_unit)
+  end
+
+let rec write t ~size fill =
+  if not t.active then Lwt.return (Error `Disconnected)
+  else if size <= 0 || size > max_tx_frame then Lwt.return (Error `Invalid_length)
+  else if t.link = None then Lwt.return (Error (`Hw "link down"))
+  else
+    let* ok = wait_slot t in
+    if not ok then Lwt.return (Error (`Hw "TX ring full"))
+    else if not t.active then Lwt.return (Error `Disconnected)
+    else if (t.tx_tail + 1) mod n_tx = t.tx_clean then
+      (* another writer took the slot while this one was being woken *)
+      write t ~size fill
+    else begin
+      (* From here to the doorbell nothing yields, so concurrent writers
+         cannot claim the same slot. *)
+      let i = t.tx_tail in
+      let slot_buf = Cstruct.sub t.tx_bufs (i * buf_size) buf_size in
+      (* Zero what [fill] may write and the minimum-frame padding: Mirage's
+         encoders (Ipv4_packet's TOS and checksum fields, ...) assume a fresh
+         zeroed buffer, as mirage-net-solo5 and netfront hand out, and the
+         padding must not leak an earlier frame's bytes. *)
+      Cstruct.memset (Cstruct.sub slot_buf 0 (max size min_frame)) 0;
+      let len = fill (Cstruct.sub slot_buf 0 size) in
+      if len <= 0 || len > size then Lwt.return (Error `Invalid_length)
+      else begin
+        let len = max len min_frame in
+        let d = tx_desc t i in
+        Cstruct.LE.set_uint64 d 0 (Int64.of_int (Hw.addr slot_buf));
+        Cstruct.LE.set_uint32 d 8
+          (Int32.of_int
+             (len lor Regs.advtxd_dtyp_data lor Regs.advtxd_dcmd_dext lor Regs.advtxd_dcmd_ifcs
+            lor Regs.advtxd_dcmd_eop lor Regs.advtxd_dcmd_rs));
+        Cstruct.LE.set_uint32 d 12 (Int32.of_int (len lsl Regs.advtxd_paylen_shift));
+        t.tx_tail <- (i + 1) mod n_tx;
+        wr t.hw Regs.tdt t.tx_tail;
+        Mirage_net.Stats.tx t.stats (Int64.of_int len);
+        Lwt.return (Ok ())
+      end
+    end
+
+(* --- RX --- *)
+
+(* Exceptions from the listener: one per frame, and the LAN chooses the
+   frames, so logged the first time and then one in 1024 (solo5-xen's
+   console writes wait for xenconsoled). *)
+let listener_errors = ref 0
+
+(* Deliver up to [budget] completed frames; returns how many descriptors
+   were consumed. *)
+let rx_poll t budget fn =
+  let rec go n last =
+    if n >= budget then (n, last)
+    else
+      let i = t.rx_next in
+      let d = rx_desc t i in
+      let staterr = Int32.to_int (Cstruct.LE.get_uint32 d 8) land 0xffff_ffff in
+      if staterr land Regs.rxd_stat_dd = 0 then (n, last)
+      else begin
+        let len = Cstruct.LE.get_uint16 d 12 in
+        let eop = staterr land Regs.rxd_stat_eop <> 0 in
+        if t.rx_discard then begin
+          (* rest of a frame that did not fit one buffer: dropped whole *)
+          if eop then begin
+            t.rx_discard <- false;
+            t.rx_multi <- t.rx_multi + 1
+          end
+        end
+        else if not eop then t.rx_discard <- true
+        else if staterr land Regs.rxdext_staterr_rxe <> 0 || len < 14 || len > max_rx_frame
+                || len > t.rx_limit
+        then t.rx_errors <- t.rx_errors + 1
+        else if t.rx_inflight >= max_rx_inflight then t.rx_busy_drops <- t.rx_busy_drops + 1
+        else begin
+          let frame = Cstruct.create_unsafe len in
+          Cstruct.blit t.rx_bufs (i * buf_size) frame 0 len;
+          Mirage_net.Stats.rx t.stats (Int64.of_int len);
+          t.rx_inflight <- t.rx_inflight + 1;
+          Lwt.async (fun () ->
+              Lwt.finalize
+                (fun () ->
+                  Lwt.catch (fun () -> fn frame) (fun e ->
+                      incr listener_errors;
+                      if !listener_errors land 1023 = 1 then
+                        Log.warn (fun m ->
+                            m "listener raised %s (%d so far)" (Printexc.to_string e) !listener_errors);
+                      Lwt.return_unit))
+                (fun () ->
+                  t.rx_inflight <- t.rx_inflight - 1;
+                  Lwt.return_unit))
+        end;
+        rx_post t i;
+        t.rx_next <- (i + 1) mod n_rx;
+        go (n + 1) i
+      end
+  in
+  let n, last = go 0 (-1) in
+  if n > 0 then wr t.hw Regs.rdt last;
+  n
+
+let pp_state ppf t =
+  let hw = t.hw in
+  Fmt.pf ppf
+    "RDH=%d RDT=%d rx_next=%d TDH=%d TDT=%d tx_clean=%d tx_tail=%d rx_errors=%d rx_multi=%d \
+     rx_inflight=%d rx_busy_drops=%d tx_waiters=%d STATUS=%#x %a"
+    (rd hw Regs.rdh) (rd hw Regs.rdt) t.rx_next (rd hw Regs.tdh) (rd hw Regs.tdt) t.tx_clean t.tx_tail
+    t.rx_errors t.rx_multi t.rx_inflight t.rx_busy_drops t.tx_waiters (rd hw Regs.status) pp_counters
+    (hw_counters t)
+
+let check_link t =
+  let l = link_status t.hw in
+  if l <> t.link then begin
+    t.link <- l;
+    match l with
+    | Some s -> Log.info (fun m -> m "link up, %s" s)
+    | None -> Log.warn (fun m -> m "link down")
+  end
+
+let listen t ~header_size:_ fn =
+  let last_link_check = ref 0 in
+  let rec loop idle =
+    if not t.active then Lwt.return (Ok ())
+    else begin
+      let n = rx_poll t 64 fn in
+      tx_reclaim t;
+      incr last_link_check;
+      if !last_link_check >= 1000 then (last_link_check := 0; check_link t);
+      if n > 0 then
+        let* () = Lwt.pause () in
+        loop 0
+      else
+        let* () = Hw.sleep_us (if idle < 8 then 50 else idle_poll_us) in
+        loop (idle + 1)
+    end
+  in
+  loop 0
+
+(* Stop both queues, release the device to firmware (igc_release_hw_control)
+   and turn off bus mastering, so nothing is DMA'd into memory Xen is about
+   to take back. *)
+let disconnect t =
+  if t.active then begin
+    t.active <- false;
+    let hw = t.hw in
+    wr hw Regs.imc 0xffff_ffff;
+    wr hw Regs.rctl (rd hw Regs.rctl land lnot Regs.rctl_en);
+    wr hw Regs.tctl (rd hw Regs.tctl land lnot Regs.tctl_en);
+    wr hw Regs.rxdctl (rd hw Regs.rxdctl land lnot Regs.rxdctl_queue_enable);
+    wr hw Regs.txdctl (rd hw Regs.txdctl land lnot Regs.txdctl_queue_enable);
+    flush hw;
+    wr hw Regs.ctrl_ext (rd hw Regs.ctrl_ext land lnot Regs.ctrl_ext_drv_load);
+    Pci.set_command hw.pci (Pci.command hw.pci land lnot Pci.cmd_bus_master)
+  end;
+  Lwt.return_unit
+
+(* --- Discovery and bring-up --- *)
+
+(* QEMU's emulated 82576 is accepted only when [qemu_igb] is set (the test
+   harness): that code path follows QEMU's model, not real 82576 silicon. *)
+let family_of ~qemu_igb (d : Pci.dev) =
+  if d.vendor <> 0x8086 then None
+  else
+    match List.assoc_opt d.device Regs.igc_ids with
+    | Some name -> Some (I225, name)
+    | None ->
+        if qemu_igb && d.device = Regs.igb_82576_id then Some (I82576, "82576 (QEMU igb, test only)") else None
+
+let find ~qemu_igb =
+  let devs = Pci.scan () in
+  List.iter (fun d -> Log.info (fun m -> m "PCI %a" Pci.pp d)) devs;
+  List.find_map (fun d -> Option.map (fun f -> (d, f)) (family_of ~qemu_igb d)) devs
+
+let connect ?(qemu_igb = false) ?rx_test () =
+  match find ~qemu_igb with
+  | None -> Lwt.fail_with "igc: no supported Intel I225/I226 controller on the PCI bus"
+  | Some (pci, (family, model)) -> (
+      Log.info (fun m -> m "using %a: %s" Pci.pp pci model);
+      match Pci.mem_bar pci 0 with
+      | Error e -> Lwt.fail_with ("igc: " ^ e)
+      | Ok bar ->
+          Log.info (fun m -> m "BAR0 at %#x, %d KB" bar.Pci.base (bar.Pci.size / 1024));
+          let mapped = if bar.Pci.base = 0 || bar.Pci.size = 0 then -1 else Hw.map_mmio bar.Pci.base bar.Pci.size in
+          if mapped <> 0 then
+            Lwt.fail_with
+              (Fmt.str "igc: cannot map BAR0 at %#x (%d bytes): %s" bar.Pci.base bar.Pci.size
+                 (match mapped with
+                  | 1 -> "bad range"
+                  | 2 -> "no page tables for the low 512 GB"
+                  | 3 -> "out of page directories"
+                  | 4 -> "above 4 GB, which solo5-xen does not map for devices"
+                  | n -> Fmt.str "error %d" n))
+          else begin
+            (match Hw.pte_of bar.Pci.base with
+             | -2 -> Log.info (fun m -> m "BAR0 mapping: solo5-xen identity map")
+             | -1 -> Log.warn (fun m -> m "BAR0 mapping: not mapped after map_mmio")
+             | pde -> Log.info (fun m -> m "BAR0 mapping: PDE %#x" pde));
+            (* Memory decoding now; bus mastering only after the MAC reset, so
+               that a device left running by its previous owner cannot DMA
+               through stale ring addresses meanwhile. *)
+            let cmd = Pci.command pci in
+            Pci.set_command pci (cmd lor Pci.cmd_mem lor Pci.cmd_intx_disable land lnot Pci.cmd_bus_master);
+            let hw =
+              { pci; bar = bar.Pci.base; family; clear_semaphore_once = true;
+                phy_addr = (match family with I225 -> 0 | I82576 -> 1) }
+            in
+            Log.info (fun m -> m "CTRL=%#x STATUS=%#x before reset" (rd hw Regs.ctrl) (rd hw Regs.status));
+            let fail where e =
+              Pci.set_command pci (Pci.command pci land lnot Pci.cmd_bus_master);
+              Lwt.fail_with (Fmt.str "igc: %s: %s" where e)
+            in
+            (* attach: igc_init_phy_params_i225 resets the PHY and reads its ID *)
+            let* r = if family = I225 then phy_reset hw else Lwt.return (Ok ()) in
+            let* () = match r with Ok () -> Lwt.return_unit | Error e -> fail "PHY reset" e in
+            let* id1 = phy_read hw Regs.phy_id1 in
+            let* id2 = phy_read hw Regs.phy_id2 in
+            (match (id1, id2) with
+             | Ok a, Ok b -> Log.info (fun m -> m "PHY id %04x:%04x" a b)
+             | Error e, _ | _, Error e -> Log.warn (fun m -> m "PHY id read failed: %s" e));
+            (* igc_reset: take control, reset, init_hw *)
+            wr hw Regs.ctrl_ext (rd hw Regs.ctrl_ext lor Regs.ctrl_ext_drv_load);
+            let* () = reset hw in
+            Pci.set_command pci (Pci.command pci lor Pci.cmd_mem lor Pci.cmd_intx_disable lor Pci.cmd_bus_master);
+            wr hw Regs.wuc 0;
+            (* RAR0 is loaded from the NVM after the reset; a zero, multicast or
+               broadcast address means it was read too early or not at all. *)
+            let valid m =
+              let o = Macaddr.to_octets m in
+              o <> "\000\000\000\000\000\000" && Char.code o.[0] land 1 = 0
+            in
+            let* mac =
+              let m = read_mac hw in
+              if valid m then Lwt.return m
+              else
+                let* () = Hw.sleep_us 10_000 in
+                Lwt.return (read_mac hw)
+            in
+            let* () =
+              if valid mac then Lwt.return_unit
+              else fail "MAC address" (Fmt.str "invalid address %a in RAR0 after reset" Macaddr.pp mac)
+            in
+            write_rar0 hw mac;
+            for i = 1 to 15 do
+              wr hw (Regs.ral i) 0;
+              wr hw (Regs.rah i) 0
+            done;
+            for i = 0 to 127 do wr hw (Regs.mta i) 0 done;
+            for i = 0 to 127 do wr hw (Regs.vfta i) 0 done;
+            (* igc_setup_copper_link_i225 *)
+            let ctrl = rd hw Regs.ctrl in
+            wr hw Regs.ctrl
+              (ctrl lor Regs.ctrl_slu
+              land lnot (Regs.ctrl_frcspd lor Regs.ctrl_frcdpx lor 0x0800_0000 (* RFCE *) lor 0x1000_0000 (* TFCE *)));
+            if family = I225 then
+              wr hw Regs.i225_phpm (rd hw Regs.i225_phpm land lnot Regs.phpm_go_linkd);
+            let* r = phy_power_up hw in
+            let* () = match r with Ok () -> Lwt.return_unit | Error e -> fail "PHY power-up" e in
+            let* r = phy_autoneg hw in
+            let* () = match r with Ok () -> Lwt.return_unit | Error e -> fail "autonegotiation" e in
+            let t =
+              { hw; model; mac;
+                rx_ring = Hw.dma_alloc ~align:4096 (n_rx * desc_size);
+                rx_bufs = Hw.dma_alloc ~align:4096 (n_rx * buf_size);
+                rx_next = 0;
+                tx_ring = Hw.dma_alloc ~align:4096 (n_tx * desc_size);
+                tx_bufs = Hw.dma_alloc ~align:4096 (n_tx * buf_size);
+                tx_tail = 0; tx_clean = 0;
+                stats = Mirage_net.Stats.create (); active = true; link = None;
+                rx_test; rx_limit = (if rx_test = Some `Split then 1024 else buf_size);
+                rx_discard = false; rx_errors = 0; rx_multi = 0;
+                rx_inflight = 0; rx_busy_drops = 0; tx_waiters = 0;
+                hwc = { crcerrs = 0; mpc = 0; rnbc = 0; ruc = 0; roc = 0 } }
+            in
+            setup_rings t;
+            (* igc_if_init ends by taking control from firmware again (igc_get_hw_control). *)
+            wr hw Regs.ctrl_ext (rd hw Regs.ctrl_ext lor Regs.ctrl_ext_drv_load);
+            ignore (hw_counters t);
+            Log.info (fun m -> m "MAC %a, RX %d x %d B, TX %d x %d B, polling%s" Macaddr.pp mac n_rx t.rx_limit n_tx buf_size
+                         (match rx_test with None -> "" | Some `Split -> " (TEST: 1 KB RX buffers)"
+                                             | Some `Jumbo -> " (TEST: LPE, RLPML 9018)"));
+            (* Wait up to 5 s for link so the first DHCP packets are not lost. *)
+            let* _ = poll ~tries:50 ~us:100_000 (fun () -> link_status hw <> None) in
+            check_link t;
+            if t.link = None then Log.warn (fun m -> m "no link yet (cable? autonegotiation?)");
+            Lwt.return t
+          end)

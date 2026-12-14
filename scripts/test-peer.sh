@@ -1,0 +1,48 @@
+#!/bin/bash
+# Run the test unikernel under QEMU (TCG) against scripts/rawpeer.py:
+#   test-peer.sh raw [none|split|jumbo]   the igb is wired to the peer, which
+#                                         plays the LAN and abuses the driver
+#   test-peer.sh router                   igb on QEMU's user network (uplink),
+#                                         virtio-net wired to the peer, which
+#                                         plays a client qube
+#   test-peer.sh router-hostile           the same, with a static lease whose
+#                                         gateway and resolver are the client's
+#                                         address (what a rogue DHCP server
+#                                         could hand out)
+# Frames travel between QEMU and the peer as UDP datagrams on 127.0.0.1.
+set -uo pipefail
+Q="$(dirname "$(realpath "$0")")"
+IMG="$Q/../test-virtio/dist/igc-test.virtio"
+SUITE=${1:-raw}
+RXT=${2:-none}
+QP=${QP:-9301}; HP=${HP:-9302}; INBOUND=${INBOUND:-9208}
+W="${WORKDIR:-$(mktemp -d)}"
+cd "$W" || exit 1
+echo "workdir $W"
+rm -f console.log qemu.pid
+cleanup() { [ -f qemu.pid ] && kill "$(cat qemu.pid)" 2>/dev/null; }
+trap cleanup EXIT
+
+PEER="-netdev dgram,id=peer,local.type=inet,local.host=127.0.0.1,local.port=$QP,remote.type=inet,remote.host=127.0.0.1,remote.port=$HP"
+VNET="disable-legacy=off,disable-modern=on"
+if [ "$SUITE" = raw ]; then
+  NET="$PEER -device igb,netdev=peer -netdev user,id=n1,restrict=on -device virtio-net-pci,netdev=n1,$VNET"
+  ARGS="--mode=raw --rx-test=$RXT"
+else
+  NET="-netdev user,id=up,hostfwd=tcp:127.0.0.1:$INBOUND-:22 -device igb,netdev=up $PEER -device virtio-net-pci,netdev=peer,$VNET"
+  ARGS="--mode=router --logs=*:info,nat-trace:debug"
+  [ "$SUITE" = router-hostile ] && ARGS="$ARGS --uplink=hostile"
+fi
+# the peer must be listening before the guest's first DHCP DISCOVER
+python3 "$Q/rawpeer.py" "$SUITE" --qemu-port "$QP" --my-port "$HP" --console console.log \
+  --rx-test "$RXT" --inbound-port "$INBOUND" --monitor "$PWD/mon.sock" > peer.log 2>&1 &
+PEERPID=$!
+sleep 0.5
+# shellcheck disable=SC2086
+qemu-system-x86_64 -M pc -m 256 -nodefaults -no-reboot -display none \
+  -serial file:console.log -pidfile "$PWD/qemu.pid" -daemonize $NET \
+  -monitor "unix:$PWD/mon.sock,server,nowait" \
+  -kernel "$IMG" -append "$ARGS" || exit 1
+wait $PEERPID; rc=$?
+cat peer.log
+exit $rc

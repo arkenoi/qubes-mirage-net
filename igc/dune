@@ -1,0 +1,7 @@
+(library
+ (name igc)
+ (libraries cstruct lwt logs fmt ipaddr macaddr mirage-net mirage-sleep
+  mirage-mtime charrua charrua-client)
+ (foreign_stubs
+  (language c)
+  (names igc_stubs)))

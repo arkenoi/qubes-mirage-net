@@ -1,0 +1,1039 @@
+#!/usr/bin/env python3
+"""Raw Ethernet peer for the igc/netcore tests.
+
+QEMU's dgram netdev carries each Ethernet frame (no FCS) as one UDP datagram
+between QEMU and this script, so the peer controls every byte on the wire:
+it plays the LAN (DHCP server, gateway, hosts) in "raw" mode, or a client
+qube in "router" mode, and checks every frame the guest sends (checksums,
+minimum size, zeroed padding).
+
+  rawpeer.py raw    --qemu-port Q --my-port P --console FILE [--rx-test none|split|jumbo]
+  rawpeer.py router --qemu-port Q --my-port P --console FILE
+
+Prints PASS/FAIL/INFO lines; exit status 1 if anything failed.
+"""
+import argparse, os, queue, random, re, socket, struct, sys, threading, time
+
+# ---------------------------------------------------------------- packets
+
+def csum(data, init=0):
+    if len(data) % 2:
+        data += b"\0"
+    s = init + sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return s
+
+def cks(data, init=0):
+    return (~csum(data, init)) & 0xFFFF
+
+def ip2b(ip):
+    return socket.inet_aton(ip)
+
+def b2ip(b):
+    return socket.inet_ntoa(b)
+
+def mac2b(m):
+    return bytes(int(x, 16) for x in m.split(":"))
+
+def b2mac(b):
+    return ":".join("%02x" % x for x in b)
+
+BCAST = "ff:ff:ff:ff:ff:ff"
+
+def eth(dst, src, etype, payload):
+    return mac2b(dst) + mac2b(src) + struct.pack("!H", etype) + payload
+
+def ipv4(src, dst, proto, payload, ttl=64, ident=None, df=False, mf=False, off=0,
+         tos=0, bad=False, options=b"", total=None):
+    ihl = 5 + len(options) // 4
+    ident = random.randint(0, 0xFFFF) if ident is None else ident
+    flags = (0x4000 if df else 0) | (0x2000 if mf else 0) | (off // 8)
+    tl = ihl * 4 + len(payload) if total is None else total
+    h = struct.pack("!BBHHHBBH4s4s", 0x40 | ihl, tos, tl, ident, flags, ttl, proto, 0,
+                    ip2b(src), ip2b(dst)) + options
+    c = cks(h)
+    if bad:
+        c ^= 0x5A5A
+    return h[:10] + struct.pack("!H", c) + h[12:] + payload
+
+def pseudo(src, dst, proto, length):
+    return csum(ip2b(src) + ip2b(dst) + struct.pack("!BBH", 0, proto, length))
+
+def udp(src, dst, sport, dport, payload, bad=False, zero=False):
+    h = struct.pack("!HHHH", sport, dport, 8 + len(payload), 0)
+    c = 0 if zero else (cks(h + payload, pseudo(src, dst, 17, 8 + len(payload))) or 0xFFFF)
+    if bad:
+        c ^= 0x1234
+    return h[:6] + struct.pack("!H", c) + payload
+
+def tcp(src, dst, sport, dport, seq, ack, flags, payload=b"", win=65535, bad=False):
+    h = struct.pack("!HHIIBBHHH", sport, dport, seq & 0xFFFFFFFF, ack & 0xFFFFFFFF, 5 << 4,
+                    flags, win, 0, 0)
+    c = cks(h + payload, pseudo(src, dst, 6, len(h) + len(payload)))
+    if bad:
+        c ^= 0x00F0
+    return h[:16] + struct.pack("!H", c) + h[18:] + payload
+
+def icmp_echo(ident, seq, payload, typ=8, bad=False):
+    h = struct.pack("!BBHHH", typ, 0, 0, ident, seq)
+    c = cks(h + payload)
+    if bad:
+        c ^= 0x0F0F
+    return h[:2] + struct.pack("!H", c) + h[4:] + payload
+
+def arp(op, sha, spa, tha, tpa):
+    return struct.pack("!HHBBH6s4s6s4s", 1, 0x0800, 6, 4, op, mac2b(sha), ip2b(spa),
+                       mac2b(tha), ip2b(tpa))
+
+def fragment(ip_src, ip_dst, proto, payload, mtu=1500, ident=None, order=None):
+    """Split a transport payload into IPv4 fragments (returns IP packets)."""
+    ident = random.randint(0, 0xFFFF) if ident is None else ident
+    step = (mtu - 20) // 8 * 8
+    pieces = []
+    for off in range(0, len(payload), step):
+        chunk = payload[off:off + step]
+        mf = off + step < len(payload)
+        pieces.append(ipv4(ip_src, ip_dst, proto, chunk, ident=ident, mf=mf, off=off))
+    if order == "reverse":
+        pieces.reverse()
+    return pieces
+
+class Parsed:
+    pass
+
+def parse(frame):
+    p = Parsed()
+    p.raw = frame
+    p.dst, p.src = b2mac(frame[0:6]), b2mac(frame[6:12])
+    p.etype = struct.unpack("!H", frame[12:14])[0] if len(frame) >= 14 else None
+    p.ip = p.arp = None
+    if p.etype == 0x0806 and len(frame) >= 42:
+        (_, _, _, _, op, sha, spa, tha, tpa) = struct.unpack("!HHBBH6s4s6s4s", frame[14:42])
+        p.arp = (op, b2mac(sha), b2ip(spa), b2mac(tha), b2ip(tpa))
+    elif p.etype == 0x0800 and len(frame) >= 34:
+        ihl = (frame[14] & 15) * 4
+        tl = struct.unpack("!H", frame[16:18])[0]
+        flags = struct.unpack("!H", frame[20:22])[0]
+        p.ip = dict(ihl=ihl, total=tl, ident=struct.unpack("!H", frame[18:20])[0],
+                    mf=bool(flags & 0x2000), off=(flags & 0x1FFF) * 8, ttl=frame[22],
+                    proto=frame[23], src=b2ip(frame[26:30]), dst=b2ip(frame[30:34]),
+                    header=frame[14:14 + ihl], payload=frame[14 + ihl:14 + tl])
+    return p
+
+def transport_ok(ip):
+    """Checksum of an unfragmented (or reassembled) datagram."""
+    pl, proto = ip["payload"], ip["proto"]
+    if proto == 6:
+        return len(pl) >= 20 and csum(pl, pseudo(ip["src"], ip["dst"], 6, len(pl))) == 0xFFFF
+    if proto == 17:
+        return len(pl) >= 8 and (pl[6:8] == b"\0\0" or
+                                  csum(pl, pseudo(ip["src"], ip["dst"], 17, len(pl))) == 0xFFFF)
+    if proto == 1:
+        return len(pl) >= 8 and csum(pl) == 0xFFFF
+    return True
+
+# ---------------------------------------------------------------- results
+
+results = []
+
+def report(kind, name, detail=""):
+    results.append((kind, name))
+    print("%s %s%s" % (kind, name, (": " + detail) if detail else ""), flush=True)
+
+def check(cond, name, detail=""):
+    report("PASS" if cond else "FAIL", name, detail)
+    return cond
+
+def info(name, detail=""):
+    report("INFO", name, detail)
+
+# ---------------------------------------------------------------- the wire
+
+class Wire:
+    """UDP socket to QEMU; a receive thread that checks every frame from the
+    guest, answers ARP/DHCP as configured, and queues the rest."""
+
+    def __init__(self, my_port, qemu_port, min_len):
+        self.s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+        self.s.bind(("127.0.0.1", my_port))
+        self.qemu = ("127.0.0.1", qemu_port)
+        self.min_len = min_len
+        self.q = queue.Queue()
+        self.handlers = []  # fn(parsed) -> True if consumed
+        self.frames = 0
+        self.bad = []  # (what, hex) for frames that broke a wire rule
+        self.lock = threading.Lock()
+        self.guest_mac = None
+        threading.Thread(target=self._rx, daemon=True).start()
+
+    def send(self, frame):
+        self.s.sendto(frame, self.qemu)
+
+    def _violation(self, what, frame):
+        with self.lock:
+            if len(self.bad) < 50:
+                self.bad.append((what, frame[:80].hex()))
+
+    def _audit(self, p):
+        f = p.raw
+        if self.min_len and len(f) < self.min_len:
+            self._violation("runt %d bytes" % len(f), f)
+        if p.ip:
+            ip = p.ip
+            if csum(ip["header"]) != 0xFFFF:
+                self._violation("bad IP header checksum", f)
+            end = 14 + ip["total"]
+            if end > len(f):
+                self._violation("IP total length beyond frame", f)
+            elif any(f[end:]):
+                self._violation("non-zero padding after IP packet (leak)", f)
+            if not ip["mf"] and ip["off"] == 0 and not transport_ok(ip):
+                self._violation("bad L4 checksum proto %d" % ip["proto"], f)
+        elif p.arp:
+            if any(f[42:]):
+                self._violation("non-zero padding after ARP (leak)", f)
+
+    def _rx(self):
+        while True:
+            frame, _ = self.s.recvfrom(65536)
+            p = parse(frame)
+            with self.lock:
+                self.frames += 1
+            if self.guest_mac is None and p.etype in (0x0800, 0x0806):
+                self.guest_mac = p.src
+            self._audit(p)
+            if any(h(p) for h in list(self.handlers)):
+                continue
+            self.q.put((time.time(), p))
+
+    def drain(self):
+        while True:
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                return
+
+    def wait(self, pred, timeout=2.0):
+        """First queued frame matching [pred] within [timeout] (others are
+        dropped)."""
+        end = time.time() + timeout
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                return None
+            try:
+                _, p = self.q.get(timeout=left)
+            except queue.Empty:
+                return None
+            if pred(p):
+                return p
+
+    def collect(self, pred, timeout):
+        out, end = [], time.time() + timeout
+        while time.time() < end:
+            try:
+                _, p = self.q.get(timeout=max(0.01, end - time.time()))
+            except queue.Empty:
+                break
+            if pred(p):
+                out.append(p)
+        return out
+
+def reassemble(frags):
+    """frags: parsed IPv4 fragments of one datagram -> payload or None."""
+    frags = sorted(frags, key=lambda p: p.ip["off"])
+    data, expect = b"", 0
+    for p in frags:
+        if p.ip["off"] != expect:
+            return None
+        data += p.ip["payload"]
+        expect += len(p.ip["payload"])
+    if frags and frags[-1].ip["mf"]:
+        return None
+    return data
+
+def tail(path, pattern, timeout):
+    end = time.time() + timeout
+    rx = re.compile(pattern)
+    while time.time() < end:
+        try:
+            with open(path, errors="replace") as f:
+                for line in f:
+                    m = rx.search(line)
+                    if m:
+                        return m
+        except FileNotFoundError:
+            pass
+        time.sleep(0.2)
+    return None
+
+def hmp(sock_path, cmd):
+    """One QEMU human-monitor command over its unix socket."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock_path)
+    s.settimeout(2)
+    try:
+        s.recv(4096)  # banner and prompt
+        s.sendall(cmd.encode() + b"\n")
+        time.sleep(0.3)
+        return s.recv(4096).decode(errors="replace")
+    except socket.timeout:
+        return ""
+    finally:
+        s.close()
+
+def last_debug(path):
+    last = None
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                if " debug " in line:
+                    last = line.strip()
+    except FileNotFoundError:
+        pass
+    return last or ""
+
+def counter(line, name):
+    m = re.search(r"\b%s=(\d+)" % re.escape(name), line)
+    return int(m.group(1)) if m else None
+
+# ---------------------------------------------------------------- DHCP server
+
+class Dhcp:
+    """Enough of a DHCP server: OFFER/ACK; renewal #1 ACKed, renewal #2 NAKed,
+    then a new address. Leases are short so renewals happen during the run."""
+
+    def __init__(self, wire, my_mac, server_ip, first_ip, second_ip, lease):
+        self.w, self.mac, self.sip = wire, my_mac, server_ip
+        self.addr = first_ip
+        self.second = second_ip
+        self.lease = lease
+        self.refuse = set()  # requested addresses to NAK
+        self.ignore = 0  # REQUESTs to leave unanswered
+        self.events = []  # (time, what)
+        self.requests_seen = 0
+        wire.handlers.append(self.handle)
+
+    def options(self, msgtype, lease):
+        o = bytes([53, 1, msgtype, 54, 4]) + ip2b(self.sip)
+        if msgtype != 6:
+            o += bytes([1, 4]) + ip2b("255.255.255.0") + bytes([3, 4]) + ip2b(self.sip)
+            o += bytes([6, 4]) + ip2b(self.sip) + bytes([51, 4]) + struct.pack("!I", lease)
+        return o + b"\xff"
+
+    def reply(self, xid, chaddr, yiaddr, msgtype, lease):
+        bootp = struct.pack("!BBBBIHH4s4s4s4s16s64s128s", 2, 1, 6, 0, xid, 0, 0, b"\0" * 4,
+                            ip2b(yiaddr if msgtype != 6 else "0.0.0.0"), ip2b(self.sip),
+                            b"\0" * 4, chaddr, b"\0" * 64, b"\0" * 128)
+        payload = bootp + b"\x63\x82\x53\x63" + self.options(msgtype, lease)
+        dst_ip = "255.255.255.255"
+        pkt = ipv4(self.sip, dst_ip, 17, udp(self.sip, dst_ip, 67, 68, payload))
+        self.w.send(eth(BCAST, self.mac, 0x0800, pkt))
+
+    def handle(self, p):
+        if not (p.ip and p.ip["proto"] == 17 and len(p.ip["payload"]) > 8 + 240):
+            return False
+        u = p.ip["payload"]
+        if struct.unpack("!H", u[2:4])[0] != 67:
+            return False
+        b = u[8:]
+        xid = struct.unpack("!I", b[4:8])[0]
+        chaddr = b[28:44]
+        opts, i, msgtype, want = b[240:], 0, None, None
+        while i < len(opts) and opts[i] != 255:
+            if opts[i] == 0:
+                i += 1
+                continue
+            if i + 1 >= len(opts):
+                break
+            code, ln = opts[i], opts[i + 1]
+            if code == 53 and ln >= 1:
+                msgtype = opts[i + 2]
+            if code == 50 and ln == 4:
+                want = b2ip(opts[i + 2:i + 6])
+            i += 2 + ln
+        if want is None and b[12:16] != b"\0\0\0\0":
+            want = b2ip(b[12:16])  # ciaddr: renewing
+        now = time.time()
+        if msgtype == 1:  # DISCOVER
+            self.events.append((now, "discover"))
+            self.reply(xid, chaddr, self.addr, 2, self.lease)
+        elif msgtype == 3:  # REQUEST
+            self.requests_seen += 1
+            n = self.requests_seen
+            if self.ignore > 0:
+                self.ignore -= 1
+                self.events.append((now, "request%d %s ignored" % (n, want)))
+                return True
+            self.events.append((now, "request%d %s" % (n, want)))
+            if n == 3:  # second renewal: refuse, then hand out another address
+                self.reply(xid, chaddr, self.addr, 6, 0)
+                self.events.append((now, "nak"))
+                self.addr, self.lease = self.second, 3600
+            elif want in self.refuse:
+                self.reply(xid, chaddr, self.addr, 6, 0)
+                self.events.append((now, "nak"))
+            else:
+                self.reply(xid, chaddr, self.addr, 5, self.lease)
+                self.events.append((now, "ack %s" % self.addr))
+        return True
+
+# ---------------------------------------------------------------- raw tests
+
+def raw_suite(a):
+    w = Wire(a.my_port, a.qemu_port, min_len=60)
+    PEER_MAC, GW, GUEST, GUEST2, HOST = "02:00:00:00:00:01", "10.9.0.1", "10.9.0.15", "10.9.0.16", "10.9.0.7"
+    dhcp = Dhcp(w, PEER_MAC, GW, GUEST, GUEST2, lease=30)
+
+    def arp_responder(p):  # answer for the gateway and the test host
+        if p.arp and p.arp[0] == 1 and p.arp[4] in (GW, HOST):
+            w.send(eth(p.src, PEER_MAC, 0x0806, arp(2, PEER_MAC, p.arp[4], p.src, p.arp[2])))
+            return True
+        return False
+    w.handlers.append(arp_responder)
+
+    m = tail(a.console, r"TEST raw-ready", 300)
+    if not check(m is not None, "guest up (DHCP lease from the peer)"):
+        return
+    gmac = w.guest_mac
+    info("guest MAC", gmac)
+    rx_test = a.rx_test
+    w.drain()
+
+    def ping(size, dst_mac=None, ident=0x4242, seq=1, mangle=None, timeout=1.0, ip_dst=GUEST, **ipkw):
+        payload = os.urandom(size)
+        ic = icmp_echo(ident, seq, payload)
+        if mangle == "icmp":
+            ic = icmp_echo(ident, seq, payload, bad=True)
+        pkt = ipv4(HOST, ip_dst, 1, ic, bad=(mangle == "ip"), **ipkw)
+        w.send(eth(dst_mac or gmac, PEER_MAC, 0x0800, pkt))
+        r = w.wait(lambda p: p.ip and p.ip["proto"] == 1 and p.ip["dst"] == HOST and
+                   p.ip["payload"][:1] == b"\0" and
+                   struct.unpack("!HH", p.ip["payload"][4:8]) == (ident, seq), timeout)
+        return r, payload
+
+    # -- ARP
+    w.send(eth(BCAST, PEER_MAC, 0x0806, arp(1, PEER_MAC, HOST, "00:00:00:00:00:00", GUEST)))
+    r = w.wait(lambda p: p.arp and p.arp[0] == 2 and p.arp[2] == GUEST)
+    check(r is not None and r.arp[1] == gmac and r.arp[4] == HOST, "ARP reply for our address")
+    w.send(eth(BCAST, PEER_MAC, 0x0806, arp(1, PEER_MAC, HOST, "00:00:00:00:00:00", "10.9.0.99")))
+    check(w.wait(lambda p: p.arp and p.arp[0] == 2, 1.0) is None, "no ARP reply for someone else's address")
+
+    # -- every frame size: ICMP echo, payload 0..1472 (frames 42..1514)
+    limit = 1472 if rx_test != "split" else 1024 - 42
+    bad_sizes, t0 = [], time.time()
+    for size in range(0, 1473):
+        if size > limit and size % 10:
+            continue  # expected losses: sample them, each costs a timeout
+        r, payload = ping(size, seq=size, timeout=1.0 if size <= limit else 0.2)
+        ok = r is not None and r.ip["payload"][8:] == payload
+        if (size <= limit) != ok:
+            bad_sizes.append(size)
+    check(not bad_sizes, "ICMP echo at every size 0..1472 (expect replies up to %d)" % limit,
+          "%.1f s%s" % (time.time() - t0, ", wrong at %s" % bad_sizes[:10] if bad_sizes else ""))
+
+    # -- checksum verification by the stack (tcpip): informational, the
+    #    driver delivers frames as they are
+    r, _ = ping(64, mangle="ip")
+    info("tcpip answers a ping with a bad IP header checksum", "yes" if r else "no (dropped)")
+    r, _ = ping(64, mangle="icmp")
+    info("tcpip answers a ping with a bad ICMP checksum", "yes" if r else "no (dropped)")
+
+    def udp_echo(payload, bad=False, zero=False, sport=40000):
+        w.send(eth(gmac, PEER_MAC, 0x0800, ipv4(HOST, GUEST, 17, udp(HOST, GUEST, sport, 7, payload, bad=bad, zero=zero))))
+        return w.wait(lambda p: p.ip and p.ip["proto"] == 17 and p.ip["payload"][:4] == struct.pack("!HH", 7, sport), 1.0)
+
+    data = os.urandom(512)
+    r = udp_echo(data, sport=40001)
+    check(r is not None and r.ip["payload"][8:] == data, "UDP echo")
+    r = udp_echo(data, zero=True, sport=40002)
+    check(r is not None and r.ip["payload"][8:] == data, "UDP echo, sender without checksum (0)")
+    r = udp_echo(data, bad=True, sport=40003)
+    info("tcpip echoes UDP with a bad checksum", "yes" if r else "no (dropped)")
+
+    def syn(port, bad=False, sport=41000):
+        w.send(eth(gmac, PEER_MAC, 0x0800, ipv4(HOST, GUEST, 6, tcp(HOST, GUEST, sport, port, 1000, 0, 0x02, bad=bad))))
+        r = w.wait(lambda p: p.ip and p.ip["proto"] == 6 and p.ip["payload"][:4] == struct.pack("!HH", port, sport), 1.0)
+        if r is not None:  # reset what we opened
+            seq = struct.unpack("!I", r.ip["payload"][4:8])[0]
+            w.send(eth(gmac, PEER_MAC, 0x0800, ipv4(HOST, GUEST, 6, tcp(HOST, GUEST, sport, port, 1001, seq + 1, 0x14))))
+        return r
+    r = syn(7, sport=41001)
+    check(r is not None and r.ip["payload"][13] & 0x12 == 0x12, "TCP SYN -> SYN-ACK")
+    r = syn(7, bad=True, sport=41002)
+    info("tcpip answers a SYN with a bad TCP checksum", "yes" if r else "no (dropped)")
+
+    # -- oversize and jumbo frames: none may be delivered, whole or in part
+    before = last_debug(a.console)
+    sizes = [1515, 1518, 1519, 1522, 1600, 2000, 2047, 2048, 2049, 3000, 4000, 8000, 9000, 9014, 9018, 12000, 16000]
+    replies = 0
+    for i, size in enumerate(sizes):
+        payload = os.urandom(size - 14 - 20 - 8)
+        pkt = ipv4(HOST, GUEST, 1, icmp_echo(0x7777, i, payload))
+        w.send(eth(gmac, PEER_MAC, 0x0800, pkt))
+        if w.wait(lambda p: p.ip and p.ip["proto"] == 1 and p.ip["dst"] == HOST and
+                  p.ip["payload"][4:6] == b"\x77\x77", 0.5):
+            replies += 1
+    # The same sizes again (and, with 1 KB buffers, legal frames that span
+    # two), each frame a small echo request padded out: whatever part of such
+    # a frame got through (its first receive buffer, say) would hold a
+    # complete request and be answered. The largest frame one buffer holds,
+    # built the same way, must be answered (the control).
+    def padded_echo(size, seq):
+        frame = eth(gmac, PEER_MAC, 0x0800, ipv4(HOST, GUEST, 1, icmp_echo(0x7778, seq, b"part")))
+        return frame + os.urandom(size - len(frame))
+    def is_padded_reply(p):
+        return p.ip and p.ip["proto"] == 1 and p.ip["dst"] == HOST and p.ip["payload"][4:6] == b"\x77\x78"
+    ctl = limit + 42
+    w.send(padded_echo(ctl, 999))
+    control = w.wait(is_padded_reply, 1.0)
+    psizes = sizes + ([1025, 1300, 1514] if rx_test == "split" else [])
+    partial = 0
+    for i, size in enumerate(psizes):
+        w.send(padded_echo(size, i))
+        if w.wait(is_padded_reply, 0.5):
+            partial += 1
+    # an 802.1Q-tagged echo: the tag is legal on the wire, we do not do VLANs
+    tagged = mac2b(gmac) + mac2b(PEER_MAC) + b"\x81\x00\x00\x05\x08\x00" + \
+        ipv4(HOST, GUEST, 1, icmp_echo(0x7777, 99, os.urandom(100)))
+    w.send(tagged)
+    vlan_reply = w.wait(lambda p: p.ip and p.ip["payload"][4:6] == b"\x77\x77", 0.5)
+    time.sleep(2.5)
+    after = last_debug(a.console)
+    check(replies == 0, "%d oversize/jumbo frames (1515..16000 bytes) not delivered" % len(sizes),
+          "%d replies" % replies)
+    check(control is not None, "control: a %d-byte frame (one receive buffer) holding a small echo request and "
+          "padding is answered" % ctl)
+    check(partial == 0, "%d oversize or buffer-spanning frames holding a small echo request in their first bytes: "
+          "no part delivered" % len(psizes), "%d replies" % partial)
+    check(vlan_reply is None, "802.1Q-tagged frame not taken as untagged")
+    for name in ("oversize", "rx_errors", "rx_multi"):
+        b, c = counter(before, name), counter(after, name)
+        if b is not None and c is not None:
+            info("driver counter %s +%d" % (name, c - b))
+    r, _ = ping(min(1000, limit), seq=7001)
+    check(r is not None, "ping still works after the jumbo burst")
+
+    # -- frames for others: unicast filter, multicast
+    r, _ = ping(64, dst_mac="02:00:00:00:00:99", seq=7002)
+    check(r is None, "frame to another unicast MAC ignored")
+    r, _ = ping(64, dst_mac="01:00:5e:00:00:01", seq=7003)
+    check(r is None, "frame to a multicast MAC ignored")
+    r, _ = ping(64, dst_mac=BCAST, seq=7004)
+    info("ping in a broadcast frame answered", "yes" if r else "no")
+
+    # -- fragments
+    if rx_test == "split":
+        info("SKIP 3 fragment checks", "full-size fragments span two 1 KB buffers, which the driver drops")
+    else:
+        payload = os.urandom(4000)
+        ic = icmp_echo(0x5151, 1, payload)
+        for order in (None, "reverse"):
+            for f in fragment(HOST, GUEST, 1, ic, order=order):
+                w.send(eth(gmac, PEER_MAC, 0x0800, f))
+            frs = w.collect(lambda p: p.ip and p.ip["proto"] == 1 and p.ip["dst"] == HOST, 1.5)
+            data = reassemble(frs)
+            check(data is not None and data[8:] == payload and csum(data) == 0xFFFF,
+                  "4000-byte ping in fragments (%s order), fragmented reply" % (order or "in"),
+                  "%d reply fragments" % len(frs))
+        # a fragment that never completes, an overlapping pair, a fragment past 64 KB
+        f = fragment(HOST, GUEST, 1, icmp_echo(0x5252, 1, os.urandom(3000)))
+        w.send(eth(gmac, PEER_MAC, 0x0800, f[0]))
+        ov = os.urandom(800)
+        w.send(eth(gmac, PEER_MAC, 0x0800, ipv4(HOST, GUEST, 17, ov[:400], ident=0x99, mf=True, off=0)))
+        w.send(eth(gmac, PEER_MAC, 0x0800, ipv4(HOST, GUEST, 17, ov, ident=0x99, mf=False, off=200)))
+        w.send(eth(gmac, PEER_MAC, 0x0800, ipv4(HOST, GUEST, 17, os.urandom(100), ident=0x98, off=65528)))
+        w.send(eth(gmac, PEER_MAC, 0x0800, ipv4(HOST, GUEST, 17, os.urandom(16), ident=0x97, mf=True, off=8)))
+        r, _ = ping(200, seq=7005)
+        check(r is not None, "alive after incomplete, overlapping and out-of-range fragments")
+
+    # -- IP options, lying lengths, runts
+    r, _ = ping(64, seq=7006, options=b"\x01\x01\x01\x01")
+    info("ping with IP options (4 NOPs) answered", "yes" if r else "no")
+    weird = [
+        eth(gmac, PEER_MAC, 0x0800, b""),
+        eth(gmac, PEER_MAC, 0x0800, b"\x45"),
+        eth(gmac, PEER_MAC, 0x0806, b"\x00\x01"),
+        eth(gmac, PEER_MAC, 0x0800, ipv4(HOST, GUEST, 1, icmp_echo(1, 1, b"x" * 40), total=1400)),
+        eth(gmac, PEER_MAC, 0x0800, ipv4(HOST, GUEST, 1, icmp_echo(1, 1, b"x" * 40), total=10)),
+        eth(gmac, PEER_MAC, 0x0800, b"\x4f" + os.urandom(40)),
+        eth(gmac, PEER_MAC, 0x0800, b"\x46" + b"\x00" * 19),
+        eth(gmac, PEER_MAC, 0x0800, ipv4(HOST, GUEST, 6, b"\x00\x07")),
+        eth(gmac, PEER_MAC, 0x0800, ipv4(HOST, GUEST, 17, b"\x00\x07\x00\x07\x00\x03\x00\x00")),
+        eth(gmac, PEER_MAC, 0x0800, ipv4(HOST, GUEST, 17, b"\x00\x43\x00\x44\x00\x08\x00\x00")),
+        eth(gmac, PEER_MAC, 0x0800, ipv4(HOST, GUEST, 17, udp(HOST, GUEST, 67, 68, b"\x02" * 300))),
+        b"\x00" * 14,
+        mac2b(gmac),
+    ]
+    for f in weird:
+        w.send(f)
+    r, _ = ping(200, seq=7007)
+    check(r is not None, "alive after %d malformed and truncated frames" % len(weird))
+
+    # -- fuzz: random frames, including at the DHCP client (UDP 67->68)
+    rnd = random.Random(1)
+    for i in range(3000):
+        kind = rnd.randrange(6)
+        dst = gmac if rnd.random() < 0.8 else BCAST
+        if kind == 0:
+            f = eth(dst, PEER_MAC, rnd.choice([0x0800, 0x0806, 0x86DD, rnd.randrange(65536)]),
+                    bytes(rnd.randrange(256) for _ in range(rnd.randrange(0, 1500))))
+        elif kind == 1:  # IPv4 with random header fields
+            hdr = bytearray(ipv4(HOST, GUEST, rnd.choice([1, 6, 17, rnd.randrange(256)]),
+                                 bytes(rnd.randrange(256) for _ in range(rnd.randrange(0, 600)))))
+            for _ in range(rnd.randrange(1, 4)):
+                hdr[rnd.randrange(20)] = rnd.randrange(256)
+            f = eth(dst, PEER_MAC, 0x0800, bytes(hdr))
+        elif kind == 2:  # DHCP-looking garbage
+            body = bytearray(os.urandom(rnd.randrange(0, 600)))
+            if len(body) > 240:
+                body[236:240] = b"\x63\x82\x53\x63"
+            f = eth(dst, PEER_MAC, 0x0800, ipv4(GW, "255.255.255.255" if dst == BCAST else GUEST, 17,
+                                                 udp(GW, GUEST, 67, 68, bytes(body))))
+        elif kind == 3:  # TCP with random flags/options to the echo port
+            seg = bytearray(tcp(HOST, GUEST, 42000 + i, 7, rnd.randrange(1 << 32), rnd.randrange(1 << 32),
+                                rnd.randrange(256), os.urandom(rnd.randrange(0, 200))))
+            seg[12] = rnd.choice([0x50, 0x60, 0xF0, 0x00, 0x40])
+            f = eth(dst, PEER_MAC, 0x0800, ipv4(HOST, GUEST, 6, bytes(seg)))
+        elif kind == 4:  # ARP garbage
+            f = eth(dst, PEER_MAC, 0x0806, bytes(rnd.randrange(256) for _ in range(rnd.randrange(0, 60))))
+        else:  # ICMP with random types
+            body = bytes([rnd.randrange(256)]) + os.urandom(rnd.randrange(3, 300))
+            f = eth(dst, PEER_MAC, 0x0800, ipv4(HOST, GUEST, 1, body[:2] + b"\0\0" + body[2:]))
+        w.send(f)
+        if i % 200 == 199:
+            time.sleep(0.05)
+    time.sleep(1)
+    w.drain()
+    r, _ = ping(300, seq=7008, timeout=3)
+    check(r is not None, "alive after 3000 random frames")
+
+    # -- flood: more frames than the RX ring holds, as fast as we can send
+    t0 = time.time()
+    for i in range(20000):
+        w.send(eth(gmac, PEER_MAC, 0x0800, ipv4(HOST, GUEST, 17, udp(HOST, GUEST, 50000, 9, b"f" * 18))))
+    dt = time.time() - t0
+    time.sleep(2)
+    w.drain()
+    r, _ = ping(100, seq=7009, timeout=3)
+    check(r is not None, "alive after a 20000-frame flood", "%.0f frames/s offered" % (20000 / dt))
+
+    # -- DHCP: renewal at T1 (15 s of a 30 s lease) ACKed, the next NAKed
+    m = tail(a.console, r"TEST dhcp-changed", 80)
+    ev = dhcp.events
+    kinds = [e[1] for e in ev]
+    info("DHCP events", ", ".join("%s@%.1f" % (k, t - ev[0][0]) for t, k in ev))
+    req = [t for t, k in ev if k.startswith("request")]
+    if len(req) >= 2:
+        t1 = req[1] - req[0]
+        check(13 <= t1 <= 18, "first renewal at T1 (half of a 30 s lease)", "%.1f s" % t1)
+    else:
+        check(False, "first renewal at T1", "only %d REQUESTs" % len(req))
+    check("nak" in kinds and kinds.index("nak") < len(kinds) - 1 and "discover" in kinds[kinds.index("nak"):],
+          "after a NAK the client starts over with DISCOVER")
+    check(m is not None and GUEST2 in m.group(0) or (m is not None and tail(a.console, r"TEST dhcp-changed 10\.9\.0\.16", 1)),
+          "new address from the second lease reported (on_change)")
+
+    # -- link flap: the cable comes back in "another network" whose server
+    #    NAKs the old address and offers a new one
+    if a.monitor:
+        GUEST3 = "10.9.0.17"
+        dhcp.refuse.add(GUEST2)
+        dhcp.addr = GUEST3
+        dhcp.lease = 40  # renewal at 20 s, for the test after this one
+        n0 = len(dhcp.events)
+        hmp(a.monitor, "set_link peer off")
+        down = tail(a.console, r"link down", 10)
+        hmp(a.monitor, "set_link peer on")
+        m = tail(a.console, r"TEST dhcp-changed 10\.9\.0\.17", 40)
+        info("DHCP after the link flap", ", ".join(k for _, k in dhcp.events[n0:]))
+        check(down is not None, "link loss seen by the driver")
+        check(m is not None, "link back: lease re-confirmed at once, NAK, new address (not at T1, an hour away)")
+        r, _ = ping(64, seq=7100, timeout=3)
+        check(r is not None, "traffic flows after the link flap")
+
+        # -- the link drops and returns while a renewal waits for its answer
+        #    (the server ignores that REQUEST): the client confirms the lease
+        #    when its 10 s wait ends, not half the remaining lease later
+        def dhcp_event(start, pred, timeout):
+            end = time.time() + timeout
+            while time.time() < end:
+                for t, k in dhcp.events[start:]:
+                    if pred(k):
+                        return t
+                time.sleep(0.1)
+            return None
+        n1 = len(dhcp.events)
+        dhcp.ignore = 1
+        t_ign = dhcp_event(n1, lambda k: k.endswith("ignored"), 35)
+        if t_ign is not None:
+            time.sleep(1)
+            hmp(a.monitor, "set_link peer off")
+            time.sleep(2.5)
+            hmp(a.monitor, "set_link peer on")
+        t_next = dhcp_event(n1, lambda k: k.startswith("request") and not k.endswith("ignored"), 40)
+        info("DHCP around a flap during a renewal",
+             ", ".join("%s@%.1f" % (k, t - (t_ign or t)) for t, k in dhcp.events[n1:]))
+        check(t_ign is not None and t_next is not None and t_next - t_ign <= 15,
+              "link back during an unanswered renewal: lease confirmed when its wait ends",
+              "next REQUEST %s s after the ignored one" % ("%.1f" % (t_next - t_ign) if t_ign and t_next else "never"))
+
+    # -- every frame the guest sent
+    check(not w.bad, "all %d frames from the guest: >= 60 bytes, valid checksums, zero padding" % w.frames,
+          "; ".join("%s [%s]" % b for b in w.bad[:3]))
+
+
+# ---------------------------------------------------------------- router tests
+
+class MiniTcp:
+    """Just enough TCP for a client behind the router: handshake, windowed
+    send with go-back-N retransmission, in-order receive, FIN."""
+
+    def __init__(self, w, mac, gw_mac, src, dst, sport, dport):
+        self.w, self.mac, self.gw, self.src, self.dst = w, mac, gw_mac, src, dst
+        self.sport, self.dport = sport, dport
+        self.iss = random.randint(0, 1 << 31)
+        self.snd_una = self.snd_nxt = self.iss
+        self.rcv_nxt = None
+        self.received = b""
+        self.peer_win = 0
+
+    def seg(self, flags, payload=b"", seq=None):
+        s = self.snd_nxt if seq is None else seq
+        pkt = ipv4(self.src, self.dst, 6, tcp(self.src, self.dst, self.sport, self.dport, s,
+                                                 self.rcv_nxt or 0, flags, payload))
+        self.w.send(eth(self.gw, self.mac, 0x0800, pkt))
+
+    def mine(self, p):
+        return (p.ip and p.ip["proto"] == 6 and p.ip["src"] == self.dst and
+                p.ip["payload"][:4] == struct.pack("!HH", self.dport, self.sport))
+
+    def handle(self, p):
+        h = p.ip["payload"]
+        seq, ack = struct.unpack("!II", h[4:12])
+        off = (h[12] >> 4) * 4
+        flags = h[13]
+        self.peer_win = struct.unpack("!H", h[14:16])[0]
+        data = h[off:]
+        if flags & 0x10 and (ack - self.snd_una) % (1 << 32) <= (self.snd_nxt - self.snd_una) % (1 << 32):
+            self.snd_una = ack
+        if self.rcv_nxt is not None and data:
+            if seq == self.rcv_nxt:
+                self.received += data
+                self.rcv_nxt = (self.rcv_nxt + len(data)) % (1 << 32)
+            self.seg(0x10)
+        if flags & 0x01 and self.rcv_nxt is not None and seq == self.rcv_nxt:
+            self.rcv_nxt = (self.rcv_nxt + 1) % (1 << 32)
+            self.seg(0x10)
+            return "fin"
+        return flags
+
+    def connect(self, timeout=3):
+        self.seg(0x02)
+        self.snd_nxt = (self.snd_nxt + 1) % (1 << 32)
+        p = self.w.wait(self.mine, timeout)
+        if p is None or p.ip["payload"][13] & 0x12 != 0x12:
+            return p
+        self.rcv_nxt = (struct.unpack("!I", p.ip["payload"][4:8])[0] + 1) % (1 << 32)
+        self.handle(p)
+        self.seg(0x10)
+        return p
+
+    def echo(self, data, timeout=30):
+        """Send [data], expect it back."""
+        end = time.time() + timeout
+        base = self.snd_una
+        mss = 1400
+        while time.time() < end and len(self.received) < len(data):
+            sent = (self.snd_nxt - base) % (1 << 32)
+            acked = (self.snd_una - base) % (1 << 32)
+            window = min(self.peer_win or 8192, 32768)
+            if sent < len(data) and sent - acked < window:
+                chunk = data[sent:sent + mss]
+                self.seg(0x18, chunk)
+                self.snd_nxt = (self.snd_nxt + len(chunk)) % (1 << 32)
+                continue
+            p = self.w.wait(self.mine, 0.3)
+            if p is None:  # go back N
+                self.snd_nxt = self.snd_una
+                continue
+            self.handle(p)
+        return self.received[:len(data)] == data
+
+
+def router_suite(a):
+    w = Wire(a.my_port, a.qemu_port, min_len=0)
+    CMAC, CIP, GW = "00:16:3e:5e:6c:00", "10.137.0.50", "10.137.0.1"
+    HOST = "10.0.2.2"  # QEMU user network: the host
+
+    # host-side services reached through the router and QEMU's NAT
+    def tcp_echo_server(port):
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", port))
+        srv.listen(8)
+        def serve(c):
+            with c:
+                while True:
+                    d = c.recv(65536)
+                    if not d:
+                        return
+                    c.sendall(d)
+        def loop():
+            while True:
+                c, _ = srv.accept()
+                threading.Thread(target=serve, args=(c,), daemon=True).start()
+        threading.Thread(target=loop, daemon=True).start()
+    hits = {"8009": 0}
+    def tcp_trap(port):
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", port))
+        srv.listen(4)
+        def loop():
+            while True:
+                c, _ = srv.accept()
+                hits[str(port)] += 1
+                c.close()
+        threading.Thread(target=loop, daemon=True).start()
+    def udp_echo_server(port):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind(("127.0.0.1", port))
+        def loop():
+            while True:
+                d, peer = s.recvfrom(65536)
+                s.sendto(d, peer)
+        threading.Thread(target=loop, daemon=True).start()
+    tcp_echo_server(8003)
+    udp_echo_server(8004)
+    tcp_trap(8009)
+
+    m = tail(a.console, r"TEST router-ready", 300)
+    if not check(m is not None, "router up (uplink lease from QEMU)"):
+        return
+    m = tail(a.console, r"TEST router-uplink (\S+)", 5)
+    info("uplink", m.group(1) if m else "?")
+
+    # ARP for our gateway
+    w.send(eth(BCAST, CMAC, 0x0806, arp(1, CMAC, CIP, "00:00:00:00:00:00", GW)))
+    r = w.wait(lambda p: p.arp and p.arp[0] == 2 and p.arp[2] == GW, 2)
+    if not check(r is not None, "ARP: the router answers for the client gateway"):
+        return
+    gmac = r.arp[1]
+    # Qubes netvms proxy-ARP on client links (mirage-firewall answers for
+    # every address but the client's own), the link is point-to-point
+    w.send(eth(BCAST, CMAC, 0x0806, arp(1, CMAC, CIP, "00:00:00:00:00:00", "10.137.0.77")))
+    r = w.wait(lambda p: p.arp and p.arp[0] == 2, 1)
+    check(r is not None and r.arp[1] == gmac, "ARP: proxy answer for another address, with the router's MAC")
+    w.send(eth(BCAST, CMAC, 0x0806, arp(1, CMAC, CIP, "00:00:00:00:00:00", CIP)))
+    check(w.wait(lambda p: p.arp and p.arp[0] == 2, 1) is None, "ARP: no answer for the client's own address")
+
+    def send_ip(pkt):
+        w.send(eth(gmac, CMAC, 0x0800, pkt))
+
+    def udp_roundtrip(payload, dst=HOST, dport=8004, sport=None, bad=False, zero=False, badip=False,
+                      src=CIP, timeout=3, fragments=False):
+        sport = sport or random.randint(20000, 60000)
+        seg = udp(src, dst, sport, dport, payload, bad=bad, zero=zero)
+        if fragments:
+            for f in fragment(src, dst, 17, seg):
+                send_ip(f)
+        else:
+            send_ip(ipv4(src, dst, 17, seg, bad=badip))
+        frs = w.collect(lambda p: p.ip and p.ip["proto"] == 17 and p.ip["dst"] == src, timeout) \
+            if fragments or len(payload) > 1472 else \
+            [x for x in [w.wait(lambda p: p.ip and p.ip["proto"] == 17 and p.ip["dst"] == src and
+                                (p.ip["off"] > 0 or p.ip["payload"][2:4] == struct.pack("!H", sport)), timeout)] if x]
+        if not frs:
+            return None
+        if len(frs) == 1 and not frs[0].ip["mf"] and frs[0].ip["off"] == 0:
+            whole, first = frs[0].ip["payload"], frs[0]
+        else:
+            whole, first = reassemble(frs), frs[0]
+        if whole is None:
+            return None
+        ok_ck = csum(whole, pseudo(first.ip["src"], src, 17, len(whole))) == 0xFFFF or whole[6:8] == b"\0\0"
+        return dict(src=first.ip["src"], sport=struct.unpack("!H", whole[0:2])[0], data=whole[8:], ck=ok_ck)
+
+    if a.suite == "router-hostile":
+        # the unikernel runs with --uplink=hostile: a second client,
+        # 10.137.0.51, that logs whatever reaches it, and a lease whose
+        # gateway and resolver are that client's address, as a rogue DHCP
+        # server could hand out. Nothing of this client's may reach it.
+        C2 = "10.137.0.51"
+        sport = random.randint(20000, 60000)
+        send_ip(ipv4(CIP, C2, 17, udp(CIP, C2, sport, 9999, b"to the 'gateway'")))
+        got = tail(a.console, r"TEST client2-received proto=17 dport=9999", 1.5)
+        check(got is None, "hostile lease: packet to the 'gateway' (another client) not delivered to it")
+        q = struct.pack("!HHHHHH", 0x4242, 0x0100, 1, 0, 0, 0) + b"\x07example\x03com\x00" + struct.pack("!HH", 1, 1)
+        send_ip(ipv4(CIP, "10.139.1.1", 17, udp(CIP, "10.139.1.1", sport + 1, 53, q)))
+        got = tail(a.console, r"TEST client2-received proto=17 dport=53", 1.5)
+        check(got is None, "hostile lease: DNS not redirected to the 'resolver' (another client)")
+        data = os.urandom(500)
+        r = udp_roundtrip(data)
+        check(r is not None and r["data"] == data, "hostile lease: on-link host still reached through NAT")
+        return
+
+    data = os.urandom(1000)
+    r = udp_roundtrip(data)
+    check(r is not None and r["data"] == data and r["src"] == HOST and r["ck"], "UDP through NAT and back")
+
+    # An ICMP error from a client is translated by the inner header it
+    # carries (mirage-nat), so a client can aim one at any NAT entry,
+    # another client's included: it must never be sent on a client link.
+    # Aimed here at the response side of the client's own UDP flow, whose
+    # NAT port the router's nat-trace log gives.
+    sport = random.randint(20000, 60000)
+    r = udp_roundtrip(b"icmp-error probe", sport=sport)
+    m = tail(a.console, r"NAT udp %s:%d > %s:8004 = udp (\S+):(\d+) > " % (re.escape(CIP), sport, re.escape(HOST)), 3)
+    if check(r is not None and m is not None, "NAT translation in the nat-trace log"):
+        up, xp = m.group(1), int(m.group(2))
+        inner = ipv4(up, HOST, 17, udp(up, HOST, xp, 8004, b"12345678"))[:28]
+        err = struct.pack("!BBHI", 3, 3, 0, 0) + inner
+        err = err[:2] + struct.pack("!H", cks(err)) + err[4:]
+        w.drain()
+        send_ip(ipv4(CIP, HOST, 1, err))
+        back = w.wait(lambda p: p.ip and p.ip["proto"] == 1 and p.ip["payload"][0] == 3, 1.5)
+        check(back is None, "client ICMP error matching a NAT entry not sent back onto a client link")
+
+    # More unanswered ARP queries than the 64 waiting slots (a client probing
+    # dead LAN addresses) must not hold up a next hop that is resolved.
+    for i in range(80):
+        dst = "10.0.2.%d" % (100 + i)
+        send_ip(ipv4(CIP, dst, 17, udp(CIP, dst, 40000 + i, 9, b"probe")))
+    r = udp_roundtrip(b"after the probes", timeout=2)
+    check(r is not None and r["data"] == b"after the probes",
+          "80 unanswered ARP queries do not block traffic to a resolved next hop")
+    r = udp_roundtrip(data, zero=True)
+    check(r is not None and r["data"] == data, "UDP without checksum (0) forwarded")
+    big = os.urandom(3000)
+    r = udp_roundtrip(big, fragments=True)
+    check(r is not None and r["data"] == big and r["ck"], "3000-byte UDP: fragments reassembled, NATed, reply re-fragmented")
+
+    # checksum enforcement: the router must not forward (and so "repair") these
+    r = udp_roundtrip(data, bad=True, timeout=1.5)
+    check(r is None, "UDP with a bad checksum dropped, not forwarded with a fresh one")
+    r = udp_roundtrip(data, badip=True, timeout=1.5)
+    check(r is None, "packet with a bad IP header checksum dropped")
+    r = udp_roundtrip(data, src="10.137.0.99", timeout=1.5)
+    check(r is None, "spoofed source address dropped")
+
+    # TCP through NAT, both directions of data, checksums audited on the wire
+    t = MiniTcp(w, CMAC, gmac, CIP, HOST, random.randint(20000, 60000), 8003)
+    p = t.connect()
+    if check(p is not None and p.ip["payload"][13] & 0x12 == 0x12, "TCP handshake through NAT"):
+        blob = os.urandom(256 * 1024)
+        t0 = time.time()
+        check(t.echo(blob), "256 KB TCP echo through NAT", "%.1f s" % (time.time() - t0))
+        t.seg(0x11)
+    t2 = MiniTcp(w, CMAC, gmac, CIP, HOST, random.randint(20000, 60000), 8003)
+    bad = ipv4(CIP, HOST, 6, tcp(CIP, HOST, t2.sport, 8003, 1, 0, 0x02, bad=True))
+    send_ip(bad)
+    check(w.wait(t2.mine, 1.5) is None, "TCP SYN with a bad checksum dropped")
+
+    # firewall rule: drop tcp 8009
+    t3 = MiniTcp(w, CMAC, gmac, CIP, HOST, random.randint(20000, 60000), 8009)
+    p = t3.connect(timeout=2)
+    time.sleep(0.5)
+    check(p is None and hits["8009"] == 0, "rule 'action=drop proto=tcp dstports=8009-8009' enforced")
+
+    # DNS to the Qubes virtual resolvers, redirected to the uplink's
+    def dns_query(server, name, port=53):
+        qid = random.randint(0, 0xFFFF)
+        q = struct.pack("!HHHHHH", qid, 0x0100, 1, 0, 0, 0)
+        for part in name.split("."):
+            q += bytes([len(part)]) + part.encode()
+        q += b"\0" + struct.pack("!HH", 1, 1)
+        sport = random.randint(20000, 60000)
+        send_ip(ipv4(CIP, server, 17, udp(CIP, server, sport, port, q)))
+        p = w.wait(lambda p: p.ip and p.ip["proto"] == 17 and p.ip["payload"][2:4] == struct.pack("!H", sport), 5)
+        if p is None:
+            return None
+        u = p.ip["payload"]
+        return dict(src=p.ip["src"], sport=struct.unpack("!H", u[0:2])[0],
+                    id=struct.unpack("!H", u[8:10])[0], want=qid, ck=transport_ok(p.ip))
+    r = dns_query("10.139.1.1", "example.com")
+    if r is None:
+        info("SKIP 3 DNS checks", "no answer via 10.139.1.1 (QEMU's resolver needs the host's DNS)")
+    else:
+        check(r["src"] == "10.139.1.1" and r["sport"] == 53 and r["id"] == r["want"] and r["ck"],
+              "DNS to 10.139.1.1 redirected to the uplink resolver, answer from 10.139.1.1:53")
+        r2 = dns_query("10.139.1.2", "example.com")
+        check(r2 is not None and r2["src"] == "10.139.1.2", "DNS to 10.139.1.2 answered as 10.139.1.2")
+        check(dns_query("10.139.1.1", "example.com", port=5353) is None,
+              "virtual resolver: the same query to port 5353 dropped")
+
+    # nothing unsolicited from the LAN reaches the client
+    w.drain()
+    try:
+        c = socket.create_connection(("127.0.0.1", a.inbound_port), timeout=3)
+        c.settimeout(3)
+        try:
+            got = c.recv(10)
+        except socket.timeout:
+            got = b""
+        c.close()
+    except OSError:
+        got = b""
+    leaked = w.collect(lambda p: p.ip is not None and p.ip["proto"] == 6 and
+                       22 in struct.unpack("!HH", p.ip["payload"][:4]), 2)
+    check(not got and not leaked, "inbound connection from the LAN neither answered nor passed to the client",
+          "host got %r, %d frames to the client" % (got, len(leaked)))
+
+    # garbage from the client
+    rnd = random.Random(2)
+    for i in range(2000):
+        kind = rnd.randrange(3)
+        if kind == 0:
+            f = eth(gmac, CMAC, rnd.choice([0x0800, 0x0806]), bytes(rnd.randrange(256) for _ in range(rnd.randrange(0, 1500))))
+        elif kind == 1:
+            hdr = bytearray(ipv4(CIP, HOST, rnd.choice([1, 6, 17]), os.urandom(rnd.randrange(0, 400))))
+            hdr[rnd.randrange(20)] = rnd.randrange(256)
+            f = eth(gmac, CMAC, 0x0800, bytes(hdr))
+        else:
+            f = eth(gmac, CMAC, 0x0800, ipv4(CIP, HOST, 17, udp(CIP, HOST, rnd.randrange(1, 65536), rnd.randrange(1, 65536), os.urandom(rnd.randrange(0, 300)))))
+        w.send(f)
+        if i % 200 == 199:
+            time.sleep(0.05)
+    time.sleep(1)
+    w.drain()
+    r = udp_roundtrip(b"still here")
+    check(r is not None and r["data"] == b"still here", "router alive after 2000 random frames from the client")
+
+    dbg = last_debug(a.console)
+    info("router counters", " ".join("%s=%s" % (k, counter(dbg, k)) for k in ("bad_checksum", "unparseable", "dns_redirected", "arp_drops")))
+    check(not w.bad, "all %d frames to the client: valid checksums, zero padding" % w.frames,
+          "; ".join("%s [%s]" % b for b in w.bad[:3]))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("suite", choices=["raw", "router", "router-hostile"])
+    ap.add_argument("--qemu-port", type=int, required=True)
+    ap.add_argument("--my-port", type=int, required=True)
+    ap.add_argument("--console", required=True)
+    ap.add_argument("--rx-test", default="none")
+    ap.add_argument("--inbound-port", type=int, default=9208)
+    ap.add_argument("--monitor", help="QEMU HMP unix socket (link-flap test)")
+    a = ap.parse_args()
+    random.seed()
+    (raw_suite if a.suite == "raw" else router_suite)(a)
+    # the unikernel must not have hit an exception or abort
+    text = open(a.console, errors="replace").read()
+    raised = len(re.findall(r"listener raised", text))
+    if raised:
+        info("exceptions caught at the driver's receive boundary", str(raised))
+        for line in text.splitlines():
+            if "listener raised" in line:
+                info("first", line.strip()[:200])
+                break
+    check(not re.search(r"Fatal error|Solo5: abort|Uncaught exception|Lwt.async_exception|uncaught exception in a background", text),
+          "no fatal error or abort on the console")
+    fails = [n for k, n in results if k == "FAIL"]
+    print("SUMMARY %d passed, %d failed" % (sum(1 for k, _ in results if k == "PASS"), len(fails)))
+    sys.exit(1 if fails else 0)
+
+if __name__ == "__main__":
+    main()

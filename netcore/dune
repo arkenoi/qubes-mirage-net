@@ -1,0 +1,8 @@
+; Target-independent core of the core-net unikernel: forwarding, NAT and
+; Qubes firewall rules between client links and the igc uplink. Shared by
+; the Xen unikernel (../unikernel) and the QEMU router test (../test-virtio).
+(library
+ (name netcore)
+ (libraries igc cstruct lwt logs fmt ipaddr macaddr mirage-net ethernet
+  arp.mirage tcpip tcpip.ipv4 tcpip.udp tcpip.tcp tcpip.icmpv4 mirage-nat
+  pf-qubes dns dns-client mirage-crypto-rng mirage-mtime mirage-sleep))

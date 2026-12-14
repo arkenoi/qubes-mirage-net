@@ -1,0 +1,443 @@
+(* From qubes-mirage-firewall 0.9.5's dispatcher.ml (Copyright 2015-2024,
+   the Qubes Mirage Firewall authors), modified for qubes-mirage-net; see
+   LICENSE.qubes-mirage-firewall.md.
+
+   Forwarding between client links (Qubes vifs) and the physical uplink,
+   with the firewall's NAT and per-client Qubes firewall rules. What
+   changes from the firewall, which sits behind another netvm:
+
+   - the uplink is a LAN: its own address (DHCP) differs from the address
+     clients use as their gateway (/qubes-netvm-gateway), and packets go to
+     a next hop chosen per destination (Uplink.send_ipv4), not always to
+     one netvm;
+   - there is no netvm below to translate the Qubes virtual resolvers
+     (/qubes-netvm-primary-dns, -secondary-dns, normally 10.139.1.1/2), so
+     DNS to them is redirected to the uplink's resolvers;
+   - checksums are verified before NAT (Verify);
+   - forwarding is locked to direction: a packet from a client goes only to
+     the uplink, and only once NAT has given it our uplink address as its
+     source; a packet from the uplink goes only to a client link. Neither a
+     NAT entry (ICMP errors are matched by their inner header) nor a hostile
+     DHCP lease (a gateway or resolver equal to a client's address) can
+     turn a client's packet around towards another client, or send a LAN
+     packet back out. *)
+
+open Lwt.Infix
+open Fw_utils
+
+let src = Logs.Src.create "router" ~doc:"Packet forwarding"
+
+module Log = (val Logs.src_log src : Logs.LOG)
+
+(* One line per new translation, for the tests (--logs=nat-trace:debug). *)
+let nat_trace = Logs.Src.create "nat-trace" ~doc:"New NAT translations"
+
+module Nat_trace = (val Logs.src_log nat_trace : Logs.LOG)
+
+let pp_endpoints ppf (`IPv4 (ip, transport) : Nat_packet.t) =
+  let proto, sp, dp =
+    match transport with
+    | `UDP (u, _) -> ("udp", u.Udp_packet.src_port, u.Udp_packet.dst_port)
+    | `TCP (t, _) -> ("tcp", t.Tcp.Tcp_packet.src_port, t.Tcp.Tcp_packet.dst_port)
+    | `ICMP _ -> ("icmp", 0, 0)
+  in
+  Fmt.pf ppf "%s %a:%d > %a:%d" proto Ipaddr.V4.pp ip.Ipv4_packet.src sp Ipaddr.V4.pp ip.Ipv4_packet.dst dp
+
+type config = {
+  client_gw : Ipaddr.V4.t; (* our address on every client link *)
+  virtual_dns : Ipaddr.V4.t list; (* resolver addresses clients were given *)
+}
+
+type counters = {
+  mutable bad_checksum : int;
+  mutable unparseable : int;
+  mutable dns_redirected : int;
+}
+
+type t = {
+  config : config;
+  clients : Client_eth.t;
+  nat : My_nat.t;
+  uplink : Uplink.t;
+  mutable uplink_frags : Fragments.Cache.t;
+  memory_ok : unit -> bool;
+  dns_responses : (Udp_packet.t * string) Lwt_mvar.t;
+  counters : counters;
+}
+
+let create ~config ~nat ~uplink ~memory_ok =
+  {
+    config;
+    clients = Client_eth.create ~client_gw:config.client_gw;
+    nat;
+    uplink;
+    uplink_frags = Fragments.Cache.empty (256 * 1024);
+    memory_ok;
+    dns_responses = Lwt_mvar.create_empty ();
+    counters = { bad_checksum = 0; unparseable = 0; dns_redirected = 0 };
+  }
+
+let counters t = t.counters
+let add_client t = Client_eth.add_client t.clients
+let remove_client t = Client_eth.remove_client t.clients
+let client_gw t = t.config.client_gw
+
+let is_uplink_ip t ip =
+  match Uplink.ip t.uplink with Some u -> Ipaddr.V4.compare u ip = 0 | None -> false
+
+let is_gateway t ip =
+  match Uplink.gateway t.uplink with Some g -> Ipaddr.V4.compare g ip = 0 | None -> false
+
+(* Clients before the gateway: a lease cannot make a client's address
+   "the gateway". *)
+let classify t ip : Packet.host =
+  match ip with
+  | Ipaddr.V6 _ -> `External ip
+  | Ipaddr.V4 ip4 -> (
+      if Ipaddr.V4.compare ip4 t.config.client_gw = 0 || is_uplink_ip t ip4 then `Firewall
+      else
+        match Client_eth.classify t.clients ip with
+        | `Client _ as c -> c
+        | `Firewall -> `Firewall
+        | `External _ when is_gateway t ip4 -> `NetVM
+        | `External _ as e -> e)
+
+let resolve t : Packet.host -> Ipaddr.t option = function
+  | `Firewall -> Some (Ipaddr.V4 t.config.client_gw)
+  | `NetVM -> Option.map (fun g -> Ipaddr.V4 g) (Uplink.gateway t.uplink)
+  | #Client_eth.host as host -> Some (Client_eth.resolve t.clients host)
+
+(* The uplink resolver that stands in for virtual resolver [vdns]: the first
+   virtual address maps to the first DHCP resolver and so on, falling back to
+   the first resolver, then to the gateway (home routers forward DNS). *)
+let is_virtual_dns t ip = List.exists (fun x -> Ipaddr.V4.compare x ip = 0) t.config.virtual_dns
+
+(* Our own addresses, the clients', and the virtual resolvers: never a
+   destination on the uplink, whatever the DHCP server says. *)
+let is_internal t ip =
+  Ipaddr.V4.compare ip t.config.client_gw = 0
+  || is_uplink_ip t ip || is_virtual_dns t ip
+  || Option.is_some (Client_eth.lookup t.clients ip)
+
+let real_dns t vdns =
+  let rec index i = function
+    | [] -> None
+    | x :: r -> if Ipaddr.V4.compare x vdns = 0 then Some i else index (i + 1) r
+  in
+  match index 0 t.config.virtual_dns with
+  | None -> None
+  | Some i -> (
+      let usable = List.filter (fun d -> not (is_internal t d)) (Uplink.dns t.uplink) in
+      match usable with
+      | [] -> Option.bind (Uplink.gateway t.uplink) (fun g -> if is_internal t g then None else Some g)
+      | l -> Some (try List.nth l i with _ -> List.hd l))
+
+(* Transmission *)
+
+let fill_packet packet ~peer fragments b =
+  match Nat_packet.into_cstruct packet b with
+  | Error e ->
+      Log.msg (level_for "marshal") (fun f -> f "Failed to write packet to %a: %a" Ipaddr.V4.pp peer Nat_packet.pp_error e);
+      0
+  | Ok (n, frags) ->
+      fragments := frags;
+      n
+
+let transmit_ipv4 packet (iface : interface) =
+  Lwt.catch
+    (fun () ->
+      let fragments = ref [] in
+      iface#writev `IPv4 (fill_packet packet ~peer:iface#other_ip fragments)
+      >>= fun () ->
+      Lwt_list.iter_s
+        (fun f ->
+          let size = Cstruct.length f in
+          iface#writev `IPv4 (fun b ->
+              Cstruct.blit f 0 b 0 size;
+              size))
+        !fragments)
+    (fun ex ->
+      Log.msg (level_for "client write") (fun f ->
+          f "Failed to write packet to %a: %s" Ipaddr.V4.pp iface#other_ip (Printexc.to_string ex));
+      Lwt.return_unit)
+
+
+let transmit_uplink t packet =
+  let (`IPv4 (ip, _)) = packet in
+  let dst = ip.Ipv4_packet.dst in
+  Lwt.catch
+    (fun () ->
+      let fragments = ref [] in
+      Uplink.send_ipv4 t.uplink ~dst ~size:1500 (fill_packet packet ~peer:dst fragments)
+      >>= fun () ->
+      Lwt_list.iter_s
+        (fun f ->
+          let size = Cstruct.length f in
+          Uplink.send_ipv4 t.uplink ~dst ~size (fun b ->
+              Cstruct.blit f 0 b 0 size;
+              size))
+        !fragments)
+    (fun ex ->
+      Log.msg (level_for "uplink send") (fun f ->
+          f "Failed to send to %a on the uplink: %s" Ipaddr.V4.pp dst (Printexc.to_string ex));
+      Lwt.return_unit)
+
+(* A packet from a client, after NAT: to the uplink only, from our uplink
+   address only. mirage-nat leaves the outer source of an ICMP error as it
+   was, so a client's ICMP errors stop here: forwarded, they would carry
+   its private address onto the LAN, or (matched against another client's
+   NAT entry) reach that client. *)
+let send_from_client t packet =
+  let (`IPv4 (ip, _)) = packet in
+  let src = ip.Ipv4_packet.src and dst = ip.Ipv4_packet.dst in
+  if not (is_uplink_ip t src) then begin
+    Log.debug (fun f -> f "not forwarding from a client with source %a: %a" Ipaddr.V4.pp src Nat_packet.pp packet);
+    Lwt.return_unit
+  end
+  else if is_internal t dst then begin
+    Log.msg (level_for "client to internal") (fun f ->
+        f "dropping a client's packet translated to internal destination %a: %a" Ipaddr.V4.pp dst Nat_packet.pp
+          packet);
+    Lwt.return_unit
+  end
+  else transmit_uplink t packet
+
+(* A packet from the uplink, after NAT: to a client link only. *)
+let send_from_uplink t packet =
+  let (`IPv4 (ip, _)) = packet in
+  match Client_eth.lookup t.clients ip.Ipv4_packet.dst with
+  | Some client_link when Option.is_none (Client_eth.lookup t.clients ip.Ipv4_packet.src) ->
+      transmit_ipv4 packet (client_link :> interface)
+  | _ ->
+      Log.debug (fun f -> f "uplink packet not for a client after NAT, dropped: %a" Nat_packet.pp packet);
+      Lwt.return_unit
+
+(* NAT *)
+
+let translate t packet = My_nat.translate t.nat packet
+
+let add_nat_and_forward_ipv4 t packet =
+  match Uplink.ip t.uplink with
+  | None ->
+      Log.debug (fun f -> f "no uplink address yet, dropping %a" Nat_packet.pp packet);
+      Lwt.return_unit
+  | Some xl_host -> (
+      match My_nat.add_nat_rule_and_translate t.nat ~xl_host `NAT packet with
+      | Ok packet' ->
+          Nat_trace.debug (fun f -> f "NAT %a = %a" pp_endpoints packet pp_endpoints packet');
+          send_from_client t packet'
+      | Error e ->
+          Log.msg (level_for "nat add") (fun f -> f "Failed to add NAT rewrite rule: %s (%a)" e Nat_packet.pp packet);
+          Lwt.return_unit)
+
+(* Redirect this conversation to [host:port], from our uplink address. *)
+let nat_to t ~host ~port packet =
+  match (resolve t host, Uplink.ip t.uplink) with
+  | None, _ ->
+      Log.debug (fun f -> f "NAT target %a unknown, dropping" Packet.pp_host host);
+      Lwt.return_unit
+  | _, None -> Lwt.return_unit
+  | Some (Ipaddr.V6 _), _ ->
+      Log.msg (level_for "IPv6 NAT") (fun f -> f "Cannot NAT with IPv6");
+      Lwt.return_unit
+  | Some (Ipaddr.V4 target), Some xl_host -> (
+      match My_nat.add_nat_rule_and_translate t.nat ~xl_host (`Redirect (target, port)) packet with
+      | Ok packet' ->
+          Nat_trace.debug (fun f -> f "NAT %a = %a" pp_endpoints packet pp_endpoints packet');
+          send_from_client t packet'
+      | Error e ->
+          Log.msg (level_for "nat add") (fun f -> f "Failed to add NAT redirect rule: %s (%a)" e Nat_packet.pp packet);
+          Lwt.return_unit)
+
+let apply_rules t ~from (rules : ('a, 'b) Packet.t -> Packet.action Lwt.t) ~dst
+    (annotated_packet : ('a, 'b) Packet.t) : unit Lwt.t =
+  let packet = Packet.to_mirage_nat_packet annotated_packet in
+  rules annotated_packet >>= fun action ->
+  match (action, dst, from) with
+  | `Accept, `Client _, `Uplink -> send_from_uplink t packet
+  | `Accept, (`External _ | `NetVM), `Client -> send_from_client t packet
+  | `Accept, _, _ ->
+      Log.msg (level_for "bad accept") (fun f -> f "Bad rule: cannot accept %a without NAT" Nat_packet.pp packet);
+      Lwt.return_unit
+  | `NAT, _, `Client ->
+      Log.debug (fun f -> f "adding NAT rule for %a" Nat_packet.pp packet);
+      add_nat_and_forward_ipv4 t packet
+  | `NAT_to (host, port), _, `Client -> nat_to t packet ~host ~port
+  | (`NAT | `NAT_to _), _, `Uplink ->
+      Log.msg (level_for "bad nat") (fun f -> f "Bad rule: no NAT for packets from the uplink %a" Nat_packet.pp packet);
+      Lwt.return_unit
+  | `Drop reason, _, _ ->
+      Log.debug (fun f -> f "Dropped packet (%s) %a" reason Nat_packet.pp packet);
+      Lwt.return_unit
+
+(* Clients reach the virtual resolvers on port 53 only; what the rules
+   accept is redirected to the real resolver. *)
+let client_rules t resolver (p : ([ `Client of client_link ], Packet.host) Packet.t) =
+  let dst = p.ipv4_header.Ipv4_packet.dst in
+  if (match p.dst with `Client _ -> true | _ -> false) then
+    (* as Qubes' Linux netvms (FORWARD -i vif+ -o vif+ -j DROP) *)
+    Lwt.return (`Drop "traffic between client qubes")
+  else if not (is_virtual_dns t dst) then Rules.from_client resolver t.config.virtual_dns p
+  else
+    let port =
+      match p.transport_header with
+      | `UDP h -> Some h.Udp_packet.dst_port
+      | `TCP h -> Some h.Tcp.Tcp_packet.dst_port
+      | `ICMP _ -> None
+    in
+    match port with
+    | Some 53 -> (
+        Rules.from_client resolver t.config.virtual_dns p >|= function
+        | `NAT | `Accept -> (
+            match real_dns t dst with
+            | Some r ->
+                t.counters.dns_redirected <- t.counters.dns_redirected + 1;
+                `NAT_to (`External (Ipaddr.V4 r), 53)
+            | None -> `Drop "no resolver known on the uplink")
+        | a -> a)
+    | _ -> Lwt.return (`Drop "only port 53 on the virtual resolvers")
+
+(* Packets from the LAN *)
+
+let ipv4_from_uplink t packet =
+  if not (t.memory_ok ()) then Lwt.return_unit
+  else
+    let (`IPv4 (ip, transport)) = packet in
+    let src = classify t (Ipaddr.V4 ip.Ipv4_packet.src) in
+    let dst = classify t (Ipaddr.V4 ip.Ipv4_packet.dst) in
+    match src with
+    | `Client _ | `Firewall ->
+        Log.debug (fun f -> f "Frame from the LAN has an internal source address! %a" Nat_packet.pp packet);
+        Lwt.return_unit
+    | (`External _ | `NetVM) as src -> (
+        match translate t packet with
+        | Some frame -> send_from_uplink t frame
+        | None -> (
+            match (dst, transport) with
+            | `Firewall, `ICMP (h, payload) when h.Icmpv4_packet.ty = Icmpv4_wire.Echo_request && is_uplink_ip t ip.dst ->
+                (* ping of our LAN address: answered by the IP stack *)
+                let b = Cstruct.create (Icmpv4_wire.sizeof_icmpv4 + Cstruct.length payload) in
+                (match Icmpv4_packet.Marshal.into_cstruct h ~payload b with
+                 | Ok () -> Cstruct.blit payload 0 b Icmpv4_wire.sizeof_icmpv4 (Cstruct.length payload)
+                 | Error _ -> ());
+                Uplink.icmp_input t.uplink ~src:ip.src ~dst:ip.dst b
+            | _ -> (
+                match Packet.of_mirage_nat_packet ~src ~dst packet with
+                | None -> Lwt.return_unit
+                | Some packet -> apply_rules t ~from:`Uplink Rules.from_netvm ~dst packet)))
+
+(* Packets from clients *)
+
+let ipv4_from_client resolver t ~src packet =
+  if not (t.memory_ok ()) then Lwt.return_unit
+  else
+    match translate t packet with
+    | Some frame -> send_from_client t frame (* an existing connection or redirect *)
+    | None -> (
+        let (`IPv4 (ip, _transport)) = packet in
+        match classify t (Ipaddr.V4 ip.Ipv4_packet.src) with
+        | `Client _ | `Firewall -> (
+            let dst = classify t (Ipaddr.V4 ip.Ipv4_packet.dst) in
+            match Packet.of_mirage_nat_packet ~src:(`Client src) ~dst packet with
+            | None -> Lwt.return_unit
+            | Some firewall_packet -> apply_rules t ~from:`Client (client_rules t resolver) ~dst firewall_packet)
+        | `NetVM | `External _ ->
+            Log.msg (level_for "client source") (fun f ->
+                f "Frame from a client has an external source address! %a" Nat_packet.pp packet);
+            Lwt.return_unit)
+
+let count_error t = function
+  | `Bad_ip_checksum | `Bad_transport_checksum -> t.counters.bad_checksum <- t.counters.bad_checksum + 1
+  | `Parse _ -> t.counters.unparseable <- t.counters.unparseable + 1
+
+(** Handle an ARP message from a client. *)
+let client_handle_arp ~fixed_arp ~(iface : client_link) request =
+  match Arp_packet.decode request with
+  | Error e ->
+      Log.debug (fun f -> f "Ignored unknown ARP message: %a" Arp_packet.pp_error e);
+      Lwt.return_unit
+  | Ok arp -> (
+      match Client_eth.ARP.input fixed_arp arp with
+      | None -> Lwt.return_unit
+      | Some response ->
+          Lwt.catch
+            (fun () ->
+              iface#writev `ARP (fun b ->
+                  Arp_packet.encode_into response b;
+                  Arp_packet.size))
+            (fun ex ->
+              Log.msg (level_for "client ARP write") (fun f ->
+                  f "Failed to write ARP to %a: %s" Ipaddr.V4.pp iface#other_ip (Printexc.to_string ex));
+              Lwt.return_unit))
+
+(** Handle an IPv4 packet from a client ([cache] is that client's fragment
+    reassembly state). *)
+let client_handle_ipv4 cache ~(iface : client_link) ~router resolver packet =
+  let cache', r = Verify.of_ipv4_packet !cache ~now:(Mirage_mtime.elapsed_ns ()) packet in
+  cache := cache';
+  match r with
+  | Error e ->
+      count_error router e;
+      Log.debug (fun f -> f "%s: dropped: %a" iface#log_header Verify.pp_error e);
+      Lwt.return_unit
+  | Ok None -> Lwt.return_unit
+  | Ok (Some packet) ->
+      let (`IPv4 (ip, _)) = packet in
+      let src = ip.Ipv4_packet.src in
+      if Ipaddr.V4.compare src iface#other_ip = 0 then ipv4_from_client resolver router ~src:iface packet
+      else begin
+        Log.msg (level_for "client spoofing") (fun f ->
+            f "Incorrect source IP %a in IP packet from %a (dropping)" Ipaddr.V4.pp src Ipaddr.V4.pp
+              iface#other_ip);
+        Lwt.return_unit
+      end
+
+(* The resolver our own DNS client (dsthost rules) asks: the first one the
+   lease names, else the gateway. *)
+let own_resolver t =
+  match Uplink.dns t.uplink with d :: _ -> Some d | [] -> Uplink.gateway t.uplink
+
+let is_resolver t ip =
+  match own_resolver t with Some r -> Ipaddr.V4.compare r ip = 0 | None -> false
+
+(* One IPv4 packet from the uplink (raw, from the IP header on). Replies to
+   our own DNS client go to [dns_responses]: from the resolver it asks, port
+   53, to a port it holds. *)
+let uplink_ipv4 t raw =
+  let cache, r = Verify.of_ipv4_packet t.uplink_frags ~now:(Mirage_mtime.elapsed_ns ()) raw in
+  t.uplink_frags <- cache;
+  match r with
+  | Error e ->
+      count_error t e;
+      Log.debug (fun f -> f "uplink: dropped: %a" Verify.pp_error e);
+      Lwt.return_unit
+  | Ok None -> Lwt.return_unit
+  | Ok (Some (`IPv4 (header, `UDP (udp, payload))))
+    when is_uplink_ip t header.Ipv4_packet.dst
+         && My_nat.dns_port t.nat udp.Udp_packet.dst_port
+         && udp.Udp_packet.src_port = 53
+         && is_resolver t header.Ipv4_packet.src ->
+      Lwt_mvar.put t.dns_responses (udp, Cstruct.to_string payload)
+  | Ok (Some packet) -> ipv4_from_uplink t packet
+
+(* The DNS resolver used by firewall rules with host names. *)
+module Dns_client = Dns_client.Make (My_dns)
+
+let dns_resolver t =
+  let stack =
+    {
+      My_dns.nat = t.nat;
+      src_ip = (fun () -> Uplink.ip t.uplink);
+      nameserver = (fun () -> own_resolver t);
+      send = (fun ~src_port ~dst ~dst_port buf -> Uplink.udp_send t.uplink ~src_port ~dst ~dst_port buf);
+      responses = t.dns_responses;
+    }
+  in
+  let client = Dns_client.create stack in
+  Dns_client.getaddrinfo client Dns.Rr_map.A
+
+(* The uplink address changed: every translation is now wrong. *)
+let uplink_changed t =
+  My_nat.reset t.nat;
+  Log.info (fun f -> f "uplink re-addressed; NAT table cleared");
+  Lwt.return_unit

@@ -1,0 +1,4 @@
+# The generated dune.build cannot name local libraries: add ../igc and
+# ../netcore (symlinked here) to the executable's libraries.
+build::
+	@grep -q '(libraries igc netcore ' dune.build || sed -i 's/(libraries /(libraries igc netcore /' dune.build
