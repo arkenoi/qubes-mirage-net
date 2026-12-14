@@ -317,6 +317,26 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   FreeBSD's igc does by default: no EEE in the autonegotiation
   advertisement, no low-power idle (the boot log shows IPCNFG and EEER
   after). Not testable in QEMU.
+- **TSO** (TCP segmentation offload), in the driver only, EXPERIMENTAL:
+  `Nic.write_tso ~mss` hands the NIC one Ethernet + IPv4 + TCP frame of up
+  to 64 KB, a context descriptor (header lengths, MSS) and the frame in
+  2 KB buffers, and the NIC sends MSS-sized segments, setting in each the
+  IPv4 length, id and checksum and the TCP sequence number and checksum
+  (after FreeBSD's `igc_tso_setup` and `igc_isc_txd_encap`). TX
+  descriptors are now reclaimed a packet at a time, at the DD of its last
+  one. Nothing calls it yet: the vendored netback refuses GSO from client
+  qubes, and the router does not build large frames. The suite has the
+  test guest send large frames this way and checks every segment on the
+  wire: size, payload, sequence numbers, IP ids, options, checksums, and
+  that a frame whose segments would pass 1514 bytes is refused. QEMU's igb
+  differs from the I226 in what the suite cannot see: it parses the
+  headers itself and recomputes the TCP checksum from nothing, so the
+  header lengths in the context descriptor and the pseudo-header seed are
+  checked only against FreeBSD's code; and it clears FIN and PSH on every
+  segment. On the I226 the TCP flag mask registers decide which flags each
+  segment keeps; they stay at their reset values, as with FreeBSD, and the
+  boot log shows them (`TSO TCP flag masks`): the first and middle masks
+  should drop FIN (0x01) and PSH (0x08), the last should keep them.
 - **Polling** (no interrupts): back-to-back while frames come; after
   traffic (a unicast frame received, any frame sent) every 50 µs for 8
   rounds, as an answer is likely, then every 1 ms; from a second after the
@@ -334,7 +354,8 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   rate of `sleeps` is the driver's wake-ups per second, `woken` counts the
   long sleeps a write ended.
 - **Not done**: IPv6 (not routed, as in the firewall), WiFi, jumbo frames,
-  TX offloads (checksums, TSO), MSI/interrupts, Wake-on-LAN.
+  TX checksum offload for single frames, GSO from client qubes and
+  coalescing (GRO) towards them, MSI/interrupts, Wake-on-LAN.
 - **Notifications**, as liteqube's core-net sends them with NetworkManager
   (its wired variant sends only `liteqube.TorSetAP+<interface>` at ifup).
   To dom0's `liteqube.SignalWifi`: `ST-0` and `AP-` once the link has been

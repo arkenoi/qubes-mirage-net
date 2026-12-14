@@ -341,6 +341,9 @@ type t = {
   mutable woken : int; (* long sleeps that [wake] ended early *)
   mutable link_checks : int; (* link samples, about one a second *)
   mutable link_flaps : int; (* down-and-up between two samples, from ICR.LSC *)
+  tx_eop : int array; (* the packet starting at descriptor i ends at tx_eop.(i) *)
+  mutable tso_frames : int;
+  mutable tso_segments : int;
   (* the NIC's checksum verdicts on delivered frames: TCP/UDP right, IPv4
      header only checked, an error, nothing checked *)
   mutable csum_good : int;
@@ -430,6 +433,14 @@ let setup_rings t =
   wr hw Regs.tdt 0;
   wr hw Regs.tdh 0;
   wr hw Regs.txdctl (Regs.tx_pthresh lor (Regs.tx_hthresh lsl 8) lor Regs.txdctl_queue_enable);
+  (* The TCP flags TSO keeps in the first, middle and last segment: left at
+     their reset values, as FreeBSD's igc does (it only offers them as
+     sysctls), and logged, as FIN and PSH must survive on the last one only.
+     QEMU's igb does not model them (it clears FIN and PSH on every segment). *)
+  (let l = rd hw Regs.dtxtcpflgl and h = rd hw Regs.dtxtcpflgh in
+   Log.info (fun m ->
+       m "TSO TCP flag masks: first %#x, middle %#x, last %#x" (l land 0xfff) ((l lsr 16) land 0xfff)
+         (h land 0xfff)));
   let tctl = rd hw Regs.tctl land lnot Regs.tctl_ct in
   wr hw Regs.tctl
     (tctl lor Regs.tctl_psp lor Regs.tctl_rtlc lor Regs.tctl_en
@@ -468,25 +479,32 @@ let setup_rings t =
 
 (* --- TX --- *)
 
+(* Descriptors come back a packet at a time: only a packet's last
+   descriptor (EOP) has RS, so only it gets DD, once the NIC is done with
+   all of them; [t.tx_eop.(first)] is its index. *)
 let tx_reclaim t =
   let rec go () =
     if t.tx_clean <> t.tx_tail then begin
-      let d = tx_desc t t.tx_clean in
+      let eop = t.tx_eop.(t.tx_clean) in
+      let d = tx_desc t eop in
       if Int32.to_int (Cstruct.LE.get_uint32 d 12) land Regs.txd_stat_dd <> 0 then begin
-        t.tx_clean <- (t.tx_clean + 1) mod n_tx;
+        t.tx_clean <- (eop + 1) mod n_tx;
         go ()
       end
     end
   in
   go ()
 
-(* Wait for a free TX descriptor: at most [max_tx_waiters] writers wait, for
-   up to 100 ms each; none while the link is down, when the MAC does not
-   send and a full ring would only fill with stale frames. *)
-let wait_slot t =
+(* One slot stays empty, so that tail = clean means an empty ring. *)
+let free_slots t = (t.tx_clean - t.tx_tail - 1 + n_tx) mod n_tx
+
+(* Wait for [need] free TX descriptors: at most [max_tx_waiters] writers
+   wait, for up to 100 ms each; none while the link is down, when the MAC
+   does not send and a full ring would only fill with stale frames. *)
+let wait_slots t need =
   let has_slot () =
     tx_reclaim t;
-    (t.tx_tail + 1) mod n_tx <> t.tx_clean
+    free_slots t >= need
   in
   if has_slot () then Lwt.return true
   else if t.tx_waiters >= max_tx_waiters || t.link = None then Lwt.return false
@@ -518,10 +536,10 @@ let rec write t ~size fill =
   else if size <= 0 || size > max_tx_frame then Lwt.return (Error `Invalid_length)
   else if t.link = None then Lwt.return (Error (`Hw "link down"))
   else
-    let* ok = wait_slot t in
+    let* ok = wait_slots t 1 in
     if not ok then Lwt.return (Error (`Hw "TX ring full"))
     else if not t.active then Lwt.return (Error `Disconnected)
-    else if (t.tx_tail + 1) mod n_tx = t.tx_clean then
+    else if free_slots t < 1 then
       (* another writer took the slot while this one was being woken *)
       write t ~size fill
     else begin
@@ -545,6 +563,7 @@ let rec write t ~size fill =
              (len lor Regs.advtxd_dtyp_data lor Regs.advtxd_dcmd_dext lor Regs.advtxd_dcmd_ifcs
             lor Regs.advtxd_dcmd_eop lor Regs.advtxd_dcmd_rs));
         Cstruct.LE.set_uint32 d 12 (Int32.of_int (len lsl Regs.advtxd_paylen_shift));
+        t.tx_eop.(i) <- i;
         t.tx_tail <- (i + 1) mod n_tx;
         wr t.hw Regs.tdt t.tx_tail;
         Mirage_net.Stats.tx t.stats (Int64.of_int len);
@@ -554,6 +573,106 @@ let rec write t ~size fill =
         Lwt.return (Ok ())
       end
     end
+
+(* --- TCP segmentation offload --- *)
+
+let max_tso_frame = 14 + 0xffff
+
+(* [frame]'s IPv4 and TCP header lengths, if TSO can take it: Ethernet II,
+   IPv4 not fragmented and with a total length that is the rest of the
+   frame, TCP, a payload. *)
+let tso_headers frame =
+  let len = Cstruct.length frame in
+  if len < 14 + 20 + 20 + 1 || len > max_tso_frame || Cstruct.BE.get_uint16 frame 12 <> 0x0800 then None
+  else
+    let v = Cstruct.get_uint8 frame 14 in
+    let iplen = (v land 0x0f) * 4 in
+    if v lsr 4 <> 4 || iplen < 20 || len < 14 + iplen + 20 + 1 then None
+    else if Cstruct.get_uint8 frame (14 + 9) <> 6 then None
+    else if Cstruct.BE.get_uint16 frame (14 + 6) land 0x3fff <> 0 then None
+    else if Cstruct.BE.get_uint16 frame (14 + 2) <> len - 14 then None
+    else
+      let l4len = (Cstruct.get_uint8 frame (14 + iplen + 12) lsr 4) * 4 in
+      if l4len < 20 || len < 14 + iplen + l4len + 1 then None else Some (iplen, l4len)
+
+(* The headers as FreeBSD's TCP leaves them to a TSO NIC (tcp_output with
+   CSUM_TSO): the IPv4 checksum 0, which the NIC computes for every segment
+   (IXSM); in the TCP checksum field the pseudo-header sum of the addresses
+   and protocol, folded, without the length, which differs per segment and
+   which the NIC adds (TXSM). On the copy in the first data buffer. *)
+let prepare_tso_headers b ~iplen =
+  Cstruct.BE.set_uint16 b (14 + 10) 0;
+  let w o = Cstruct.BE.get_uint16 b (14 + o) in
+  let s = w 12 + w 14 + w 16 + w 18 + 6 in
+  let s = (s land 0xffff) + (s lsr 16) in
+  let s = (s land 0xffff) + (s lsr 16) in
+  Cstruct.BE.set_uint16 b (14 + iplen + 16) s
+
+(* Send [frame], one Ethernet + IPv4 + TCP frame of up to [max_tso_frame]
+   bytes, as TCP segments of [mss] payload bytes each: the NIC repeats the
+   headers and sets in each segment the IPv4 total length, identification
+   (counting up) and checksum, the TCP sequence number and checksum, and
+   FIN and PSH on the last only. After igc_tso_setup and igc_isc_txd_encap
+   (FreeBSD's igc_txrx.c): a context descriptor (header lengths, MSS), then
+   the frame copied into 2 KB buffers, a data descriptor each, all with TSE,
+   the checksum options and the payload length, EOP and RS on the last.
+   [frame] itself is not changed. A segment, headers included, must fit
+   [max_tx_frame]. *)
+let rec write_tso t ~mss frame =
+  match tso_headers frame with
+  | None -> Lwt.return (Error (`Hw "TSO: not a TCP/IPv4 frame"))
+  | Some (iplen, l4len) ->
+      let len = Cstruct.length frame in
+      let n_data = (len + buf_size - 1) / buf_size in
+      if not t.active then Lwt.return (Error `Disconnected)
+      else if mss <= 0 || 14 + iplen + l4len + mss > max_tx_frame then Lwt.return (Error `Invalid_length)
+      else if t.link = None then Lwt.return (Error (`Hw "link down"))
+      else
+        let* ok = wait_slots t (1 + n_data) in
+        if not ok then Lwt.return (Error (`Hw "TX ring full"))
+        else if not t.active then Lwt.return (Error `Disconnected)
+        else if free_slots t < 1 + n_data then write_tso t ~mss frame
+        else begin
+          (* nothing yields from here to the doorbell, as in [write] *)
+          let first = t.tx_tail in
+          let paylen = len - 14 - iplen - l4len in
+          let c = tx_desc t first in
+          Cstruct.LE.set_uint32 c 0 (Int32.of_int ((14 lsl Regs.advtxd_maclen_shift) lor iplen));
+          Cstruct.LE.set_uint32 c 4 0l;
+          Cstruct.LE.set_uint32 c 8
+            (Int32.of_int
+               (Regs.advtxd_tucmd_ipv4 lor Regs.advtxd_dcmd_dext lor Regs.advtxd_dtyp_ctxt
+              lor Regs.advtxd_tucmd_l4t_tcp));
+          Cstruct.LE.set_uint32 c 12
+            (Int32.of_int ((mss lsl Regs.advtxd_mss_shift) lor (l4len lsl Regs.advtxd_l4len_shift)));
+          let cmd = Regs.advtxd_dtyp_data lor Regs.advtxd_dcmd_ifcs lor Regs.advtxd_dcmd_dext lor Regs.advtxd_dcmd_tse in
+          let olinfo =
+            ((Regs.txd_popts_ixsm lor Regs.txd_popts_txsm) lsl 8) lor (paylen lsl Regs.advtxd_paylen_shift)
+          in
+          let last = (first + n_data) mod n_tx in
+          for k = 0 to n_data - 1 do
+            let i = (first + 1 + k) mod n_tx in
+            let off = k * buf_size in
+            let n = min buf_size (len - off) in
+            let b = Cstruct.sub t.tx_bufs (i * buf_size) n in
+            Cstruct.blit frame off b 0 n;
+            if k = 0 then prepare_tso_headers b ~iplen;
+            let d = tx_desc t i in
+            Cstruct.LE.set_uint64 d 0 (Int64.of_int (Hw.addr b));
+            Cstruct.LE.set_uint32 d 8
+              (Int32.of_int (cmd lor n lor if i = last then Regs.advtxd_dcmd_eop lor Regs.advtxd_dcmd_rs else 0));
+            Cstruct.LE.set_uint32 d 12 (Int32.of_int olinfo)
+          done;
+          t.tx_eop.(first) <- last;
+          t.tx_tail <- (last + 1) mod n_tx;
+          wr t.hw Regs.tdt t.tx_tail;
+          Mirage_net.Stats.tx t.stats (Int64.of_int len);
+          t.tso_frames <- t.tso_frames + 1;
+          t.tso_segments <- t.tso_segments + ((paylen + mss - 1) / mss);
+          t.traffic <- true;
+          wake t;
+          Lwt.return (Ok ())
+        end
 
 (* --- RX --- *)
 
@@ -640,10 +759,10 @@ let pp_state ppf t =
   Fmt.pf ppf
     "RDH=%d RDT=%d rx_next=%d TDH=%d TDT=%d tx_clean=%d tx_tail=%d rx_errors=%d rx_multi=%d \
      rx_inflight=%d rx_busy_drops=%d tx_waiters=%d %a link_checks=%d link_flaps=%d csum_good=%d csum_ip=%d \
-     csum_bad=%d csum_none=%d STATUS=%#x %a"
+     csum_bad=%d csum_none=%d tso_frames=%d tso_segments=%d STATUS=%#x %a"
     (rd hw Regs.rdh) (rd hw Regs.rdt) t.rx_next (rd hw Regs.tdh) (rd hw Regs.tdt) t.tx_clean t.tx_tail
     t.rx_errors t.rx_multi t.rx_inflight t.rx_busy_drops t.tx_waiters pp_poller t t.link_checks t.link_flaps
-    t.csum_good t.csum_ip t.csum_bad t.csum_none (rd hw Regs.status)
+    t.csum_good t.csum_ip t.csum_bad t.csum_none t.tso_frames t.tso_segments (rd hw Regs.status)
     pp_counters
     (hw_counters t)
 
@@ -899,6 +1018,7 @@ let connect ?(qemu_igb = false) ?rx_test ?(idle_poll_ms = default_idle_poll_ms) 
                 rx_inflight = 0; rx_busy_drops = 0; tx_waiters = 0; link_hooks = [];
                 idle_poll_us = idle_poll_ms * 1000; traffic = false; waker = None;
                 sleeps = 0; woken = 0; link_checks = 0; link_flaps = 0;
+                tx_eop = Array.make n_tx 0; tso_frames = 0; tso_segments = 0;
                 csum_good = 0; csum_ip = 0; csum_bad = 0; csum_none = 0;
                 hwc = { crcerrs = 0; mpc = 0; rnbc = 0; ruc = 0; roc = 0 } }
             in

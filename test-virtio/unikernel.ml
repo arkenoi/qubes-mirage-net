@@ -516,6 +516,50 @@ let raw () =
       (match r with Ok () -> () | Error e -> Log.warn (fun m -> m "udp echo: %a" U.pp_error e));
       Lwt.return_unit);
   T.listen tcp ~port:7 tcp_echo;
+  (* TSO: "tso SIZE MSS SPORT DPORT SEQ OPTS MAC" to UDP port 9000 has the
+     guest send the sender one TCP frame of SIZE payload bytes (byte i is
+     i mod 251) through N.write_tso, to MAC, FIN and PSH set; OPTS 1 adds 12
+     bytes of options (NOP, NOP, timestamps), a 32-byte TCP header *)
+  U.listen udp ~port:9000 (fun ~src ~dst ~src_port:_ buf ->
+      match String.split_on_char ' ' (String.trim (Cstruct.to_string buf)) with
+      | [ "tso"; size; mss; sport; dport; seq; opts; mac ] -> (
+          match Macaddr.of_string mac with
+          | Error _ -> Lwt.return_unit
+          | Ok mac ->
+              let size = int_of_string size and mss = int_of_string mss in
+              let olen = if opts = "1" then 12 else 0 in
+              let total = 20 + 20 + olen + size in
+              let f = Cstruct.create (14 + total) in
+              Cstruct.blit_from_string (Macaddr.to_octets mac) 0 f 0 6;
+              Cstruct.blit_from_string (Macaddr.to_octets (N.mac nic)) 0 f 6 6;
+              Cstruct.BE.set_uint16 f 12 0x0800;
+              Cstruct.set_uint8 f 14 0x45;
+              Cstruct.BE.set_uint16 f 16 (min total 0xffff);
+              Cstruct.BE.set_uint16 f 18 0x1234;
+              Cstruct.BE.set_uint16 f 20 0x4000;
+              Cstruct.set_uint8 f 22 64;
+              Cstruct.set_uint8 f 23 6;
+              Cstruct.BE.set_uint32 f 26 (Ipaddr.V4.to_int32 dst);
+              Cstruct.BE.set_uint32 f 30 (Ipaddr.V4.to_int32 src);
+              let tcp = 34 in
+              Cstruct.BE.set_uint16 f tcp (int_of_string sport);
+              Cstruct.BE.set_uint16 f (tcp + 2) (int_of_string dport);
+              Cstruct.BE.set_uint32 f (tcp + 4) (Int64.to_int32 (Int64.of_string seq));
+              Cstruct.set_uint8 f (tcp + 12) (((20 + olen) / 4) lsl 4);
+              Cstruct.set_uint8 f (tcp + 13) 0x19 (* FIN PSH ACK *);
+              Cstruct.BE.set_uint16 f (tcp + 14) 65535;
+              if olen > 0 then
+                Cstruct.blit_from_string "\x01\x01\x08\x0a\x01\x02\x03\x04\x05\x06\x07\x08" 0 f (tcp + 20) 12;
+              let data = tcp + 20 + olen in
+              for i = 0 to size - 1 do
+                Cstruct.set_uint8 f (data + i) (i mod 251)
+              done;
+              let* r = N.write_tso nic ~mss f in
+              (match r with
+               | Ok () -> Log.info (fun m -> m "TEST tso sent %d bytes, mss %d" size mss)
+               | Error e -> Log.info (fun m -> m "TEST tso refused %d bytes, mss %d: %a" size mss N.pp_error e));
+              Lwt.return_unit)
+      | _ -> Lwt.return_unit);
   Lwt.async (fun () ->
       Igc.Dhcp.maintain ?on_bound:(Option.map Notify.set_bound !notifier) dhcp ~on_change:(fun l ->
           Log.info (fun m -> m "TEST dhcp-changed %a" Igc.Dhcp.pp_lease l);

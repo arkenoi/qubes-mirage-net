@@ -182,6 +182,25 @@ let advtxd_dcmd_ifcs = 0x02000000
 let advtxd_dcmd_rs = 0x08000000
 let advtxd_dcmd_dext = 0x20000000
 let advtxd_paylen_shift = 14
+
+(* TCP segmentation offload (igc_base.h, igc_defines.h): the advanced
+   context descriptor's type and fields, the data descriptor's TSE, and the
+   checksum insertion options (POPTS, at bit 8 of the data descriptor's
+   olinfo_status) *)
+let advtxd_dtyp_ctxt = 0x00200000
+let advtxd_dcmd_tse = 0x80000000
+let advtxd_maclen_shift = 9
+let advtxd_tucmd_ipv4 = 0x00000400
+let advtxd_tucmd_l4t_tcp = 0x00000800
+let advtxd_l4len_shift = 8
+let advtxd_mss_shift = 16
+let txd_popts_ixsm = 0x01
+let txd_popts_txsm = 0x02
+
+(* TSO's TCP flag masks: first segment (bits 0-11) and middle (16-27) in
+   DTXTCPFLGL, last (0-11) in DTXTCPFLGH *)
+let dtxtcpflgl = 0x0359C
+let dtxtcpflgh = 0x035A0
 let txd_stat_dd = 0x1
 
 (* Statistics (clear on read) and long-packet limit, igc_regs.h *)

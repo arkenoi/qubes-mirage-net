@@ -576,6 +576,78 @@ def raw_suite(a):
           "(TCP, UDP, IP header), 5 pings with only the IP header checked",
           "good=%s bad=%s ip=%s none=%s" % (d["good"], d["bad"], d["ip"], d["none"]))
 
+    # -- TCP segmentation offload: the guest hands the NIC one large TCP
+    #    frame (Nic.write_tso); on the wire, segments of MSS payload bytes,
+    #    each no more than 1514 bytes, its headers right (the audit checks
+    #    every checksum), the options repeated, sequence numbers in order, IP
+    #    ids counting up, FIN and PSH on the last only, together the payload
+    TS_OPTS = b"\x01\x01\x08\x0a\x01\x02\x03\x04\x05\x06\x07\x08"
+    def tso(size, mss, opts):
+        sport, dport = random.randint(20000, 30000), random.randint(30001, 40000)
+        seq = random.randint(0, 0xFFFFFFFF)
+        def mine(p):
+            return (p.ip is not None and p.ip["proto"] == 6 and len(p.ip["payload"]) >= 20
+                    and struct.unpack("!HH", p.ip["payload"][:4]) == (sport, dport))
+        cmd = "tso %d %d %d %d %d %d %s" % (size, mss, sport, dport, seq, opts, PEER_MAC)
+        w.drain()
+        w.send(eth(gmac, PEER_MAC, 0x0800, ipv4(HOST, GUEST, 17, udp(HOST, GUEST, 40000, 9000, cmd.encode()))))
+        segs = w.collect(mine, 3.0)
+        probs, data, ids, hl = [], b"", [], 20 + (12 if opts else 0)
+        last_flags = []
+        for k, p in enumerate(segs):
+            t = p.ip["payload"]
+            doff, flags, last = (t[12] >> 4) * 4, t[13], k == len(segs) - 1
+            pl = t[doff:]
+            if len(p.raw) > 1514:
+                probs.append("segment %d is %d bytes" % (k, len(p.raw)))
+            if doff != hl or (opts and t[20:32] != TS_OPTS):
+                probs.append("segment %d: TCP header %d bytes%s" % (k, doff, "" if doff != hl else ", options differ"))
+            if struct.unpack("!I", t[4:8])[0] != (seq + len(data)) & 0xFFFFFFFF:
+                probs.append("segment %d: sequence number off" % k)
+            if not last and len(pl) != mss:
+                probs.append("segment %d: %d payload bytes" % (k, len(pl)))
+            # FIN and PSH (0x09) cleared on all but the last; on the last the
+            # I226 keeps them (its last-segment flag mask, logged at boot),
+            # QEMU's igb clears them too: reported, not checked
+            if not last and flags & 0x09:
+                probs.append("segment %d: flags %#x" % (k, flags))
+            if last:
+                last_flags.append(flags)
+            if not struct.unpack("!H", p.raw[20:22])[0] & 0x4000:
+                probs.append("segment %d: DF lost" % k)
+            ids.append(p.ip["ident"])
+            data += pl
+        n_exp = -(-size // mss)
+        if len(segs) != n_exp:
+            probs.append("%d segments, not %d" % (len(segs), n_exp))
+        if data != bytes(i % 251 for i in range(size)):
+            probs.append("payload %d bytes%s" % (len(data), ", content differs" if len(data) == size else ""))
+        if ids and ids != [(ids[0] + k) & 0xFFFF for k in range(len(ids))]:
+            probs.append("IP ids %s" % ids[:4])
+        return probs, len(segs), last_flags
+    results = []
+    for size, mss, opts in ((30000, 1460, 0), (65495, 1460, 0), (10000, 536, 1), (100, 1460, 0)):
+        probs, n, lf = tso(size, mss, opts)
+        results.append((size, mss, opts, probs, n))
+    info("TSO: last segments' TCP flags (FIN PSH ACK sent; QEMU clears FIN and PSH)",
+         " ".join("%#x" % f for f in lf))
+    check(all(not r[3] for r in results),
+          "TSO: one large TCP frame sent as MSS-sized segments, headers and payload right "
+          "(30000 B at 1460, 65495 B at 1460, 10000 B at 536 with options, 100 B)",
+          "; ".join("%d/%d%s: %s" % (s, m, "+opts" if o else "", ", ".join(p[:3]) if p else "%d ok" % n)
+                    for s, m, o, p, n in results))
+    probs, n, _ = tso(1000, 1461, 0)
+    check(n == 0 and tail(a.console, r"TEST tso refused 1000 bytes, mss 1461", 2) is not None,
+          "TSO refused when a segment would exceed 1514 bytes (MSS 1461 with 40 bytes of headers)",
+          "%d segments" % n)
+    # A TSO packet's descriptors come back together, once the NIC has set DD
+    # on its last one: a reclaim waiting for DD on the context descriptor
+    # would never get past it, and the ring would stay full
+    lines = [p[1] for p in watch(a.console, 5)]
+    check(any(counter(l, "tx_clean") == counter(l, "tx_tail") for l in lines),
+          "TX ring drained after TSO (tx_clean = tx_tail in a debug line)",
+          lines[-1][-160:] if lines else "no debug line")
+
     # -- every frame size: ICMP echo, payload 0..1472 (frames 42..1514)
     limit = 1472 if rx_test != "split" else 1024 - 42
     bad_sizes, t0 = [], time.time()
