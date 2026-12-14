@@ -71,9 +71,9 @@ thread, as in qubes-mirage-firewall): each is held only while it waits for
 ARP or a TX descriptor (both capped: beyond the cap it is dropped), or for
 a `dsthost=` lookup, which has no bound (see *Audit*, left open). A qrexec
 message is at most 64 KiB (its length is checked before it is read); calls
-come from dom0 only, and the rings of this qube's own calls are 1 KiB each
-(it sets them up); a call's vchan that its peer keeps mapped is not freed
-(*Audit*, left open).
+come from dom0 only, and the rings of this qube's own calls are 1 and 2
+KiB, inside the one page it shares; a call's vchan that its peer keeps
+mapped is not freed (*Audit*, left open).
 
 ## Build
 
@@ -156,8 +156,9 @@ memory and vcpus but keeps its kernelopts and autostart;
 **The network's name, and Tor's state.** Without `--net-name`, core-net-u
 sends core-tor no `liteqube.TorSetAP`, and Tor goes on with its state as it
 is (core-tor's `rc.local` starts it). With `--net-name=NAME` it sends
-`liteqube.TorSetAP+NAME` at each connection and when core-tor asks, as
-core-net does. liteqube's core-tor stops Tor and deletes its state
+`liteqube.TorSetAP+NAME` at each connection, and when dom0 asks with
+`liteqube.WifiRequestAP` (core-net sends it when core-tor asks too: see
+the policy below). liteqube's core-tor stops Tor and deletes its state
 (`/var/lib/tor`: guards, cached directory) whenever NAME differs from the
 name it has stored in `/rw/config/tor/ap`. It was meant to keep a copy per
 name, but liteqube's save step never runs: its shutdown unit runs
@@ -186,9 +187,9 @@ qrexec call. The rules: `liteqube.SignalWifi`
 and `liteqube.Error` to dom0; `liteqube.TorSetAP` to core-tor
 (`LQ_MIRAGE_NET_TOR`; it must match `--tor-qube`), without starting it;
 `TorSetAP` to dom0 or any other qube denied without a popup. If that file
-cannot be written, dom0 refuses the notifications, each refusal with a
-popup (`SignalWifi` and `Error` the first time only, `TorSetAP` every
-time); `--notify=false` stops them. While switched,
+cannot be written, an earlier one stays in force; with none, dom0 refuses
+the notifications, each refusal with a popup (`SignalWifi` and `Error` the
+first time only, `TorSetAP` every time), and `--notify=false` stops them. While switched,
 `30-lq-mirage-net-switched.policy` refuses core-tor's
 `liteqube.WifiRequestAP`, which names core-net, without a popup (core-tor
 here is `LQ_MIRAGE_NET_TOR` too): otherwise core-tor's boot would try to
@@ -198,7 +199,10 @@ dom0 only: for a call from another qube it would be the vchan client, of
 rings that qube sizes (up to 2 MiB each, mapped from the pool netback maps
 the clients' frames with), with no time limit. `rollback` removes that
 file first; `check` and `status` warn if core-net-u stands in for core-net
-without it (a policy write that failed during `switch`). Run liteqube's
+without it (a policy write that failed during `switch`), or if it holds
+another rule, such as the one an earlier version wrote, which sent the call
+to core-net-u (core-tor's call then waits 120 s for a connection that
+core-net-u refuses). `install` rewrites it then. Run liteqube's
 `upgrade.sh` after `rollback`, not while switched: while that file exists,
 upgrade.sh counts it as a rule for `liteqube.WifiRequestAP` and does not
 add liteqube's own (core-tor to core-net) if that is missing.
@@ -679,6 +683,16 @@ separate agent) found, and this version fixes:
   the raw suite now checks that nothing more is announced until its link
   tests, and the dom0 suite the broken pipe, the qvm-create path's
   `--net-name`, and both sides of the new warning.
+
+A last check of that (two reviewers) found only smaller things, fixed as
+well: comments, a log line and the README still said core-tor asks for
+the name once it runs; a setup switched by an earlier version kept that
+version's switched policy, which sends the call to core-net-u (now
+refused there, after a 120 s wait in core-tor; `install` rewrites it, and
+`check` and `status` warn); `install`'s message for a policy it cannot
+write ignored the earlier one still in force; the raw suite's last
+"nothing announced" check did not wait out the debounce; the ring sizes
+above; and the escape test checked for ESC only.
 
 Left open (documented, judged not worth an untestable change):
 

@@ -77,6 +77,12 @@ switch; r=$?
 ok '[ $r != 0 ] && on core-net-u && grep -q "running already" "$SIM/out"' "switch again: refused, nothing changed"
 bash "$S" status > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && ! grep -q warning "$SIM/out"' "status while switched, with the switched policy: no warning"
+cp "$SIM/policy.d/$SWITCHED" "$SIM/switched.saved"
+printf '%s\n' "# an earlier version's" "liteqube.WifiRequestAP  *  core-tor  core-net  allow target=core-net-u" > "$SIM/policy.d/$SWITCHED"
+bash "$S" status > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && grep -q "warning: .*$SWITCHED holds another rule than switch writes now" "$SIM/out"' \
+   "status while switched by an earlier version (its rule sent the call to core-net-u): says so"
+cp "$SIM/switched.saved" "$SIM/policy.d/$SWITCHED"
 mv "$SIM/policy.d/$SWITCHED" "$SIM/switched.saved"
 bash "$S" status > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && grep -q "warning: core-net-u stands in for core-net, but .*$SWITCHED is missing" "$SIM/out"' \
@@ -303,13 +309,27 @@ ok 'rule $P "liteqube.SignalWifi * core-net-u dom0 allow" && rule $P "liteqube.E
    "install: qrexec policy for the notifications (SignalWifi, Error to dom0; TorSetAP to core-tor only, dom0 included), linted, renamed into place"
 rm -f "$SIM/vms/core-tor"; touch "$SIM/fail_lint"
 bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
-ok '[ $r = 0 ] && grep -q "not written" "$SIM/out" && rule $P "liteqube.TorSetAP * core-net-u core-tor allow autostart=no"' \
-   "install: a policy qubes-policy-lint refuses is not written (the old one stays)"
+ok '[ $r = 0 ] && grep -q "not written: the one there stays in force" "$SIM/out" && rule $P "liteqube.TorSetAP * core-net-u core-tor allow autostart=no"' \
+   "install: a policy qubes-policy-lint refuses is not written (the old one stays, and it says so)"
+mv "$SIM/policy.d/$P" "$SIM/policy.saved"
+bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && grep -q "not written: dom0 will refuse core-net-u.s notifications, each refusal with a popup" "$SIM/out" && [ ! -e "$SIM/policy.d/$P" ]' \
+   "install with no policy yet, and the new one refused: says that dom0 will refuse the notifications"
+mv "$SIM/policy.saved" "$SIM/policy.d/$P"
 rm -f "$SIM/fail_lint"
 bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && ! grep -q "allow autostart" "$SIM/policy.d/$P" && rule $P "liteqube.TorSetAP * core-net-u @anyvm deny notify=no"' \
    "install without core-tor: TorSetAP denied, without a popup"
 touch "$SIM/vms/core-tor"
+# switched by an earlier version, whose rule sent the call to core-net-u
+printf '%s\n' "# an earlier version's" "liteqube.WifiRequestAP  *  core-tor  core-net  allow target=core-net-u" > "$SIM/policy.d/$SWITCHED"
+bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && rule $SWITCHED "liteqube.WifiRequestAP * core-tor core-net deny notify=no" && [ "$(grep -vc "^#" "$SIM/policy.d/$SWITCHED")" = 1 ]' \
+   "install while switched by an earlier version: the switched policy rewritten as switch writes it now"
+bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && grep -q "^qrexec policy $SIM/policy.d/$P:" "$SIM/out" && ! grep -q "^qrexec policy $SIM/policy.d/$SWITCHED:" "$SIM/out"' \
+   "install again while switched: the switched policy, already current, left as it is"
+rm -f "$SIM/policy.d/$SWITCHED"
 echo "--ipv4=192.168.1.10/24 --ipv4-gw=192.168.1.1" > "$SIM/prefs/core-net-u/kernelopts"
 echo True > "$SIM/prefs/core-net-u/autostart"
 bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
@@ -333,9 +353,9 @@ ok '[ $r = 0 ] && [ "$(cat "$SIM/prefs/core-net-u/kernelopts")" = "--logs=*:info
 LQ_MIRAGE_NET_NAME='my net' bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
 ok '[ $r != 0 ] && grep -q "LQ_MIRAGE_NET_NAME my net: 1 to 31" "$SIM/out" && grep -q -- "--net-n=eth0" "$SIM/prefs/core-net-u/kernelopts"' \
    "install with LQ_MIRAGE_NET_NAME='my net': refused, nothing changed"
-LQ_MIRAGE_NET_NAME=$'eth0\033]0;owned\007\033[2J' bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
-ok '[ $r != 0 ] && grep -q "LQ_MIRAGE_NET_NAME eth0" "$SIM/out" && ! grep -q "$(printf "\033")" "$SIM/out"' \
-   "install with an LQ_MIRAGE_NET_NAME holding escape sequences (as a hostile core-tor could give): refused, none reach the terminal"
+LQ_MIRAGE_NET_NAME=$'eth0\033]0;owned\007\033[2J\177\x9b31m\xc2\x9b32m' bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
+ok '[ $r != 0 ] && grep -q "LQ_MIRAGE_NET_NAME eth0" "$SIM/out" && ! LC_ALL=C grep -q "[^[:print:]]" "$SIM/out"' \
+   "install with an LQ_MIRAGE_NET_NAME holding control bytes (ESC, BEL, DEL, C1 raw and in UTF-8, as a hostile core-tor could give): refused, shown in printable ASCII only"
 LC_ALL=en_US.UTF-8 LQ_MIRAGE_NET_TOR=core-tér bash "$S" check > "$SIM/out" 2>&1; r=$?
 ok '[ $r != 0 ] && grep -q "not a qube name" "$SIM/out"' \
    "LQ_MIRAGE_NET_TOR=core-tér in an en_US.UTF-8 locale: not a qube name"

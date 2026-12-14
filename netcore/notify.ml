@@ -20,8 +20,11 @@
    called again: dom0 shows a popup for a refusal under a plain deny (or no
    rule at all). A refused TorSetAP is only logged: under the policy
    lq-mirage-net.sh installs, the Tor qube refuses without a popup while it
-   is not running (allow autostart=no), and asks itself once it runs
-   (liteqube.WifiRequestAP).
+   is not running (allow autostart=no), and gets the name with the next
+   "connected". Its own liteqube.WifiRequestAP at its boot, to core-net,
+   does not reach core-net-u (refused while switched, and core-net-u takes
+   calls from dom0 only); with the name it has stored, a TorSetAP it
+   misses changes nothing.
 
    New for qubes-mirage-net. *)
 
@@ -158,7 +161,7 @@ let tor_set_ap t =
       call t ~vm ~service:("liteqube.TorSetAP+" ^ t.config.name) ~on_denied:(fun () ->
           t.tor_refused <- t.tor_refused + 1;
           Log.info (fun m ->
-              m "%s refused liteqube.TorSetAP (not running? it asks with liteqube.WifiRequestAP once it runs)" vm))
+              m "%s refused liteqube.TorSetAP (not running? sent again with the next connection)" vm))
   | None -> Lwt.return_unit
 
 (* What core-net sends for each state, in its order; [tor]: the Tor qube
@@ -308,8 +311,10 @@ let refresh t =
   t.resend <- true;
   Lwt.async (fun () -> flush t)
 
-(* The Tor qube asks which network this is (liteqube.WifiRequestAP), at its
-   boot: answered with TorSetAP as soon as "connected" has been announced
+(* dom0 asks for the network's name to be sent to the Tor qube
+   (liteqube.WifiRequestAP; core-net-u takes no call from another qube, so
+   not the Tor qube's own at its boot): answered with TorSetAP as soon as
+   "connected" has been announced
    and still holds (after a glitch, once the state has held [debounce]
    again), or by the next "connected" announcement. A request within
    [ap_interval] of the last one answered is dropped. *)

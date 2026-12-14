@@ -269,11 +269,27 @@ cmd_check() {
 # (liteqube.WifiRequestAP). VM takes calls from dom0 only, so the call is
 # refused, without a popup, rather than starting OLD.
 switched_rule() { echo "liteqube.WifiRequestAP  *  ${TOR}  ${OLD}  deny notify=no"; }
+# SWITCHED holds just that rule (an earlier version's sent the call to VM)
+switched_current() { [ "$(grep -v '^#' "${SWITCHED}" 2>/dev/null | tr -s ' ')" = "$(switched_rule | tr -s ' ')" ]; }
+write_switched() {
+    {
+        echo "# Written by lq-mirage-net.sh switch, removed by its rollback: while ${OLD}"
+        echo "# is down, ${TOR}'s liteqube.WifiRequestAP to it is refused (${VM} takes"
+        echo "# qrexec calls from dom0 only), rather than starting ${OLD}."
+        switched_rule
+    } | write_policy "${SWITCHED}"
+}
 
 # Switched (VM autostarts, or runs while OLD does not) but without that
-# rule: a failed policy write in switch, or a file removed by hand.
+# rule: a failed policy write in switch, or a file removed by hand; or the
+# file holds another rule, such as an earlier version's.
 warn_switched() {
-    [ ! -e "${SWITCHED}" ] || return 0
+    if [ -e "${SWITCHED}" ]; then
+        switched_current \
+            || echo "warning: ${SWITCHED} holds another rule than switch writes now" \
+                    "($(switched_rule | tr -s ' ')); install, or rollback then switch, rewrites it" >&2
+        return 0
+    fi
     qvm-check --quiet "${VM}" 2>/dev/null || return 0
     if [ "$(qvm-prefs "${VM}" autostart 2>/dev/null)" = True ] \
         || { qvm-check --quiet --running "${VM}" 2>/dev/null && ! qvm-check --quiet --running "${OLD}" 2>/dev/null; }; then
@@ -348,10 +364,19 @@ cmd_install() {
         # @anyvm does not match dom0
         echo "liteqube.TorSetAP  *  ${VM}  @adminvm  deny notify=no"
         echo "liteqube.TorSetAP  *  ${VM}  @anyvm  deny notify=no"
-    } | write_policy "${POLICY}" \
-        || echo "${POLICY} not written: dom0 will refuse ${VM}'s notifications, each refusal with a popup" \
-                "(SignalWifi and Error the first time only; TorSetAP, with --net-name, every time)." \
-                "Fix it and install again, or add --notify=false to its kernelopts" >&2
+    } | write_policy "${POLICY}" || {
+        if [ -e "${POLICY}" ]; then
+            echo "${POLICY} not written: the one there stays in force" >&2
+        else
+            echo "${POLICY} not written: dom0 will refuse ${VM}'s notifications, each refusal with a popup" \
+                 "(SignalWifi and Error the first time only; TorSetAP, with --net-name, every time)." \
+                 "Fix it and install again, or add --notify=false to its kernelopts" >&2
+        fi
+    }
+    # switched by an earlier version: its switched policy, as switch writes it now
+    if [ -e "${SWITCHED}" ] && ! switched_current; then
+        write_switched || echo "${SWITCHED} not rewritten: it holds another rule than switch writes now" >&2
+    fi
     echo "installed ${KDIR}; qube ${VM} (HVM, ${MEM} MB, kernelopts '${KOPTS}')"
     has_net_name "${KOPTS}" \
         || echo "no --net-name: ${VM} sends ${TOR} no liteqube.TorSetAP, and Tor keeps its state as it is" \
@@ -444,12 +469,7 @@ EOT
     run qvm-prefs --quiet --set "${VM}" autostart True || rollback_after "autostart of ${VM} not set"
     # switched_rule. Written while an interruption still rolls back, which
     # removes it.
-    {
-        echo "# Written by lq-mirage-net.sh switch, removed by its rollback: while ${OLD}"
-        echo "# is down, ${TOR}'s liteqube.WifiRequestAP to it is refused (${VM} takes"
-        echo "# qrexec calls from dom0 only), rather than starting ${OLD}."
-        switched_rule
-    } | write_policy "${SWITCHED}" || echo "${SWITCHED} not written: ${TOR} would start ${OLD} at its boot" >&2
+    write_switched || echo "${SWITCHED} not written: ${TOR} would start ${OLD} at its boot" >&2
     # done: no list left (a Ctrl-C until the trap goes still rolls back)
     sudo rm -f "${STATE}/clients"
     trap - INT TERM HUP PIPE

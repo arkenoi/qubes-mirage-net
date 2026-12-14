@@ -745,6 +745,7 @@ def raw_suite(a):
         #    (3 s debounce; the guest's notifier has 50 tokens, so the rate
         #    limit, tested in the notify suite, does not come into it)
         info("notifications so far", "; ".join(notify_lines(a.console)))
+        time.sleep(4)  # the second flap's last change has held the 3 s debounce
         so_far = notify_lines(a.console)
         check(so_far == CONNECTED,
               "nothing announced since the boot: the T1 renewal, the NAK and new lease, and both flaps above sent nothing",

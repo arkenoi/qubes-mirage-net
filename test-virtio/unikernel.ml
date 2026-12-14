@@ -348,7 +348,7 @@ let notify_unit () =
       (exactly (connected 3000 @ [ sw 10000 "AP-Ethernet"; sw 10000 "ST-100" ]))
   in
   let* () =
-    scenario "Tor asks (WifiRequestAP): answered once connected, at most every 10 s" ~until:30_000
+    scenario "asked (WifiRequestAP): answered once connected, at most every 10 s" ~until:30_000
       [
         (1000, Notify.request_ap);
         (2000, fun n -> link true n; bound true n);
@@ -368,7 +368,7 @@ let notify_unit () =
       else Lwt.return `Ok
   in
   let* () =
-    scenario "TorSetAP refused (core-tor not running yet), then Tor asks: answered" ~send:refuse_tor_first
+    scenario "TorSetAP refused (core-tor not running yet), then asked: answered" ~send:refuse_tor_first
       ~link:true ~bound:true ~until:30_000
       [ (10_000, Notify.request_ap) ]
       (exactly (connected 3000 @ [ tor 10000 ]))
@@ -383,13 +383,13 @@ let notify_unit () =
       (exactly (connected 3000 @ disconnected 13000 @ connected 23000))
   in
   let* () =
-    scenario "Tor asks during a 1 s link glitch: answered once the state has held again" ~link:true ~bound:true
+    scenario "asked during a 1 s link glitch: answered once the state has held again" ~link:true ~bound:true
       ~until:30_000
       [ (10_000, link false); (10_500, Notify.request_ap); (11_000, link true) ]
       (exactly (connected 3000 @ [ tor 14000 ]))
   in
   let* () =
-    scenario "no --net-name: no TorSetAP, not even when Tor asks" ~config:Notify.default_config ~link:true
+    scenario "no --net-name: no TorSetAP, not even when asked" ~config:Notify.default_config ~link:true
       ~bound:true ~until:30_000
       [ (10_000, Notify.request_ap) ]
       (exactly [ sw 3000 "AP-Ethernet"; sw 3000 "ST-100" ])
