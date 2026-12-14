@@ -100,14 +100,17 @@ let qrexec_call agent ~vm ~service =
           | `Exit_code c -> Lwt.return (`Error (Fmt.str "exit code %ld" c))
           | `Eof -> Lwt.return (`Error "closed before the exit code")
         in
+        (* pick: at the deadline the reader stops too. [deadline] is also
+           the call's timeout in RExec.qrexec, which the cancel must not
+           reach: protected. *)
         let* r =
           Lwt.catch
             (fun () ->
-              Lwt.choose
+              Lwt.pick
                 [
                   (let* _ = RExec.Client_flow.write flow "" (* end of input *) in
                    drain ());
-                  (let* () = deadline in
+                  (let* () = Lwt.protected deadline in
                    Lwt.return (`Error "no exit code in 15 s"));
                 ])
             (fun e -> Lwt.return (`Error (Printexc.to_string e)))

@@ -2,14 +2,14 @@
    See the README file for details. *)
 
 (* mirage-qubes 2.0.0's lib/rExec.mli (BSD-2, LICENSE.mirage-qubes.md),
-   with qubes-mirage-net's additions marked; see qrexec_agent.ml. *)
+   with qubes-mirage-net's changes marked; see qrexec_agent.ml. *)
 
 (** QubesOS qrexec agent protocol.
     See: https://www.qubes-os.org/doc/qrexec3/ *)
 
 type t
 
-module Flow : Qubes.S.FLOW
+module Flow : Qubes.S.FLOW (* qubes-mirage-net: outside the library *)
 
 module Client_flow : sig
   type t

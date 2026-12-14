@@ -69,7 +69,9 @@ answered before), 16 echo replies, and 256 frames waiting on each client's
 ring. Frames from clients have no such cap (netback hands each to its own
 thread, as in qubes-mirage-firewall): each is held only while it waits for
 ARP or a TX descriptor (both capped: beyond the cap it is dropped), or for
-a `dsthost=` lookup, which has no bound (see *Audit*, left open).
+a `dsthost=` lookup, which has no bound (see *Audit*, left open). A qrexec
+message is at most 64 KiB (its length is checked before it is read); a
+call's vchan that its peer keeps mapped is not freed (*Audit*, left open).
 
 ## Build
 
@@ -613,11 +615,18 @@ by a separate agent) found, and this version fixes:
 - tests: the raw suite's "connected once at boot" did not check "once";
   two dom0 checks did not test what they said (the rename into place, and
   the redirect's removal by a rollback after it was written);
+- in the qrexec copy: a message's length came from the peer's header and
+  was read whole, so core-tor, as the peer of a `TorSetAP` call, could make
+  core-net-u buffer up to 2 GiB, and the call's 15 s deadline did not stop
+  that reader; a hello that failed or never came left the call's vchan
+  open. Now a message over 64 KiB ends the stream, a hello must be 4 bytes
+  and come within 15 s (or the vchan is closed and the call fails), and the
+  deadline cancels the reader;
 - wording: the README and the comments said every refusal shows a popup
   and that core-tor keeps guards per name. 91a8df6's commit message says
   so too, and also that `TorSetAP` anywhere else is denied without a popup
   (not to dom0) and that every call would hold a dom0 vchan port (only
-  calls to dom0).
+  calls to dom0). Not every change in the qrexec copy carried its mark.
 
 Left open (documented, judged not worth an untestable change):
 
@@ -639,6 +648,19 @@ Left open (documented, judged not worth an untestable change):
   until it recovers. The QEMU suites have no `dsthost=` rule, nor a
   resolver of their own, to test a change with.
 
+- From the review of the notifications, in the qrexec copy (no test here
+  runs it: it needs Xen): a call's vchan waits for its peer to connect with
+  no time limit (`Vchan_xen.server` returns nothing to cancel before then,
+  so a limit needs a copy of its set-up); the call itself fails at 15 s,
+  but the shared page, the grant and the event channel stay. A peer that
+  maps the page and never unmaps it keeps them too, with a thread retrying
+  the unshare every 10 s, and `MSG_CONNECTION_TERMINATED` is sent only
+  after that unshare (for a call to another qube it frees nothing in dom0
+  anyway). So a hostile core-tor that asks with `WifiRequestAP` every 10 s
+  and never unmaps can use up the grant table in about six hours, after which
+  no qrexec call (dom0's popups included) gets through; a cap on the calls
+  not yet released would bound it.
+
 Also known: mirage-nat promotes the request and response keys of a flow
 separately in its LRU, so eviction can leave a flow with only its request
 key; suspend (S3) is untested.
@@ -658,7 +680,9 @@ key; suspend (S3) is untested.
   ISC (`LICENSE.mirage-nat.md`).
 - `unikernel/qrexec_agent.ml`, `.mli`: mirage-qubes 2.0.0's
   `lib/rExec.ml`, `.mli`, BSD-2-Clause (`LICENSE.mirage-qubes.md`), with
-  the changes marked; three of them as mirage-qubes 2.1.0 makes them.
+  the changes marked; four of them as mirage-qubes 2.1.0 makes them (the
+  request id's length check, the V3 trigger's service name, the connect
+  handler's request id, and each chunk's own length in `send`).
 - Everything else is new and has no licence chosen yet.
 - Linux's igc driver and QEMU's igb model (GPL) were read as references
   only. No code was copied from them.

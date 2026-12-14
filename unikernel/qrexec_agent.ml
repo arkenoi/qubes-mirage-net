@@ -9,14 +9,18 @@
    id out of range. Fixed here as mirage-qubes 2.1.0 fixes them, with its
    chunk-length fix in [send]; 2.1.0 itself speaks only qrexec V4 (Qubes
    4.3), this copy V3 (Qubes 4.2, and accepted by 4.3). New here: the
-   MSG_CONNECTION_TERMINATED that frees dom0's vchan port after a call
-   (2.1.0 does not send it either), [Client_flow.close], [qrexec]'s
-   [?timeout], and a connection no call waits for any more is closed. The
-   agent side (connect, listen, Flow, exec) is 2.0.0's, unchanged. Changes
-   are marked "qubes-mirage-net". *)
+   MSG_CONNECTION_TERMINATED that lets dom0's qrexec-daemon free the vchan
+   port of a call to dom0 (2.1.0 does not send it either),
+   [Client_flow.close], [qrexec]'s [?timeout], and a connection no call
+   waits for any more is closed; a message's length is checked before it
+   is read (2.0.0 and 2.1.0 read whatever length the peer's header gives);
+   a hello must be 4 bytes and, on a call's connection, come within 15 s,
+   and one that fails closes that vchan. Otherwise the agent side
+   (connect, listen, Flow, exec) is 2.0.0's. Each change is marked
+   "qubes-mirage-net". *)
 
 open Lwt.Infix
-open Qubes
+open Qubes (* qubes-mirage-net: outside the library *)
 open Formats.Qrexec
 
 module QV = Msg_chan.Make(Framing)
@@ -71,10 +75,24 @@ let rec send t ~version ~ty data =
       | `Ok () ->
         send t ~version ~ty data'
 
+(* qubes-mirage-net: the length is checked before anything is read for
+   it, as libqrexec does (a data chunk over MAX_DATA_CHUNK_V3, 65536, is an
+   error; the daemon takes control messages up to MAX_QREXEC_CMD_LEN,
+   65535); 2.0.0 read whatever length the header gave, into one string. A
+   longer message ends the stream, as if the peer had closed it. *)
+let max_msg_len = 65536
+
 let recv t =
-  QV.recv t >>!= fun (hdr, data) ->
-  let ty = get_msg_header_ty hdr |> type_of_int in
-  Lwt.return (`Ok (ty, data))
+  QV.recv_fixed t sizeof_msg_header >>!= fun hdr ->
+  let len = Int32.to_int (get_msg_header_len hdr) in
+  if len < 0 || len > max_msg_len then begin
+    Log.warn (fun f -> f "qrexec message of %d bytes (at most %d): reading no more of this stream" len max_msg_len);
+    Lwt.return `Eof
+  end
+  else
+    QV.recv_fixed t len >>!= fun data ->
+    let ty = get_msg_header_ty hdr |> type_of_int in
+    Lwt.return (`Ok (ty, data))
 
 module Flow = struct
   type t = {
@@ -208,7 +226,7 @@ module Client_flow = struct
     aux (`Ok t)
 
   (* qubes-mirage-net: release the vchan (2.0.0 has no way to) *)
-  let close t = QV.disconnect t.dstream
+  let close t = QV.disconnect t.dstream (* qubes-mirage-net *)
 end
 
 type identifier = string
@@ -238,9 +256,12 @@ let send_hello t =
 let recv_hello t =
   recv t >>= function
   | `Eof -> Fmt.failwith "End-of-file waiting for msg_hello"
-  | `Ok (`Hello, resp) ->
+  (* qubes-mirage-net: exactly struct peer_info, as libqrexec wants it *)
+  | `Ok (`Hello, resp) when String.length resp = sizeof_peer_info ->
     let peer_version = get_peer_info_version resp in
     Lwt.return (version_of_int peer_version)
+  | `Ok (`Hello, resp) -> (* qubes-mirage-net *)
+    Fmt.failwith "msg_hello of %d bytes, want %d" (String.length resp) sizeof_peer_info
   | `Ok (ty, _) -> Fmt.failwith "Expected msg_hello, got %ld" (int_of_type ty)
 
 let negotiate_version (peer_version : [ version | `Unknown_version of int32 ])
@@ -330,7 +351,7 @@ let exec t ~ty ~handler msg =
       )
   )
 
-let start_connection t params =
+let start_connection t params = (* qubes-mirage-net: t, for its control channel *)
   let clients = t.clients in
   let domid = Formats.Qrexec.get_exec_params_connect_domain params in
   let port = Formats.Qrexec.get_exec_params_connect_port params in
@@ -353,23 +374,40 @@ let start_connection t params =
     (* qubes-mirage-net: once the connection is over (the client has
        returned), MSG_CONNECTION_TERMINATED with its exec_params, so that
        dom0's qrexec-daemon frees the vchan port, as qrexec-agent's
-       release_connection does; 2.0.0 never sent it, and each call kept one
-       of the daemon's ports (MAX_CLIENTS of them) for good. *)
+       release_connection does; 2.0.0 never sent it, and each call to dom0
+       kept one of the daemon's ports (MAX_CLIENTS of them) for good. *)
     Lwt.finalize
       (fun () ->
     QV.server ~domid:(Int32.to_int domid) ~port () >>= fun remote ->
-    send_hello remote >>= fun () ->
-    recv_hello remote >>= fun peer_version ->
-    let version = negotiate_version peer_version in
-    Log.debug (fun f -> f "server connected on port %s, using protocol version %ld" (Vchan.Port.to_string port) (int_of_version version));
-    match Hashtbl.find_opt clients request_id with
-    | Some client ->
-      Hashtbl.remove clients request_id;
-      client (`Ok (Client_flow.create ~version remote))
-    | None ->
-        Log.debug (fun f -> f "request_id %S without client" request_id);
-        (* qubes-mirage-net: the call timed out; let the service end *)
-        QV.disconnect remote)
+    (* qubes-mirage-net: a hello that fails, or takes over 15 s, closes the
+       vchan and fails the call; 2.0.0 left both open *)
+    Lwt.try_bind
+      (fun () ->
+        Lwt.pick [
+          (send_hello remote >>= fun () ->
+           recv_hello remote >|= negotiate_version);
+          (Mirage_sleep.ns (Duration.of_sec 15) >>= fun () ->
+           Fmt.failwith "no msg_hello in 15 s");
+        ])
+      (fun version ->
+        Log.debug (fun f -> f "server connected on port %s, using protocol version %ld" (Vchan.Port.to_string port) (int_of_version version));
+        match Hashtbl.find_opt clients request_id with
+        | Some client ->
+          Hashtbl.remove clients request_id;
+          client (`Ok (Client_flow.create ~version remote))
+        | None ->
+          Log.debug (fun f -> f "request_id %S without client" request_id);
+          (* qubes-mirage-net: the call timed out; let the service end *)
+          QV.disconnect remote)
+      (fun ex -> (* qubes-mirage-net *)
+        Log.warn (fun f -> f "qrexec connection to domain %lu, port %s: %s"
+                     domid (Vchan.Port.to_string port) (Printexc.to_string ex));
+        QV.disconnect remote >>= fun () ->
+        match Hashtbl.find_opt clients request_id with
+        | Some client ->
+          Hashtbl.remove clients request_id;
+          client (`Error (Printexc.to_string ex))
+        | None -> Lwt.return_unit))
       (fun () ->
         send t.t ~version:t.version ~ty:`Connection_terminated
           (String.sub params 0 sizeof_exec_params) >|= function
@@ -393,7 +431,7 @@ let listen t handler =
           loop ()
       end
     | `Ok (`Service_connect, data) ->
-      Lwt.async (fun () -> start_connection t data);
+      Lwt.async (fun () -> start_connection t data); (* qubes-mirage-net: t *)
       loop ()
     | `Ok (ty, _) ->
         Log.warn (fun f -> f "unhandled qrexec message type received: %lu (%s)"
@@ -433,7 +471,8 @@ let service_params ~version ~service ~vm ~request_id =
        String.length request_id > request_id_len (* qubes-mirage-net: >, as 2.1.0 *)
     then raise (Invalid_argument "Qubes.RExec.qrexec: vm or request_id arguments too long");
     (* qubes-mirage-net: struct trigger_service_params3, then the service
-       name and argument, NUL-terminated (2.0.0 sent the request id again) *)
+       name and argument, NUL-terminated (2.0.0 sent the request id again),
+       as 2.1.0 does; the check for a NUL in it is new here *)
     if String.contains service '\000'
     then raise (Invalid_argument "Qubes.RExec.qrexec: NUL in service");
     let buf = String.concat "" [
@@ -443,7 +482,7 @@ let service_params ~version ~service ~vm ~request_id =
     ] in
     `Trigger_service3, buf
 
-let qrexec ?timeout t ~vm ~service client =
+let qrexec ?timeout t ~vm ~service client = (* qubes-mirage-net: ?timeout *)
   (* XXX: This *should* be unique. The counter could overflow, though *)
   let request_id =
     let id = t.counter in
