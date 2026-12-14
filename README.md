@@ -322,7 +322,8 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   to 64 KB, a context descriptor (header lengths, MSS) and the frame in
   2 KB buffers, and the NIC sends MSS-sized segments, setting in each the
   IPv4 length, id and checksum and the TCP sequence number and checksum
-  (after FreeBSD's `igc_tso_setup` and `igc_isc_txd_encap`). TX
+  (after FreeBSD's `igc_tso_setup` and `igc_isc_txd_encap`, the headers
+  prepared as iflib does for igc). TX
   descriptors are now reclaimed a packet at a time, at the DD of its last
   one. Nothing calls it yet: the vendored netback refuses GSO from client
   qubes, and the router does not build large frames. The suite has the

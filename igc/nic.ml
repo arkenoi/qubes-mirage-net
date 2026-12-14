@@ -595,12 +595,15 @@ let tso_headers frame =
       let l4len = (Cstruct.get_uint8 frame (14 + iplen + 12) lsr 4) * 4 in
       if l4len < 20 || len < 14 + iplen + l4len + 1 then None else Some (iplen, l4len)
 
-(* The headers as FreeBSD's TCP leaves them to a TSO NIC (tcp_output with
-   CSUM_TSO): the IPv4 checksum 0, which the NIC computes for every segment
-   (IXSM); in the TCP checksum field the pseudo-header sum of the addresses
-   and protocol, folded, without the length, which differs per segment and
+(* The headers as FreeBSD's iflib prepares a TSO frame for igc
+   (iflib_parse_header; igc sets IFLIB_TSO_INIT_IP): the IPv4 checksum 0,
+   which the NIC computes for every segment (IXSM), and the IPv4 total
+   length that of one full segment, which the NIC sets for every segment;
+   in the TCP checksum field the pseudo-header sum of the addresses and
+   protocol, folded, without the length, which differs per segment and
    which the NIC adds (TXSM). On the copy in the first data buffer. *)
-let prepare_tso_headers b ~iplen =
+let prepare_tso_headers b ~iplen ~l4len ~seg =
+  Cstruct.BE.set_uint16 b (14 + 2) (iplen + l4len + seg);
   Cstruct.BE.set_uint16 b (14 + 10) 0;
   let w o = Cstruct.BE.get_uint16 b (14 + o) in
   let s = w 12 + w 14 + w 16 + w 18 + 6 in
@@ -656,7 +659,7 @@ let rec write_tso t ~mss frame =
             let n = min buf_size (len - off) in
             let b = Cstruct.sub t.tx_bufs (i * buf_size) n in
             Cstruct.blit frame off b 0 n;
-            if k = 0 then prepare_tso_headers b ~iplen;
+            if k = 0 then prepare_tso_headers b ~iplen ~l4len ~seg:(min mss paylen);
             let d = tx_desc t i in
             Cstruct.LE.set_uint64 d 0 (Int64.of_int (Hw.addr b));
             Cstruct.LE.set_uint32 d 8

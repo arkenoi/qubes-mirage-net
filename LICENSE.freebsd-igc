@@ -1,7 +1,8 @@
 igc/regs.ml and igc/nic.ml are transcribed from FreeBSD's sys/dev/igc as on
 freebsd-src main at commit 5d9f99143690dcd18e326937769f03514eee2652
-(2026-11-02, the latest change to that directory when they were written).
-Three notices apply.
+(2026-11-02, the latest change to that directory when they were written),
+and for TSO a few lines of sys/net/iflib.c at the same commit. Four
+notices apply.
 
 1. The shared code: igc_regs.h, igc_defines.h, igc_hw.h, igc_phy.h,
    igc_i225.h, igc_base.h, igc_i225.c, igc_base.c, igc_mac.c and igc_phy.c
@@ -71,9 +72,10 @@ LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
 OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 SUCH DAMAGE.
 
-3. The FreeBSD driver's receive path: igc_txrx.c (igc_rx_checksum: how
-   igc/nic.ml reads a descriptor's checksum verdict). It carries this
-   notice:
+3. The FreeBSD driver's descriptor code: igc_txrx.c (igc_rx_checksum: how
+   igc/nic.ml reads a descriptor's checksum verdict; igc_tso_setup and
+   igc_isc_txd_encap: the context and data descriptors of
+   Nic.write_tso). It carries this notice:
 
 SPDX-License-Identifier: BSD-2-Clause
 
@@ -101,3 +103,32 @@ HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
 LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
 OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 SUCH DAMAGE.
+
+4. FreeBSD's iflib: sys/net/iflib.c (iflib_parse_header: how the IPv4
+   and TCP headers of a TSO frame are prepared for igc, in
+   igc/nic.ml's prepare_tso_headers). It carries this notice:
+
+Copyright (c) 2014-2018, Matthew Macy <mmacy@mattmacy.io>
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+ 1. Redistributions of source code must retain the above copyright notice,
+    this list of conditions and the following disclaimer.
+
+ 2. Neither the name of Matthew Macy nor the names of its
+    contributors may be used to endorse or promote products derived from
+    this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
