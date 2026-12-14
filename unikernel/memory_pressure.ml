@@ -6,10 +6,11 @@
    qubes-mirage-tor where those thresholds dropped traffic in a healthy VM:
    below 25% free, run a full major GC (at most once per [recheck_every]
    packets); if still below 12% free, report critical, and client and
-   uplink packets are dropped until memory recovers. Under QEMU this
-   unikernel's heap stays near 2 MB (scripts/test-virtio.sh), most of it
-   the NIC's rings; the NAT table (--nat-table-size) and fragment caches
-   (256 KB per link) bound the rest.
+   uplink packets are dropped until memory recovers. Under QEMU the OCaml
+   heap stays near 2 MB (scripts/test-virtio.sh); the NIC's rings and
+   buffers (about 1.5 MB) are bigarrays outside it. The NAT table
+   (--nat-table-size) and fragment caches (256 KB per link) bound the
+   rest.
 
    Never call Gc.compact here: on OCaml 5.3/solo5 it made the heap grow
    with every byte forwarded (measured in qubes-mirage-tor). *)

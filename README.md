@@ -63,8 +63,13 @@ Under QEMU the OCaml heap stays near 2 MB; the NIC's rings and buffers
 (about 1.5 MB) are allocated outside it. The rest is bounded by: the NAT
 table (`--nat-table-size`, default 16384 TCP and UDP entries plus 256 for
 ICMP, two per connection, about 5 MB when full by estimate); the fragment
-caches (256 KB per link); at most 1024 received frames in flight, 64 waiting
-for ARP, and 256 waiting on each client's ring.
+caches (256 KB per link); at most 1024 frames from the uplink in flight, 64
+packets waiting for ARP (so at most 64 lookups of addresses that have not
+answered before), 16 echo replies, and 256 frames waiting on each client's
+ring. Frames from clients have no such cap (netback hands each to its own
+thread, as in qubes-mirage-firewall): each is held only while it waits for
+ARP or a TX descriptor (both capped: beyond the cap it is dropped), or for
+a `dsthost=` lookup, which has no bound (see *Audit*, left open).
 
 ## Build
 
@@ -105,30 +110,44 @@ directory.
 # dom0
 qvm-run --pass-io BUILDQUBE 'cat /home/user/devel/qubes-mirage-net/liteqube/lq-mirage-net.sh' > lq-mirage-net.sh
 chmod +x lq-mirage-net.sh
-./lq-mirage-net.sh check            # read-only; note the lspci Ethernet line
+./lq-mirage-net.sh check            # read-only; note the candidate NIC line
 ./lq-mirage-net.sh install BUILDQUBE
 ./lq-mirage-net.sh switch           # asks first; core-net keeps its NIC assignment;
                                     # clients move only once core-net-u reports a link
                                     # and an address (90 s, LQ_MIRAGE_NET_WAIT), else rollback
+                                    # (switch DEV: the NIC as qvm-pci list names it)
 ./lq-mirage-net.sh status           # liteqube.NetStatus; never starts core-net-u
 ./lq-mirage-net.sh logs
 ./lq-mirage-net.sh rollback         # back to core-net
 ```
 
-`switch` moves only the Ethernet NIC. It shuts core-net down, so WiFi (if
-core-net holds it) is unused while core-net-u runs. From its first step
-until core-net-u is healthy (up to `LQ_MIRAGE_NET_WAIT` plus about 13 s),
-the clients have no network; on a failure or Ctrl-C it rolls back. It
-assigns the NIC with `no-strict-reset=true`, as liteqube does for core-net
-(`LQ_NET_NO_STRICT_RESET=False` to require a reset), and moves autostart
-from core-net to core-net-u. `rollback` turns core-net's autostart back on
-and core-net-u's off; the NIC stays assigned to core-net-u as well (it can
-only start while core-net is down), so remove that assignment with `qvm-pci`
-before deleting core-net-u.
+`switch` moves only the Ethernet NIC. It finds it by PCI id (lspci), so
+both Qubes R4.2's device names (`dom0:57_00.0`) and R4.3's, which name a
+device behind a PCIe bridge by its path (`dom0:00_1c.4-00_00.0`), work; on
+R4.3 the R4.2 form is taken for the path form. It shuts core-net down, so
+WiFi (if core-net holds it) is unused while core-net-u runs. The clients
+have no network from the first disconnect until they are connected to
+core-net-u: core-net's shutdown (`qvm-shutdown --wait`, up to its 60 s
+timeout), core-net-u's start, then up to `LQ_MIRAGE_NET_WAIT` plus about
+13 s for a link and an address. On a failure, Ctrl-C or a closed terminal
+it rolls back, which adds core-net-u's shutdown (again up to 60 s) and
+core-net's boot. It assigns the NIC with `no-strict-reset=true`, as
+liteqube does for core-net (`LQ_NET_NO_STRICT_RESET=False` to require a
+reset). Last, it turns core-net's autostart off and then core-net-u's on
+(in between, neither autostarts); if either fails, it rolls back too. A
+rollback that `switch` starts ignores Ctrl-C and a closed terminal
+(Ctrl-\ still stops it). `rollback` moves back the
+qubes that use core-net-u, and those a switch that did not finish had
+moved, unless their netvm was set to something else since; it turns
+core-net-u's autostart off and core-net's on. A `switch` that did not
+finish leaves its list (in `/var/lib/qubes/lq-mirage-net`), and `switch`
+refuses until `rollback` has run. The NIC stays assigned to core-net-u as
+well (it can only start while core-net is down), so remove that assignment
+with `qvm-pci` before deleting core-net-u.
 
 Running `install` again, with a new build, updates core-net-u's kernel,
 memory and vcpus but keeps its kernelopts and autostart;
-`LQ_MIRAGE_NET_KERNELOPTS=...` sets kernelopts.
+`LQ_MIRAGE_NET_KERNELOPTS=...` (not empty) sets kernelopts.
 
 ### Where it can fail, in boot order
 
@@ -155,7 +174,8 @@ memory and vcpus but keeps its kernelopts and autostart;
 6. **Clients**: `add client vif ...`, `Client ... ready`. Then from a client
    qube: ping, DNS (10.139.1.1 → the LAN's resolver), browsing.
 
-Kernel options (`qvm-prefs core-net-u kernelopts ...`, kept non-empty):
+Kernel options (`qvm-prefs core-net-u kernelopts -- '...'`, kept
+non-empty; the `--` lets qvm-prefs take a value that starts with `--`):
 `--logs=*:info` (default), `--logs=*:debug`, `--ipv4=192.168.1.10/24
 --ipv4-gw=192.168.1.1 --ipv4-dns=192.168.1.1` instead of DHCP,
 `--nat-table-size=N`.
@@ -167,9 +187,15 @@ Kernel options (`qvm-prefs core-net-u kernelopts ...`, kept non-empty):
   for its answer), or a static address. Forwarded packets go to the
   destination itself if it is on the LAN, otherwise to the gateway. A next
   hop in the ARP cache is used at once; at most 64 packets wait for
-  unresolved ones. A new address empties the ARP cache and the NAT table.
-  Nothing is sent to broadcast or multicast addresses, and nothing while the
-  link is down.
+  unresolved ones, and while 64 wait, only the gateway, the resolvers and
+  hosts that have answered before are looked up (so a client probing dead
+  addresses cannot make the router broadcast for each). The cost: a client
+  that keeps 64 lookups of dead addresses going (64 packets every 8 s or
+  so) keeps every client from reaching LAN hosts not yet known; the
+  gateway, the resolvers and known hosts still work. A new address
+  empties the ARP cache and the NAT table; a link loss empties the ARP
+  cache. Nothing is sent to broadcast or multicast addresses, and nothing
+  while the link is down.
 - **Clients**: one netback per vif. The Qubes firewall rules for each client
   come from QubesDB (`/qubes-firewall/<ip>`) and are re-read on change.
   NAT uses the uplink address. DNS sent to the virtual resolvers
@@ -189,15 +215,20 @@ Kernel options (`qvm-prefs core-net-u kernelopts ...`, kept non-empty):
 - **Robustness**: a client that breaks its netback ring loses its own link
   only; an exception in a background thread is logged and counted, not
   fatal; a client that stops reading its ring has at most 256 frames
-  queued. NAT and DNS source ports come from the seeded crypto RNG. A
+  queued, and holds up only those: the uplink's receive slots do not wait
+  for a client's ring, and the frames still queued when a client goes are
+  dropped. NAT and DNS source ports come from the seeded crypto RNG. A
   `dsthost=` rule whose name does not resolve drops every packet that
   reaches it with a matching protocol and port, whatever the destination
   (fail closed); the rules before it still apply, whereas Qubes' Linux
   firewall then blocks all of the qube's traffic. Replies to the router's
   own DNS client are accepted only from its resolver's port 53. Messages a
   client or the LAN can trigger per packet are logged at debug level, or
-  only the first time and then one in 1024: solo5-xen's console writes wait
-  for xenconsoled, so a flood of them would stall the unikernel. The
+  only the first time and then one in 1024; for the libraries on the packet
+  path (ARP, Ethernet, IPv4 and its fragments, ICMP, UDP, netback, NAT, the
+  DNS client), whose messages cannot be changed here, the first info or
+  warning message of each and then one in 1024. solo5-xen's console writes
+  wait for xenconsoled, so a flood of them would stall the unikernel. The
   NIC's DMA is stopped when the unikernel shuts down, exits or raises; after
   a solo5 abort, a CPU fault or a kill from dom0 the driver never runs
   again, and stopping the device is left to Xen (its IOMMU confines the
@@ -230,38 +261,56 @@ Kernel options (`qvm-prefs core-net-u kernelopts ...`, kept non-empty):
   - 17 oversize/jumbo frames (1515–16000 bytes) not answered, in all three
     RX layouts: 2 KB buffers; 1 KB buffers (frames span descriptors); and
     LPE on with RLPML 9018 (the MAC accepts jumbo, the driver must drop
-    it). The same sizes again (and, with 1 KB buffers, legal frames that
-    span two), each frame holding a small echo request in its first bytes,
-    so that any part delivered would be answered; the largest frame one
-    buffer holds, built the same way, is answered (the control).
+    it). With LPE off, in the first two, QEMU's MAC model drops frames over
+    1514 bytes itself, so the driver's own size check and its discard of
+    spanning frames are exercised by the jumbo layout and, with 1 KB
+    buffers, by legal frames that span two. The same sizes again (and the
+    legal spanning frames), each frame holding a small echo request in its
+    first bytes, so that its first buffer, if delivered, would be answered;
+    the largest frame one buffer holds, built the same way, is answered
+    (the control).
   - 802.1Q, wrong-MAC and multicast frames ignored.
   - Fragmented 4000-byte pings, in order and reversed; incomplete,
     overlapping and out-of-range fragments (not with 1 KB buffers, which
     drop full-size fragments: reported as skipped).
   - Malformed and truncated frames; 3000 random frames (including garbage at
-    the DHCP client); a 20000-frame flood.
+    the DHCP client; the ARP library's message for each ARP frame that does
+    not parse, about 500 of them, reaches the console at most three times);
+    a 20000-frame flood (QEMU paces it: no test reaches the 1024-frame cap
+    or the cap on writers waiting for TX descriptors).
   - DHCP renewal at T1, a NAK, then a new lease.
   - Link flap via QEMU `set_link`: the lease is confirmed at once, the "new
     network" NAKs it, the client re-DISCOVERs and reports the new address.
     A flap while a renewal waits for its (withheld) answer: the lease is
-    confirmed when that wait ends.
+    confirmed when that wait ends. A NAK, then a lost DISCOVER: DISCOVER
+    again when the renewal's 10 s wait ends, not half the remaining lease
+    later.
 - **router** (`test-peer.sh router`): the igb on QEMU's user network as the
   uplink, a virtio-net wired to `rawpeer.py` as a client qube. Checks:
   - Gateway ARP.
   - UDP and TCP (256 KB echo) through NAT; a 3000-byte UDP datagram in
     fragments, reassembled, NATed and re-fragmented.
   - Bad UDP, TCP and IP-header checksums dropped, not forwarded with fresh
-    ones; spoofed source addresses dropped.
+    ones; a datagram with a spoofed source address dropped (judged at the
+    host, which gets the genuine datagram sent just before it, not the
+    spoofed one).
   - Firewall rule `drop tcp 8009` enforced.
   - DNS to 10.139.1.1 and 10.139.1.2 answered by QEMU's resolver, and the
-    answer comes back from the virtual address; the same query to port 5353
-    dropped. These three need the host's DNS: without an answer the suite
-    reports them as skipped.
-  - Unsolicited inbound connections from the LAN dropped.
+    answer comes back from the virtual address; no answer to the same query
+    on port 5353. These three need the host's DNS: without an answer the
+    suite reports them as skipped. Either way, the nat-trace log shows a
+    query to port 53 of a virtual resolver translated and one to port 5353
+    not.
+  - A connection from the LAN to the uplink address neither answered nor
+    passed to the client (the router has no TCP stack and no port
+    forwarding; QEMU's user network cannot send a packet addressed to a
+    client).
   - A client ICMP error aimed (by its inner header) at a NAT entry is not
     sent back onto a client link.
-  - 80 unanswered ARP queries (a client probing dead LAN addresses) do not
-    block traffic to a next hop already resolved.
+  - 200 packets to dead LAN addresses (a client probing): traffic to a next
+    hop already resolved still flows, and the uplink sends ARP only for the
+    64 that wait (at most 424 frames from the sweep until 10 s after it;
+    385 here).
   - 2000 random frames from the client.
 - **router-hostile** (`test-peer.sh router-hostile`): a second client
   (10.137.0.51, logging whatever reaches it) and a lease whose gateway and
@@ -272,20 +321,51 @@ Kernel options (`qvm-prefs core-net-u kernelopts ...`, kept non-empty):
   and failed there: the isolation checks (the router before the audit), the
   DHCP renewal-flap check, and the dom0 script's checks for `status`, a
   crash or Ctrl-C during `switch`, re-running `install`, and escape
-  sequences.
+  sequences. After the third review round, 25 of the dom0 script's 47
+  checks fail against the script before it (R4.3 ids, `--` for kernelopts,
+  the rollback list, signals, autostart, `qvm-run`'s input, `qvm-pci`
+  failing). With that round's changes undone in the test
+  unikernel (no log limiter, the NAK taken as no answer, every hop looked
+  up, both spoofing checks and the port-53-only rule off), the raw (2 KB
+  buffers) and router suites fail exactly the five checks about them (597
+  ARP messages logged, DISCOVER 20 s after the NAK, 1201 frames sent during
+  the sweep, the spoofed datagram delivered, port 5353 translated) and pass
+  the other 53.
 - **dom0 script** (`liteqube/test/run.sh`): `lq-mirage-net.sh` against fake
-  `qvm-*` tools, whose `qvm-run` starts a halted qube as the real one does:
-  a healthy switch; rollback after a degraded unikernel, no link in time, a
-  client that will not attach, a qube that will not start, a qube that
-  stops while `switch` waits (not restarted behind its back), and Ctrl-C;
-  re-running switch; switching again after a rollback; `status` on a halted
-  qube. `install` from a build-qube directory: checksums computed in dom0,
-  escape sequences planted in `SHA256SUMS` never reach the terminal, a
-  damaged or oversized file refused, the temporary copies removed however
-  it ends, and a second `install` keeping kernelopts and autostart.
+  `qvm-*` tools. Like the real ones, the fake `qvm-run` starts a halted
+  qube, `qvm-prefs` refuses a value that starts with `--` unless `--` came
+  first, and `qvm-pci` lists devices as R4.2 does or, in a second set of
+  checks, as R4.3 does (the NIC behind a bridge as
+  `dom0:00_1c.4-00_00.0`, assignments only with `--assignments`), and
+  assigns only an id it lists. Checked: a healthy switch (autostart cleared
+  on core-net before it is set on core-net-u; `qvm-run` reading
+  `/dev/null`, not the terminal); rollback after a degraded unikernel, no
+  link in time, a client that will not attach, a qube that will not start,
+  a qube that stops while `switch` waits (not restarted behind its back),
+  Ctrl-C (sent, as a terminal does, to the process group: the command
+  running dies too), a closed terminal (under `script(1)`, killed: SIGHUP,
+  and every write fails), output through a pipe that breaks, a second
+  Ctrl-C during the rollback, and either autostart change failing (rolled
+  back; never both qubes autostarting); a rollback that cannot set
+  core-net's autostart (says so, keeps its list); re-running switch;
+  switching again after a rollback, and after a switch killed half-way
+  (refused until `rollback`); a rollback leaving alone a qube whose netvm
+  was changed since; R4.3's device ids, and R4.2's taken for them; the WiFi
+  card refused; `check` and `switch` with `qvm-pci` failing; `status` on a
+  halted qube. `install` from a build-qube directory: checksums computed in
+  dom0, escape sequences planted in `SHA256SUMS` never reach the terminal,
+  a damaged or oversized file refused, the temporary copies removed however
+  it ends, the qube created if missing, and a second `install` keeping
+  kernelopts and autostart, or setting kernelopts given (with no space,
+  like `--logs=*:debug`). What the fakes cannot show: how qubesd, qrexec
+  and PCI passthrough behave, and the real tools beyond their argument
+  parsing and list formats (as read in qubesadmin 4.2.18 and 4.3.35).
 - **hvmboot** (`hvmboot/test/run.sh`): a probe payload checks the multiboot
-  magic, the command line, the PIC and I/O APIC masks, and that it survives
-  `sti` with an empty IDT; a negative control (IRQ0 unmasked) must crash.
+  magic, the command line, that both PICs and the I/O APIC entries are
+  masked when it starts (the I/O APIC's are masked after reset already, so
+  that check shows the state, not the shim's work), and that it survives
+  `sti` with an empty IDT; a negative control (IRQ0 unmasked) must make
+  QEMU exit by itself, not by the test's timeout.
   The real `qubes-net.xen` is loaded and reaches 64-bit solo5 code, with
   the command line copied into solo5's buffer.
 
@@ -295,7 +375,7 @@ Two code reviews by AI agents (Claude, run separately from the session
 that wrote the code, with the code and its references; not an outside
 audit): one of the driver, DHCP client and boot shim, one of the router,
 Qubes glue and dom0 script. They reported 28 findings (their notes:
-`docs/audit-2026-12-14/`, ids A1-A12 and B1-B16): 23 fixed, 2 in part, 3
+`docs/audit-2026-12-14/`, ids A1-A12 and B1-B16): 22 fixed, 3 in part, 3
 open. Fixed:
 
 - **critical**: the BAR mapping read solo5-xen's page tables, which are
@@ -306,16 +386,19 @@ open. Fixed:
   client's address as gateway or resolver let one client reach another.
 - **medium**: a client ICMP error matched against another client's NAT entry
   was delivered to that client; a malformed netback request from one client
-  ended the whole unikernel; the NAT table was 5000 entries for the whole
-  system, with 50 ICMP ids; nothing bounded frames queued behind a client
+  ended the whole unikernel; nothing bounded frames queued behind a client
   that stops reading; a link flap went unnoticed during renewal back-off;
-  after a NAK and one lost packet, DHCP waited for the lease to expire; the
-  dom0 `switch` treated "qube started" as "works", and could overwrite its
-  saved client list when run twice.
+  the dom0 `switch` treated "qube started" as "works", and could overwrite
+  its saved client list when run twice.
+- **medium-low** (A4): after a NAK and one lost packet, DHCP waited for the
+  lease to expire (at first fixed in part: after a NAK during a renewal's
+  wait it started over at the next attempt, half the remaining lease later,
+  not at once; fixed in the third round below).
 - **low**: predictable NAT ports; DNS replies taken from any source; an
   unresolvable `dsthost=` drop rule skipped instead of failing closed;
   reassembly accepting more than 65535 bytes; per-packet warnings a client
-  could trigger; a thread per received frame, without bound; no settle time
+  could trigger; a thread per frame received from the uplink, without bound
+  (frames from clients still get one each: see *Memory*); no settle time
   after the MAC reset and no MAC validation; bus mastering on before the
   reset; DRV_LOAD not set again after init; COMMAND writes also clearing
   STATUS bits; in the dom0 script, checksums written by the build qube
@@ -325,6 +408,15 @@ open. Fixed:
 
 Fixed in part:
 
+- **medium** (B6): the NAT table is larger (16384 TCP and UDP entries plus
+  256 for ICMP, where it was 5000 plus 100), but it is still one LRU for
+  all clients with no timeouts, as in qubes-mirage-firewall. About 6000 new
+  TCP connections, 2000 UDP flows (clients' DNS queries included) or 128
+  ping ids, from any client, drop every flow of every client that was idle
+  meanwhile. A later flow of one client to the same server and port can
+  then be given the dropped flow's uplink port, about one chance in 64511
+  per new flow; the server's further packets for the first qube then reach
+  the second, and the second's packets go out on the first's connection.
 - **low-medium** (A5): DMA is now stopped when the unikernel exits through
   OCaml (shutdown, exit, an exception), not after a solo5 abort, a CPU
   fault or a kill.
@@ -351,6 +443,50 @@ statements stronger than the tests behind them. All fixed; the dom0 and DHCP
 fixes have the checks above, while the log changes are exercised by no test
 here.
 
+A third round of AI reviews before publication (the router, the driver
+and boot shim, the documentation, the dom0 script; each finding then
+checked by a separate agent) found, and this version fixes:
+
+- in the dom0 script: qvm-prefs refuses a kernelopts value that starts
+  with `--` unless `--` comes first (a second `install`, and this README's
+  own example, failed); R4.3's PCI ids, paths from the root bus such as
+  `dom0:00_1c.4-00_00.0`, were not understood, so `check` found no NIC and
+  `switch` refused the device; rollback reconnected every qube in a saved
+  list that was never cleared, so a qube taken off core-net-u meanwhile got
+  core-net back, and a `switch` after an interrupted one forgot a client;
+  closing the terminal during `switch` (or the pipe to a `tee` that went
+  with it) did not roll back, and a second Ctrl-C stopped the rollback; autostart was set on core-net-u before it
+  was cleared on core-net, so a failure between the two left both set;
+  `qvm-run` read the terminal; `check` and `switch` ended silently when
+  `qvm-pci` failed; the no-network window was understated;
+- frames for a client waited for room in its ring while holding one of the
+  uplink's 1024 receive slots, so four clients that stop reading, while
+  traffic for them keeps coming, stopped all receiving from the uplink,
+  DHCP included; an echo reply waiting for ARP held a slot too, for good if
+  the uplink was re-addressed meanwhile (no test: QEMU's client link never
+  blocks);
+- with the 64 ARP slots taken, every further packet to a new LAN address
+  still started a lookup, six broadcasts each, so a client could make the
+  router broadcast for every address of a large LAN prefix;
+- the libraries on the packet path log some per-packet events at info or
+  warning level (an ARP frame that does not parse, an ARP entry that moved,
+  dropped fragments, ICMP ignored); they now pass through a limiter;
+- A4 was fixed only in part (above); the ARP cache was kept across a link
+  loss with an unchanged lease (no test: the raw suites use a stack of
+  their own and the router suite's uplink never loses its link);
+  DHCPDISCOVER was logged every 4 s while no server answers, and every DHCP
+  send failure while the link is down;
+- README claims: B6 counted as fixed, the 1024-frame cap described as
+  covering client frames, the ARP cache left out of the memory bounds;
+- tests that could not fail or claimed more than they checked: the spoofed
+  source, port 5353 and inbound checks (now judged at the far side, by the
+  nat-trace log, and described for what they show); the hvmboot control (a
+  timeout counted as a crash); a link flap kept off for a fixed 2.5 s
+  whatever the driver had seen; counter lines read before the first was
+  printed; the dom0 fakes accepting more than the real tools (no
+  `qvm-create`, R4.2's list format only, lax argument parsing); and
+  wording in the licence note and comments.
+
 Left open (documented, judged not worth an untestable change):
 
 - A9: the link is sampled about once a second, so a shorter flap is not seen
@@ -361,9 +497,19 @@ Left open (documented, judged not worth an untestable change):
 - B11: when a client's rules change, its NAT entries for new outbound
   packets go, but replies on existing flows still arrive until evicted
   (inherited; Linux netvms keep established flows too).
+- From the third round: while the router's own lookup of a `dsthost=` name
+  gets no answer (a silent resolver), every client packet that reaches the
+  rule sends its own query and waits up to 5 s, with no bound on how many
+  wait; replies are matched by DNS id alone, so of two lookups in flight
+  with the same id one times out (and its packets are dropped). A name
+  that does not exist costs one query: the answer is cached. Inherited
+  from qubes-mirage-firewall; below 12% free memory all traffic is dropped
+  until it recovers. The QEMU suites have no `dsthost=` rule, nor a
+  resolver of their own, to test a change with.
 
 Also known: mirage-nat promotes the request and response keys of a flow
-separately in its LRU; suspend (S3) is untested.
+separately in its LRU, so eviction can leave a flow with only its request
+key; suspend (S3) is untested.
 
 ## Licensing
 

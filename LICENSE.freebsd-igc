@@ -6,7 +6,8 @@ Two notices apply.
 1. The shared code: igc_regs.h, igc_defines.h, igc_hw.h, igc_phy.h,
    igc_i225.h, igc_base.h, igc_i225.c, igc_base.c, igc_mac.c and igc_phy.c
    (registers, bits, and the reset, semaphore, PHY and link sequences).
-   Each carries this notice:
+   Each carries these three lines; the BSD-3-Clause text they name
+   follows:
 
 Copyright 2021 Intel Corp
 Copyright 2021 Rubicon Communications, LLC (Netgate)

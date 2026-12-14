@@ -320,6 +320,7 @@ type t = {
   mutable rx_busy_drops : int; (* frames dropped at the [max_rx_inflight] cap *)
   mutable tx_waiters : int; (* writers waiting for a free TX descriptor *)
   hwc : counters;
+  mutable link_hooks : (string option -> unit) list;
 }
 
 let mac t = t.mac
@@ -329,6 +330,10 @@ let reset_stats_counters t = Mirage_net.Stats.reset t.stats
 let model t = t.model
 let pci t = t.hw.pci
 let link t = t.link
+
+(* [f] runs on every link change, with the new state, from the receive loop:
+   it must return at once. *)
+let on_link_change t f = t.link_hooks <- t.link_hooks @ [ f ]
 let rx_errors t = t.rx_errors
 let rx_busy_drops t = t.rx_busy_drops
 let rx_multi t = t.rx_multi
@@ -577,9 +582,12 @@ let check_link t =
   let l = link_status t.hw in
   if l <> t.link then begin
     t.link <- l;
-    match l with
-    | Some s -> Log.info (fun m -> m "link up, %s" s)
-    | None -> Log.warn (fun m -> m "link down")
+    (match l with
+     | Some s -> Log.info (fun m -> m "link up, %s" s)
+     | None -> Log.warn (fun m -> m "link down"));
+    List.iter
+      (fun f -> try f l with e -> Log.warn (fun m -> m "link hook raised %s" (Printexc.to_string e)))
+      t.link_hooks
   end
 
 let listen t ~header_size:_ fn =
@@ -733,7 +741,7 @@ let connect ?(qemu_igb = false) ?rx_test () =
                 stats = Mirage_net.Stats.create (); active = true; link = None;
                 rx_test; rx_limit = (if rx_test = Some `Split then 1024 else buf_size);
                 rx_discard = false; rx_errors = 0; rx_multi = 0;
-                rx_inflight = 0; rx_busy_drops = 0; tx_waiters = 0;
+                rx_inflight = 0; rx_busy_drops = 0; tx_waiters = 0; link_hooks = [];
                 hwc = { crcerrs = 0; mpc = 0; rnbc = 0; ruc = 0; roc = 0 } }
             in
             setup_rings t;

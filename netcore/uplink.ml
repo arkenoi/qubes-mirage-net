@@ -9,8 +9,12 @@
    hosts directly. A next hop already in the ARP cache costs nothing; a
    client cannot pile up memory behind unanswered ARP requests: at most
    [max_pending_arp] packets wait for a resolution at a time, the rest are
-   dropped. Re-addressing empties the ARP cache (the LAN may have changed)
-   and drops the packets still waiting. *)
+   dropped. While they all wait, only a hop that has answered before, the
+   gateway or a resolver is looked up (and the packet still dropped), so a
+   client probing dead addresses cannot have the router broadcast for every
+   address of the LAN prefix either. Re-addressing empties the ARP cache (the LAN may have changed)
+   and drops the packets still waiting; so does a link going down (the
+   cable may come back on another network with the same addresses). *)
 
 open Lwt.Syntax
 module N = Igc.Nic
@@ -52,9 +56,13 @@ type t = {
   readdressed : unit Lwt_condition.t;
   mutable link_down_drops : int;
   mutable write_errors : int;
+  mutable icmp_inflight : int; (* echo replies being sent *)
+  known_hops : (Ipaddr.V4.t, unit) Hashtbl.t; (* hops that answered ARP since the last re-addressing *)
 }
 
 let max_pending_arp = 64
+let max_known_hops = 1024
+let max_icmp_inflight = 16
 let nic t = t.nic
 let mac t = N.mac t.nic
 let addr t = Option.map (fun s -> s.addr) t.stack
@@ -68,15 +76,41 @@ let connect ?qemu_igb ?rx_test () =
   let* nic = N.connect ?qemu_igb ?rx_test () in
   let* eth = E.connect nic in
   let* arp = A.connect eth in
+  let send_errors = ref 0 in
   let send fill =
     let* r = N.write nic ~size:N.max_tx_frame fill in
-    (match r with Ok () -> () | Error e -> Log.warn (fun m -> m "DHCP send: %a" N.pp_error e));
+    (match r with
+     | Ok () -> ()
+     | Error e ->
+         (* every 4 s while the link is down: the first, then one in 15 *)
+         incr send_errors;
+         if !send_errors mod 15 = 1 then
+           Log.warn (fun m -> m "DHCP send: %a (%d so far)" N.pp_error e !send_errors));
     Lwt.return_unit
   in
   let dhcp = Igc.Dhcp.create ~mac:(N.mac nic) ~send in
-  Lwt.return
+  let t =
     { nic; eth; arp; dhcp; stack = None; pending_arp = 0; arp_drops = 0; readdressed = Lwt_condition.create ();
-      link_down_drops = 0; write_errors = 0 }
+      link_down_drops = 0; write_errors = 0; icmp_inflight = 0; known_hops = Hashtbl.create 64 }
+  in
+  N.on_link_change nic (function
+    | None ->
+        (* What ARP learned may not hold on the network the link comes
+           back to. Emptied now, while nothing can be sent: the gratuitous
+           ARP set_ips sends goes nowhere. Waiters first, as in set_addr. *)
+        Option.iter
+          (fun s ->
+            Lwt_condition.broadcast t.readdressed ();
+            Hashtbl.reset t.known_hops;
+            Lwt.async (fun () ->
+                Lwt.catch
+                  (fun () -> A.set_ips t.arp [ Ipaddr.V4.Prefix.address s.addr.cidr ])
+                  (fun e ->
+                    Log.warn (fun m -> m "emptying the ARP cache: %s" (Printexc.to_string e));
+                    Lwt.return_unit)))
+          t.stack
+    | Some _ -> ());
+  Lwt.return t
 
 (* (Re-)address the stack. Old translations die with the old address; the
    caller resets NAT. *)
@@ -87,6 +121,7 @@ let set_addr t (a : addr) =
   (* A.set_ips starts a fresh ARP state, forgetting pending queries without
      waking their waiters: wake ours first. *)
   Lwt_condition.broadcast t.readdressed ();
+  Hashtbl.reset t.known_hops;
   let* () = A.set_ips t.arp [ ip ] in
   let* i = I.connect ~cidr:a.cidr ?gateway:a.gateway t.eth t.arp in
   let* udp = U.connect i in
@@ -134,19 +169,37 @@ let send_ipv4 t ~dst ~size fill =
                    Log.warn (fun m -> m "uplink write: %a (%d so far)" E.pp_error e t.write_errors));
             Lwt.return_unit
           in
+          let resolved mac =
+            if Hashtbl.length t.known_hops < max_known_hops then Hashtbl.replace t.known_hops hop ();
+            write mac
+          in
+          let drop_full () =
+            t.arp_drops <- t.arp_drops + 1;
+            if t.arp_drops land 1023 = 1 then
+              Log.warn (fun m -> m "ARP queue full, dropping (%d so far)" t.arp_drops);
+            Lwt.return_unit
+          in
+          let full = t.pending_arp >= max_pending_arp in
+          let same a b = Ipaddr.V4.compare a b = 0 in
+          let known () =
+            Option.fold ~none:false ~some:(same hop) s.addr.gateway
+            || List.exists (same hop) s.addr.dns
+            || Hashtbl.mem t.known_hops hop
+          in
+          (* A.query on an address it does not know adds a cache entry and
+             broadcasts for it (six times over about 8 s), even if the packet
+             is then dropped: with every slot taken, only known hops are
+             asked for. *)
+          if full && not (known ()) then drop_full ()
+          else
           let q = A.query t.arp hop in
           match Lwt.state q with
-          | Lwt.Return (Ok mac) -> write mac (* cached *)
+          | Lwt.Return (Ok mac) -> resolved mac (* cached *)
           | Lwt.Return (Error _) | Lwt.Fail _ ->
               Log.debug (fun m -> m "ARP for %a failed" Ipaddr.V4.pp hop);
               Lwt.return_unit
           | Lwt.Sleep ->
-              if t.pending_arp >= max_pending_arp then begin
-                t.arp_drops <- t.arp_drops + 1;
-                if t.arp_drops land 1023 = 1 then
-                  Log.warn (fun m -> m "ARP queue full, dropping (%d so far)" t.arp_drops);
-                Lwt.return_unit
-              end
+              if full then drop_full () (* asked for; nothing waits *)
               else begin
                 t.pending_arp <- t.pending_arp + 1;
                 let* r =
@@ -160,7 +213,7 @@ let send_ipv4 t ~dst ~size fill =
                       Lwt.return_unit)
                 in
                 match r with
-                | `Mac mac -> write mac
+                | `Mac mac -> resolved mac
                 | `Unresolved ->
                     Log.debug (fun m -> m "ARP for %a: no answer" Ipaddr.V4.pp hop);
                     Lwt.return_unit
@@ -176,11 +229,29 @@ let udp_send t ~src_port ~dst ~dst_port payload =
       | Ok () -> Lwt.return (Ok ())
       | Error e -> Lwt.return (Error (`Msg (Fmt.str "%a" U.pp_error e))))
 
-(* Answer an ICMP echo request addressed to our uplink address. *)
+(* Answer an ICMP echo request addressed to our uplink address. Not
+   awaited, as the reply may wait for ARP (up to its timeout, or until the
+   uplink is re-addressed): at most [max_icmp_inflight] at a time, the rest
+   are not answered. A re-addressing frees the slot without cancelling the
+   reply (no_cancel, as in [send_ipv4]): a cancel would reach the driver's
+   TX wait; a reply whose ARP query set_ips forgot is never woken, and goes
+   with the old ARP state. *)
 let icmp_input t ~src ~dst payload =
   match t.stack with
-  | None -> Lwt.return_unit
-  | Some s -> Icmp.input s.icmp ~src ~dst payload
+  | Some s when t.icmp_inflight < max_icmp_inflight ->
+      t.icmp_inflight <- t.icmp_inflight + 1;
+      Lwt.async (fun () ->
+          Lwt.finalize
+            (fun () ->
+              Lwt.catch
+                (fun () ->
+                  Lwt.pick [ Lwt.no_cancel (Icmp.input s.icmp ~src ~dst payload); Lwt_condition.wait t.readdressed ])
+                (fun _ -> Lwt.return_unit))
+            (fun () ->
+              t.icmp_inflight <- t.icmp_inflight - 1;
+              Lwt.return_unit));
+      Lwt.return_unit
+  | _ -> Lwt.return_unit
 
 (* The receive loop: DHCP replies to the DHCP client, ARP to ARP, IPv4 to
    [ipv4] (a raw packet, starting at the IP header). *)

@@ -392,6 +392,7 @@ module Main (Client : Mirage_net.S) = struct
     fst (Lwt.wait ())
 
   let start client_net =
+    Netcore.Log_limit.install ();
     mem "boot";
     match mode () with
     | "slirp" -> slirp ()

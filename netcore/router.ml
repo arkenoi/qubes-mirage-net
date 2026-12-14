@@ -202,12 +202,16 @@ let send_from_client t packet =
   end
   else transmit_uplink t packet
 
-(* A packet from the uplink, after NAT: to a client link only. *)
+(* A packet from the uplink, after NAT: to a client link only. Not awaited:
+   a client that stops reading its ring holds up its own frames (a bounded
+   number: the client link drops beyond it), not the uplink's receive
+   slots, which every client shares. *)
 let send_from_uplink t packet =
   let (`IPv4 (ip, _)) = packet in
   match Client_eth.lookup t.clients ip.Ipv4_packet.dst with
   | Some client_link when Option.is_none (Client_eth.lookup t.clients ip.Ipv4_packet.src) ->
-      transmit_ipv4 packet (client_link :> interface)
+      Lwt.async (fun () -> transmit_ipv4 packet (client_link :> interface));
+      Lwt.return_unit
   | _ ->
       Log.debug (fun f -> f "uplink packet not for a client after NAT, dropped: %a" Nat_packet.pp packet);
       Lwt.return_unit

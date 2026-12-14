@@ -6,6 +6,7 @@
 #   lq-mirage-net.sh check                      # read-only: Qubes, NIC, IOMMU, who uses core-net
 #   lq-mirage-net.sh install BUILD_QUBE [DIR]   # kernel dir -> /var/lib/qubes/vm-kernels; create core-net-u
 #   lq-mirage-net.sh switch [PCI_DEV]           # NIC + core-net's clients -> core-net-u
+#                                               # (PCI_DEV as qvm-pci names it; R4.2's dom0:57_00.0 also works on R4.3)
 #   lq-mirage-net.sh status                     # qrexec liteqube.NetStatus (never starts the qube)
 #   lq-mirage-net.sh logs                       # consoles and the boot shim's lines
 #   lq-mirage-net.sh rollback                   # clients back to core-net
@@ -21,7 +22,11 @@
 # switch connects the clients only once core-net-u reports a link and an
 # address (liteqube.NetStatus, up to LQ_MIRAGE_NET_WAIT seconds, default
 # 90). If that does not happen, or any step after the first client is
-# disconnected fails, it rolls back to core-net.
+# disconnected fails or is interrupted (Ctrl-C, a closed terminal), it rolls
+# back to core-net; that rollback ignores Ctrl-C and a closed terminal
+# (Ctrl-\ still stops it). rollback moves back the qubes that use
+# core-net-u, and those an unfinished switch had moved; it leaves alone a
+# qube whose netvm was set to something else since.
 #
 # core-net-u is an HVM (PCI passthrough needs one): its stubdomain's QEMU
 # boots hvmboot's vmlinuz with the unikernel as the initramfs, both read
@@ -48,10 +53,12 @@ KOPTS=${LQ_MIRAGE_NET_KERNELOPTS:---logs=*:info}
 # As liteqube's NET_NO_STRICT_RESET (2.Network/install.sh) for core-net.
 NO_STRICT_RESET=${LQ_NET_NO_STRICT_RESET:-True}
 STATE=${LQ_MIRAGE_NET_STATE:-/var/lib/qubes/lq-mirage-net}
+SYSFS=${LQ_MIRAGE_NET_SYSFS:-/sys}
 SUPPORTED_IDS="8086:15f2 8086:15f3 8086:3100 8086:15f8 8086:15f7 8086:3101 8086:5502 8086:3102 8086:5503 8086:0d9f 8086:125b 8086:125c 8086:125d 8086:125e 8086:125f 8086:15fd"
 
 die() { echo "lq-mirage-net: $*" >&2; exit 1; }
-run() { echo "+ $*"; "$@"; }
+# A failed write (a closed terminal) must not stop a rollback: || true
+run() { echo "+ $*" || true; "$@"; }
 # Text that came from a qube, without terminal control sequences.
 printable() { tr -cd '[:print:]\n'; }
 
@@ -71,17 +78,64 @@ clients_of() {
     qvm-ls --raw-data --fields NAME,NETVM | awk -F'|' -v n="$1" '$2 == n {print $1}'
 }
 
-# dom0:57_00.0 (R4.3 may append a device id) -> 57_00.0, and -> 57:00.0
-bdf_token() { echo "$1" | grep -oE '[0-9a-fA-F]{2}_[0-9a-fA-F]{2}\.[0-7]' | head -n 1; }
-bdf_of() { bdf_token "$1" | tr _ :; }
+# PCI devices. Qubes R4.2 names one by its bus address (dom0:57_00.0); R4.3
+# by its path from a root bus (dom0:00_1c.4-00_00.0 is function 00.0 on the
+# bus behind the bridge at 00:1c.4) and takes dom0:PORT:DEVICE_ID as well.
+# A device is told by its SBDF (0000:57:00.0), which lspci takes, never by
+# the description qvm-pci prints (R4.3's is "Network: ...").
 
-find_nic() {
-    qvm-pci list 2>/dev/null | awk '/Ethernet controller/ && /Intel/ && /I22[0-9]/ {print $1}' | sort -u
+# A qvm-pci id -> the device's SBDF, through sysfs, as R4.3's
+# qubes.utils.path_to_sbdf resolves it; nothing if it does not resolve.
+sbdf_of() {
+    local p=$1 seg=0000 part dev="" offset=0 f
+    case "${p}" in dom0:*) p=${p#dom0:} ;; *) return 0 ;; esac
+    p=${p%%:*}
+    if [[ "${p}" =~ ^([0-9a-f]{4})_(.+)$ ]]; then seg=${BASH_REMATCH[1]}; p=${BASH_REMATCH[2]}; fi
+    local -a parts; IFS=- read -r -a parts <<< "${p}"
+    for part in "${parts[@]}"; do
+        [ "${offset}" != -1 ] || return 0   # a path through a device that is no bridge
+        [[ "${part}" =~ ^([0-9a-f]{2})_([0-9a-f]{2})\.([0-7])$ ]] || return 0
+        dev=$(printf '%s:%02x:%s.%s' "${seg}" $((16#${BASH_REMATCH[1]} + offset)) "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}")
+        f=${SYSFS}/bus/pci/devices/${dev}
+        [ -e "${f}" ] || [ -L "${f}" ] || return 0
+        if [ -r "${f}/secondary_bus_number" ]; then
+            offset=$(cat "${f}/secondary_bus_number")   # decimal; 255: config space unreadable
+            [[ "${offset}" =~ ^[0-9]{1,3}$ ]] && [ "$((10#${offset}))" != 255 ] || return 0
+            offset=$((10#${offset}))
+        else
+            offset=-1
+        fi
+    done
+    [ -z "${dev}" ] || echo "${dev}"
+}
+
+# dom0's PCI devices as qvm-pci names them; 1 if qvm-pci list fails
+qvm_ids() {
+    local out; out=$(qvm-pci list 2>/dev/null) || return 1
+    echo "${out}" | awk '$1 ~ /^dom0:/ {print $1}' | sort -u
+}
+
+# DEV as this dom0's qvm-pci names it (the device with the same SBDF)
+qvm_id_of() {
+    local s id ids; s=$(sbdf_of "$1"); [ -n "${s}" ] || return 0
+    ids=$(qvm_ids) || return 0
+    for id in ${ids}; do
+        if [ "$(sbdf_of "${id}")" = "${s}" ]; then echo "${id}"; return 0; fi
+    done
 }
 
 pci_id_of() {
-    local b; b=$(bdf_of "$1")
-    [ -n "${b}" ] && lspci -n -s "${b}" | awk '{print $3}'
+    local s; s=$(sbdf_of "$1")
+    [ -n "${s}" ] && lspci -n -s "${s}" | awk '{print $3}'
+}
+
+is_supported() { case " ${SUPPORTED_IDS} " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
+# The I225/I226 NICs, by PCI id; 1 if qvm-pci list fails
+find_nic() {
+    local ids id; ids=$(qvm_ids) || return 1
+    for id in ${ids}; do is_supported "$(pci_id_of "${id}" || true)" && echo "${id}"; done
+    return 0
 }
 
 # Is DEV an I225/I226 the driver knows? Says why not and returns 1.
@@ -89,31 +143,33 @@ check_dev() {
     local dev=$1 id
     id=$(pci_id_of "${dev}" || true)
     if [ -z "${id}" ]; then
-        echo "${dev}: lspci knows no such device" >&2
+        echo "${dev}: no such PCI device (qvm-pci list names them)" >&2
         return 1
     fi
-    case " ${SUPPORTED_IDS} " in
-        *" ${id} "*) echo "${dev}: ${id}, supported by the igc driver" ;;
-        *) echo "${dev} is ${id}, not an I225/I226 the igc driver knows" >&2; return 1 ;;
-    esac
+    if is_supported "${id}"; then echo "${dev}: ${id}, supported by the igc driver"
+    else echo "${dev} is ${id}, not an I225/I226 the igc driver knows" >&2; return 1; fi
 }
 
-# Is DEV assigned (or attached) to VM already? A wrong "no" makes the
+# Is DEV (as qvm-pci names it) assigned or attached to VM already? R4.3
+# lists assignments only with --assignments ("*VM (required: ...)"); R4.2
+# lists them anyway ("VM (no-strict-reset=True)"). A wrong "no" makes the
 # assignment fail before anything changed; a wrong "yes" makes VM start
 # without the NIC, which wait_healthy catches.
 assigned_to() {
-    local tok; tok=$(bdf_token "$2")
-    [ -n "${tok}" ] || return 1
-    qvm-pci list "$1" 2>/dev/null | grep -qF "${tok}" && return 0
-    qvm-pci list 2>/dev/null | grep -F "${tok}" | grep -qw -- "$1"
+    { qvm-pci list --assignments 2>/dev/null || qvm-pci list 2>/dev/null; } | awk -v d="$2" -v vm="$1" '
+        $1 == d {
+            n = split(substr($0, length($1) + 1), w, /, |  +/)
+            for (i = 1; i <= n; i++) { x = w[i]; sub(/^\*/, "", x); sub(/ \(.*$/, "", x); if (x == vm) found = 1 }
+        }
+        END { exit !found }'
 }
 
 cmd_check() {
     echo "== Qubes"; cat /etc/qubes-release 2>/dev/null || true
     echo "== IOMMU (xl info virt_caps)"; xl info 2>/dev/null | grep -E 'virt_caps|xen_version' || true
     echo "== Ethernet controllers"; lspci -nn | grep -i ethernet || true
-    echo "== qvm-pci"; qvm-pci list 2>/dev/null || qvm-pci
-    local nics d; nics=$(find_nic)
+    echo "== qvm-pci"; qvm-pci list --with-sbdf 2>/dev/null || qvm-pci list || echo "(qvm-pci list failed)"
+    local nics d; nics=$(find_nic) || nics="(qvm-pci list failed)"
     echo "== candidate NIC(s): ${nics:-none}"
     for d in ${nics}; do check_dev "${d}" || true; done
     echo "== qubes using ${OLD} as netvm: $(clients_of "${OLD}" | tr '\n' ' ')"
@@ -132,7 +188,7 @@ cmd_install() {
     # cannot send more than MAXFILE bytes a file.
     trap "rm -rf '${tmp}'" EXIT
     for f in vmlinuz initramfs modules.img SHA256SUMS; do
-        qvm-run --pass-io --no-gui "${src_vm}" "cat '${src_dir}/${f}'" | head -c "${MAXFILE}" > "${tmp}/${f}" \
+        qvm-run --pass-io --no-gui "${src_vm}" "cat '${src_dir}/${f}'" < /dev/null | head -c "${MAXFILE}" > "${tmp}/${f}" \
             || die "${f}: could not copy it from ${src_vm} (missing, or over ${MAXFILE} bytes?)"
     done
     # Each file against its line, computed here: no "sha256sum -c" on a list
@@ -162,9 +218,11 @@ cmd_install() {
         # an update: kernelopts as they are, unless given or empty (the
         # stubdomain boots no kernel without them)
         local cur; cur=$(qvm-prefs "${VM}" kernelopts 2>/dev/null || true)
-        [ -n "${LQ_MIRAGE_NET_KERNELOPTS+set}" ] || [ -z "${cur}" ] || KOPTS=${cur}
+        [ -n "${LQ_MIRAGE_NET_KERNELOPTS:+set}" ] || [ -z "${cur}" ] || KOPTS=${cur}
         run qvm-prefs --quiet --set "${VM}" kernel "${KERNEL}"
-        run qvm-prefs --quiet --set "${VM}" kernelopts "${KOPTS}"
+        # "--": qvm-prefs takes a value that starts with "--" and has no
+        # space for an option of its own, and refuses it
+        run qvm-prefs --quiet --set -- "${VM}" kernelopts "${KOPTS}"
         run qvm-prefs --quiet --set "${VM}" memory "${MEM}"
         run qvm-prefs --quiet --set "${VM}" maxmem 0
         run qvm-prefs --quiet --set "${VM}" vcpus 1
@@ -184,7 +242,9 @@ wait_healthy() {
     local deadline=$((SECONDS + WAIT)) s=""
     while [ "${SECONDS}" -lt "${deadline}" ]; do
         # --no-autostart: a qube that stopped must not come back up unnoticed
-        s=$(timeout 10 qvm-run --no-autostart --pass-io --no-gui --service "${VM}" liteqube.NetStatus 2>/dev/null \
+        # < /dev/null: under timeout, a read from the terminal would stop
+        # the call (SIGTTIN), and a key pressed now would stall every poll
+        s=$(timeout 10 qvm-run --no-autostart --pass-io --no-gui --service "${VM}" liteqube.NetStatus 2>/dev/null < /dev/null \
             | printable || true)
         case "${s}" in
             FAILED:*) echo "${VM}: ${s}" >&2; return 1 ;;
@@ -215,14 +275,19 @@ cmd_switch() {
     if qvm-check --quiet --running "${VM}" 2>/dev/null; then
         die "${VM} is running already (switched before?); $0 rollback goes back to ${OLD}"
     fi
-    local dev=${1:-} clients mine ok
+    local dev=${1:-} clients mine ok qid
     mine=$(clients_of "${VM}")
     [ -z "${mine}" ] || die "these qubes use ${VM} already: $(echo ${mine}); $0 rollback first"
+    [ ! -e "${STATE}/clients" ] \
+        || die "an earlier switch did not finish (${STATE}/clients lists the qubes it moved): $0 rollback first"
     if [ -z "${dev}" ]; then
-        dev=$(find_nic)
-        [ "$(echo "${dev}" | wc -w)" = 1 ] || die "found NIC(s) '${dev}': name one: $0 switch dom0:BB_DD.F"
+        dev=$(find_nic) || die "qvm-pci list failed"
+        [ "$(echo "${dev}" | wc -w)" = 1 ] || die "found NIC(s) '$(echo ${dev})': name one: $0 switch DEV (as qvm-pci list names it)"
     fi
     check_dev "${dev}" || die "not switching"
+    qid=$(qvm_id_of "${dev}")
+    [ -n "${qid}" ] || die "${dev}: qvm-pci lists no such device; name it as qvm-pci list does"
+    [ "${qid}" = "${dev}" ] || { echo "${dev} is ${qid} for this dom0's qvm-pci"; dev=${qid}; }
     local how=""
     [ "${NO_STRICT_RESET}" = "True" ] && how=", no-strict-reset as liteqube sets for ${OLD} (LQ_NET_NO_STRICT_RESET=False: require a reset)"
     clients=$(clients_of "${OLD}")
@@ -243,27 +308,36 @@ EOT
     else
         pci_assign "${VM}" "${dev}"
     fi
-    # for rollback, before the first client is disconnected
+    # for rollback, before the first client is disconnected; removed once
+    # the switch is done, or rolled back
     sudo mkdir -p "${STATE}"
     echo "${clients}" | sudo tee "${STATE}/clients" > /dev/null
-    echo "${dev}" | sudo tee "${STATE}/device" > /dev/null
-    # interrupted (Ctrl-C while waiting, say): back to OLD, as on a failure
-    trap 'trap - INT TERM HUP; echo "interrupted: rolling back to ${OLD}" >&2; cmd_rollback; exit 1' INT TERM HUP
-    if ! switch_over "${clients}"; then
-        trap - INT TERM HUP
-        echo "switch failed (see: $0 logs); rolling back to ${OLD}" >&2
-        cmd_rollback
-        exit 1
-    fi
-    trap - INT TERM HUP
-    run qvm-prefs --quiet --set "${VM}" autostart True
-    run qvm-prefs --quiet --set "${OLD}" autostart False
+    # interrupted (Ctrl-C while waiting, a closed terminal, or the pipe to a
+    # "| tee" that died with it): back to OLD, as on a failure
+    trap 'rollback_after "interrupted"' INT TERM HUP PIPE
+    switch_over "${clients}" || rollback_after "switch failed (see: $0 logs)"
+    # cleared before set: stopped in between, neither autostarts, never both
+    run qvm-prefs --quiet --set "${OLD}" autostart False || rollback_after "autostart of ${OLD} not cleared"
+    run qvm-prefs --quiet --set "${VM}" autostart True || rollback_after "autostart of ${VM} not set"
+    # done: no list left (a Ctrl-C until the trap goes still rolls back)
+    sudo rm -f "${STATE}/clients"
+    trap - INT TERM HUP PIPE
     echo "done: $(echo ${clients}) use ${VM}"
+}
+
+# From switch: back to OLD, whatever comes. A second Ctrl-C, or a terminal
+# that is gone (writes fail), must not stop the rollback half-way.
+rollback_after() {
+    trap '' INT TERM HUP PIPE
+    set +e
+    echo "$1: rolling back to ${OLD}" >&2
+    cmd_rollback
+    exit 1
 }
 
 cmd_status() {
     if ! qvm-check --quiet --running "${VM}" 2>/dev/null; then echo "${VM} is not running"; return 0; fi
-    qvm-run --no-autostart --pass-io --no-gui --service "${VM}" liteqube.NetStatus | printable; echo
+    qvm-run --no-autostart --pass-io --no-gui --service "${VM}" liteqube.NetStatus < /dev/null | printable; echo
 }
 
 cmd_logs() {
@@ -276,18 +350,44 @@ cmd_logs() {
 }
 
 cmd_rollback() {
-    local clients c
-    # those switch moved, and any qube using VM now
-    clients=$({ cat "${STATE}/clients" 2>/dev/null || true; clients_of "${VM}" || true; } | sort -u)
+    local clients c n failed="" auto_failed=""
+    # any qube using VM now, and those an unfinished switch or rollback
+    # moved (it left their list) unless their netvm was set to something
+    # else since
+    clients=$(clients_of "${VM}" || true)
+    for c in $(cat "${STATE}/clients" 2>/dev/null || true); do
+        n=$(qvm-prefs -- "${c}" netvm 2>/dev/null) || continue
+        case "${n}" in
+            ""|"${VM}") clients="${clients} ${c}" ;;
+            "${OLD}") ;;
+            *) echo "${c}: netvm ${n} now, left as it is" ;;
+        esac
+    done
+    clients=$(printf '%s\n' ${clients} | sort -u)
+    # the list again, before any disconnect: a rollback that stops half-way
+    # can be run again without forgetting anyone
+    if [ -n "${clients}" ]; then
+        sudo mkdir -p "${STATE}"
+        echo ${clients} | sudo tee "${STATE}/clients" > /dev/null
+    fi
     for c in ${clients}; do run qvm-prefs --quiet --set "${c}" netvm '' || true; done
     run qvm-shutdown --wait --force "${VM}" || true
     run qvm-start --skip-if-running "${OLD}" \
         || die "${OLD} did not start; $(echo ${clients}) have no netvm. Fix ${OLD}, then run $0 rollback again"
     for c in ${clients}; do
-        run qvm-prefs --quiet --set "${c}" netvm "${OLD}" || echo "could not reconnect ${c} to ${OLD}" >&2
+        run qvm-prefs --quiet --set "${c}" netvm "${OLD}" || { echo "could not reconnect ${c} to ${OLD}" >&2; failed=1; }
     done
-    run qvm-prefs --quiet --set "${OLD}" autostart True
-    run qvm-prefs --quiet --set "${VM}" autostart False
+    run qvm-prefs --quiet --set "${VM}" autostart False || true
+    run qvm-prefs --quiet --set "${OLD}" autostart True || auto_failed=1
+    if [ -n "${failed}" ]; then
+        echo "some qubes are not back on ${OLD}; fix that, then run $0 rollback again" >&2
+        return 1
+    fi
+    if [ -n "${auto_failed}" ]; then
+        echo "${OLD} would not autostart: run $0 rollback again, or qvm-prefs ${OLD} autostart True" >&2
+        return 1
+    fi
+    sudo rm -f "${STATE}/clients"
     echo "back on ${OLD}; ${VM} keeps its NIC assignment (it can only start while ${OLD} is down)"
 }
 

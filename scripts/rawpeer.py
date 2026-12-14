@@ -312,6 +312,8 @@ class Dhcp:
         self.lease = lease
         self.refuse = set()  # requested addresses to NAK
         self.ignore = 0  # REQUESTs to leave unanswered
+        self.nak_next = 0  # REQUESTs to NAK, whatever they ask for
+        self.ignore_discover = 0  # DISCOVERs to leave unanswered
         self.events = []  # (time, what)
         self.requests_seen = 0
         wire.handlers.append(self.handle)
@@ -358,6 +360,10 @@ class Dhcp:
             want = b2ip(b[12:16])  # ciaddr: renewing
         now = time.time()
         if msgtype == 1:  # DISCOVER
+            if self.ignore_discover > 0:
+                self.ignore_discover -= 1
+                self.events.append((now, "discover ignored"))
+                return True
             self.events.append((now, "discover"))
             self.reply(xid, chaddr, self.addr, 2, self.lease)
         elif msgtype == 3:  # REQUEST
@@ -368,7 +374,11 @@ class Dhcp:
                 self.events.append((now, "request%d %s ignored" % (n, want)))
                 return True
             self.events.append((now, "request%d %s" % (n, want)))
-            if n == 3:  # second renewal: refuse, then hand out another address
+            if self.nak_next > 0:
+                self.nak_next -= 1
+                self.reply(xid, chaddr, self.addr, 6, 0)
+                self.events.append((now, "nak"))
+            elif n == 3:  # second renewal: refuse, then hand out another address
                 self.reply(xid, chaddr, self.addr, 6, 0)
                 self.events.append((now, "nak"))
                 self.addr, self.lease = self.second, 3600
@@ -467,6 +477,9 @@ def raw_suite(a):
 
     # -- oversize and jumbo frames: none may be delivered, whole or in part
     before = last_debug(a.console)
+    if before is None:  # the first counter line comes 2 s after boot
+        tail(a.console, r" debug ", 5)
+        before = last_debug(a.console)
     sizes = [1515, 1518, 1519, 1522, 1600, 2000, 2047, 2048, 2049, 3000, 4000, 8000, 9000, 9014, 9018, 12000, 16000]
     replies = 0
     for i, size in enumerate(sizes):
@@ -609,6 +622,12 @@ def raw_suite(a):
     w.drain()
     r, _ = ping(300, seq=7008, timeout=3)
     check(r is not None, "alive after 3000 random frames")
+    # about 500 of them were ARP frames that do not parse: the ARP library
+    # logs each at info level, and only the first and then one in 1024 of a
+    # packet-path library's messages reach the console
+    text = open(a.console, errors="replace").read()
+    nparse = len(re.findall(r"\[ARP\] Failed to parse ARP frame", text))
+    check(nparse <= 3, "per-packet messages of the libraries rate-limited", "%d ARP parse errors logged" % nparse)
 
     # -- flood: more frames than the RX ring holds, as fast as we can send
     t0 = time.time()
@@ -633,7 +652,7 @@ def raw_suite(a):
         check(False, "first renewal at T1", "only %d REQUESTs" % len(req))
     check("nak" in kinds and kinds.index("nak") < len(kinds) - 1 and "discover" in kinds[kinds.index("nak"):],
           "after a NAK the client starts over with DISCOVER")
-    check(m is not None and GUEST2 in m.group(0) or (m is not None and tail(a.console, r"TEST dhcp-changed 10\.9\.0\.16", 1)),
+    check(m is not None and tail(a.console, r"TEST dhcp-changed %s" % re.escape(GUEST2), 1) is not None,
           "new address from the second lease reported (on_change)")
 
     # -- link flap: the cable comes back in "another network" whose server
@@ -670,8 +689,13 @@ def raw_suite(a):
         t_ign = dhcp_event(n1, lambda k: k.endswith("ignored"), 35)
         if t_ign is not None:
             time.sleep(1)
+            def downs():
+                return len(re.findall(r"link down", open(a.console, errors="replace").read()))
+            n_down = downs()
             hmp(a.monitor, "set_link peer off")
-            time.sleep(2.5)
+            end = time.time() + 10  # off until the driver has seen it (it samples about once a second)
+            while time.time() < end and downs() == n_down:
+                time.sleep(0.1)
             hmp(a.monitor, "set_link peer on")
         t_next = dhcp_event(n1, lambda k: k.startswith("request") and not k.endswith("ignored"), 40)
         info("DHCP around a flap during a renewal",
@@ -679,6 +703,21 @@ def raw_suite(a):
         check(t_ign is not None and t_next is not None and t_next - t_ign <= 15,
               "link back during an unanswered renewal: lease confirmed when its wait ends",
               "next REQUEST %s s after the ignored one" % ("%.1f" % (t_next - t_ign) if t_ign and t_next else "never"))
+
+        # -- a NAK, then the DISCOVER after it lost: the client starts over
+        #    when the renewal's 10 s wait ends, not half the remaining lease
+        #    later
+        n2 = len(dhcp.events)
+        dhcp.nak_next, dhcp.ignore_discover = 1, 1
+        t_nak = dhcp_event(n2, lambda k: k == "nak", 35)
+        t_disc = dhcp_event(n2, lambda k: k == "discover", 60)
+        info("DHCP around a NAK and a lost DISCOVER",
+             ", ".join("%s@%.1f" % (k, t - (t_nak or t)) for t, k in dhcp.events[n2:]))
+        check(t_nak is not None and t_disc is not None and t_disc - t_nak <= 15,
+              "a NAK and a lost DISCOVER: DISCOVER again when the renewal's wait ends",
+              "%s s after the NAK" % ("%.1f" % (t_disc - t_nak) if t_nak and t_disc else "never"))
+        r, _ = ping(64, seq=7102, timeout=5)
+        check(r is not None, "traffic flows after the NAK")
 
     # -- every frame the guest sent
     check(not w.bad, "all %d frames from the guest: >= 60 bytes, valid checksums, zero padding" % w.frames,
@@ -798,12 +837,14 @@ def router_suite(a):
                 hits[str(port)] += 1
                 c.close()
         threading.Thread(target=loop, daemon=True).start()
+    udp_seen = set()  # every datagram the host's UDP echo server got
     def udp_echo_server(port):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.bind(("127.0.0.1", port))
         def loop():
             while True:
                 d, peer = s.recvfrom(65536)
+                udp_seen.add(d)
                 s.sendto(d, peer)
         threading.Thread(target=loop, daemon=True).start()
     tcp_echo_server(8003)
@@ -899,13 +940,35 @@ def router_suite(a):
         check(back is None, "client ICMP error matching a NAT entry not sent back onto a client link")
 
     # More unanswered ARP queries than the 64 waiting slots (a client probing
-    # dead LAN addresses) must not hold up a next hop that is resolved.
-    for i in range(80):
-        dst = "10.0.2.%d" % (100 + i)
+    # dead LAN addresses) must not hold up a next hop that is resolved, nor
+    # make the router broadcast for every address: once the slots are full,
+    # it looks up only hops that have answered before. A lookup broadcasts
+    # 6 times over about 8 s, so 64 of them send at most 384 frames.
+    def fresh_debug(old, timeout=5):
+        end = time.time() + timeout
+        while time.time() < end:
+            cur = last_debug(a.console)
+            if cur is not None and cur != old:
+                return cur
+            time.sleep(0.2)
+        return None
+    def tx_of(line):
+        m = line and re.search(r" tx (\d+);", line)
+        return int(m.group(1)) if m else None
+    before = fresh_debug(None)
+    for i in range(200):
+        dst = "10.0.2.%d" % (20 + i)
         send_ip(ipv4(CIP, dst, 17, udp(CIP, dst, 40000 + i, 9, b"probe")))
     r = udp_roundtrip(b"after the probes", timeout=2)
     check(r is not None and r["data"] == b"after the probes",
-          "80 unanswered ARP queries do not block traffic to a resolved next hop")
+          "200 unanswered ARP queries do not block traffic to a resolved next hop")
+    time.sleep(10)  # every lookup the probes started has timed out
+    after = fresh_debug(before)
+    sent = tx_of(after) - tx_of(before) if tx_of(before) is not None and tx_of(after) is not None else None
+    capped = counter(after, "arp_drops") - counter(before, "arp_drops") if before and after else None
+    check(sent is not None and sent <= 64 * 6 + 40 and capped is not None and capped >= 200 - 64 - 4,
+          "200 dead LAN addresses: lookups for the 64 waiting packets only",
+          "uplink sent %s frames meanwhile, %s probes dropped at the cap" % (sent, capped))
     r = udp_roundtrip(data, zero=True)
     check(r is not None and r["data"] == data, "UDP without checksum (0) forwarded")
     big = os.urandom(3000)
@@ -917,8 +980,14 @@ def router_suite(a):
     check(r is None, "UDP with a bad checksum dropped, not forwarded with a fresh one")
     r = udp_roundtrip(data, badip=True, timeout=1.5)
     check(r is None, "packet with a bad IP header checksum dropped")
-    r = udp_roundtrip(data, src="10.137.0.99", timeout=1.5)
-    check(r is None, "spoofed source address dropped")
+    # a reply to a spoofed source would not come back to this link, so look
+    # at the far side: the host must get the genuine datagram, not the other
+    genuine, spoofed = b"genuine %d" % random.getrandbits(30), b"spoofed %d" % random.getrandbits(30)
+    r0 = udp_roundtrip(genuine, timeout=1.5)
+    r = udp_roundtrip(spoofed, src="10.137.0.99", timeout=1.5)
+    time.sleep(0.5)
+    check(r0 is not None and genuine in udp_seen and r is None and spoofed not in udp_seen,
+          "spoofed source address dropped (the host got the genuine datagram, not the spoofed one)")
 
     # TCP through NAT, both directions of data, checksums audited on the wire
     t = MiniTcp(w, CMAC, gmac, CIP, HOST, random.randint(20000, 60000), 8003)
@@ -940,15 +1009,15 @@ def router_suite(a):
     check(p is None and hits["8009"] == 0, "rule 'action=drop proto=tcp dstports=8009-8009' enforced")
 
     # DNS to the Qubes virtual resolvers, redirected to the uplink's
-    def dns_query(server, name, port=53):
+    def dns_query(server, name, port=53, sport=None, timeout=5):
         qid = random.randint(0, 0xFFFF)
         q = struct.pack("!HHHHHH", qid, 0x0100, 1, 0, 0, 0)
         for part in name.split("."):
             q += bytes([len(part)]) + part.encode()
         q += b"\0" + struct.pack("!HH", 1, 1)
-        sport = random.randint(20000, 60000)
+        sport = sport or random.randint(20000, 60000)
         send_ip(ipv4(CIP, server, 17, udp(CIP, server, sport, port, q)))
-        p = w.wait(lambda p: p.ip and p.ip["proto"] == 17 and p.ip["payload"][2:4] == struct.pack("!H", sport), 5)
+        p = w.wait(lambda p: p.ip and p.ip["proto"] == 17 and p.ip["payload"][2:4] == struct.pack("!H", sport), timeout)
         if p is None:
             return None
         u = p.ip["payload"]
@@ -963,7 +1032,18 @@ def router_suite(a):
         r2 = dns_query("10.139.1.2", "example.com")
         check(r2 is not None and r2["src"] == "10.139.1.2", "DNS to 10.139.1.2 answered as 10.139.1.2")
         check(dns_query("10.139.1.1", "example.com", port=5353) is None,
-              "virtual resolver: the same query to port 5353 dropped")
+              "virtual resolver: no answer to the same query on port 5353")
+    # Whether or not the host's DNS answers: a query to port 53 of a virtual
+    # resolver is translated (the control), one to port 5353 is not, so it
+    # cannot have left by the uplink either.
+    p53, p5353 = random.randint(20000, 60000), random.randint(20000, 60000)
+    dns_query("10.139.1.1", "example.org", sport=p53, timeout=1)
+    dns_query("10.139.1.1", "example.org", port=5353, sport=p5353, timeout=1)
+    t53 = tail(a.console, r"NAT udp %s:%d > 10\.139\.1\.1:53 = " % (re.escape(CIP), p53), 2)
+    t5353 = tail(a.console, r"NAT udp %s:%d > 10\.139\.1\.1:5353 = " % (re.escape(CIP), p5353), 1)
+    check(t53 is not None and t5353 is None,
+          "virtual resolver: port 53 translated, port 5353 not (nat-trace log)",
+          "port 53 %s, port 5353 %s" % ("traced" if t53 else "NOT traced", "TRACED" if t5353 else "not traced"))
 
     # nothing unsolicited from the LAN reaches the client
     w.drain()
@@ -979,7 +1059,7 @@ def router_suite(a):
         got = b""
     leaked = w.collect(lambda p: p.ip is not None and p.ip["proto"] == 6 and
                        22 in struct.unpack("!HH", p.ip["payload"][:4]), 2)
-    check(not got and not leaked, "inbound connection from the LAN neither answered nor passed to the client",
+    check(not got and not leaked, "connection from the LAN to the uplink address neither answered nor passed to the client",
           "host got %r, %d frames to the client" % (got, len(leaked)))
 
     # garbage from the client

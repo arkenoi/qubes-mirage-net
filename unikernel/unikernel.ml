@@ -105,6 +105,8 @@ let degraded ~agent_listener ~shutdown_rq why =
   Mirage_sleep.ns (Duration.of_sec 1)
 
 let start () =
+  (* the libraries' per-packet messages: the first, then one in 1024 *)
+  Netcore.Log_limit.install ();
   let* qrexec = RExec.connect ~domid:0 () in
   let agent_listener = RExec.listen qrexec Command.handler in
   let* qubesDB = DB.connect ~domid:0 () in

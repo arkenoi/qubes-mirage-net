@@ -132,23 +132,27 @@ let wait_ack t ~seconds ~since =
   in
   loop ()
 
-(* DISCOVER until a lease arrives (4 s apart, as charrua's own client). *)
-let rec acquire t =
+(* DISCOVER until a lease arrives (4 s apart, as charrua's own client);
+   logged the first time, then once a minute. *)
+let rec acquire ?(tries = 0) t =
   let client, discover = Dhcp_client.create ~requests (fresh_xid t.mac) t.mac in
   t.client <- client;
   let since = t.acks in
-  Log.info (fun m -> m "DHCPDISCOVER from %a" Macaddr.pp t.mac);
+  if tries mod 15 = 0 then
+    Log.info (fun m ->
+        m "DHCPDISCOVER from %a%s" Macaddr.pp t.mac (if tries = 0 then "" else Fmt.str " (%d unanswered)" tries));
   let* () = send_pkt t discover in
   let* got = wait_ack t ~seconds:4 ~since in
   match (got, t.current) with
   | true, Some l ->
       Log.info (fun m -> m "lease %a" pp_lease l);
       Lwt.return l
-  | _ -> acquire t
+  | _ -> acquire ~tries:(tries + 1) t
 
 (* One renewal attempt (DHCPREQUEST for the current address). [`Unbound]:
-   charrua has left the bound state (a NAK sent it back to DISCOVER, and
-   that exchange was lost), so only [acquire] can get a lease now. *)
+   charrua has left the bound state (a NAK sent it back to DISCOVER, before
+   this attempt or during its wait, and that exchange was lost), so only
+   [acquire] can get a lease now. *)
 let renew_once t =
   match Dhcp_client.renew t.client with
   | `Noop -> Lwt.return `Unbound
@@ -157,7 +161,7 @@ let renew_once t =
       let since = t.acks in
       let* () = send_pkt t req in
       let* ok = wait_ack t ~seconds:10 ~since in
-      Lwt.return (if ok then `Acked else `No_answer)
+      Lwt.return (if ok then `Acked else if Dhcp_client.lease t.client = None then `Unbound else `No_answer)
 
 (* Sleep [seconds], or less if the link comes back up meanwhile; at once if
    it already came back since [since] (a [t.relinks] count taken before a

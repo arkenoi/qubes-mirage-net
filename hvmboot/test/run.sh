@@ -27,8 +27,10 @@ check "grep -q 'probe: PIC masked' $W/probe.log" "both 8259 PICs masked"
 check "grep -q 'probe: IOAPIC masked' $W/probe.log" "I/O APIC entries masked"
 check "grep -q 'probe: survived sti' $W/probe.log" "no interrupt after sti with an empty IDT"
 q control.log "$W/probe.elf" "unmask" 40
-wait $QPID
-check "grep -q 'IRQ0 unmasked' $W/control.log && ! grep -q survived $W/control.log" "negative control: unmasked IRQ0 does kill the guest"
+wait $QPID; crc=$?
+# 124: timeout killed QEMU, which a slow host could do before the probe's
+# loop ends; the control counts only if the guest's fault ended QEMU
+check "[ $crc -ne 124 ] && grep -q 'IRQ0 unmasked' $W/control.log && ! grep -q survived $W/control.log" "negative control: unmasked IRQ0 does kill the guest (QEMU exited by itself: $crc)"
 if [ -f "$XEN" ]; then
   CMD="--logs=*:debug --marker=hvmboot-test"
   q xen.log "$XEN" "$CMD" 30

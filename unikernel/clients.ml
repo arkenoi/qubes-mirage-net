@@ -19,7 +19,8 @@ module Log = (val Logs.src_log src : Logs.LOG)
 
 (* Frames waiting for room in one client's RX ring (netback blocks until the
    client posts buffers): beyond this, dropped, so a client that stops
-   reading cannot fill our memory. *)
+   reading cannot fill our memory. Those still waiting when the client goes
+   are dropped then ([shutdown]). *)
 let max_pending_writes = 256
 
 class client_iface eth ~domid ~(gateway_ip : Ipaddr.V4.t) ~client_ip client_mac =
@@ -29,6 +30,10 @@ class client_iface eth ~domid ~(gateway_ip : Ipaddr.V4.t) ~client_ip client_mac 
     val mutable pending = 0
     val mutable dropped = 0
     val mutable send_errors = 0 (* per packet, and a hostile client can cause them: rate-limited *)
+    (* Lwt.wait, not Lwt.task: the pick in writev cancels the branch that
+       loses, which must leave [gone] pending for the next write. *)
+    val gone = Lwt.wait ()
+    method shutdown = let p, u = gone in if Lwt.is_sleeping p then Lwt.wakeup_later u ()
     method get_rules : Pf_qubes.Parse_qubes.rule list = rules
     method set_rules new_db = rules <- Dao.read_rules new_db client_ip
     method my_mac = ClientEth.mac eth
@@ -37,7 +42,8 @@ class client_iface eth ~domid ~(gateway_ip : Ipaddr.V4.t) ~client_ip client_mac 
     method other_ip = client_ip
 
     method writev proto fillfn =
-      if pending >= max_pending_writes then begin
+      if not (Lwt.is_sleeping (fst gone)) then Lwt.return_unit
+      else if pending >= max_pending_writes then begin
         dropped <- dropped + 1;
         if dropped land 1023 = 1 then
           Log.warn (fun f -> f "%s: not reading its ring, dropping (%d so far)" log_header dropped);
@@ -49,13 +55,15 @@ class client_iface eth ~domid ~(gateway_ip : Ipaddr.V4.t) ~client_ip client_mac 
           (fun () ->
             Lwt.catch
               (fun () ->
-                ClientEth.write eth client_mac proto fillfn >|= function
-                | Ok () -> ()
-                | Error e ->
-                    send_errors <- send_errors + 1;
-                    if send_errors land 1023 = 1 then
-                      Log.warn (fun f -> f "%s: error trying to send: @[%a@] (%d so far)" log_header
-                                   ClientEth.pp_error e send_errors))
+                Lwt.pick
+                  [ (ClientEth.write eth client_mac proto fillfn >|= function
+                     | Ok () -> ()
+                     | Error e ->
+                         send_errors <- send_errors + 1;
+                         if send_errors land 1023 = 1 then
+                           Log.warn (fun f -> f "%s: error trying to send: @[%a@] (%d so far)" log_header
+                                        ClientEth.pp_error e send_errors));
+                    fst gone ])
               (fun ex ->
                 (* Usually Netback_shutdown, because the client disconnected;
                    or a ring the client filled with bad grant references *)
@@ -140,6 +148,7 @@ let add_client ~router ~resolver vif client_ip qubesDB ~cleanup_tasks =
   let client_mac = Netback.frontend_mac backend in
   let gateway_ip = Router.client_gw router in
   let iface = new client_iface eth ~domid ~gateway_ip ~client_ip client_mac in
+  Cleanup.on_cleanup cleanup_tasks (fun () -> iface#shutdown);
   let link = (iface :> Netcore.Fw_utils.client_link) in
   Cleanup.on_cleanup cleanup_tasks (fun () -> Router.remove_client router link);
   (* waits while an older client still holds the address; cancelled if this

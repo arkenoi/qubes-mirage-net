@@ -2,12 +2,38 @@
 # Fake Qubes dom0 tools (qvm-*, qubes-prefs, lspci, sudo, xl, sleep) for
 # liteqube/test/run.sh: linked under each tool's name, state in $SIM. Just
 # enough of each to exercise lq-mirage-net.sh; flags files in $SIM make
-# steps fail (fail_start_VM, fail_attach_VM, fail_netvm_VM, fail_assign);
+# steps fail (fail_start_VM, fail_attach_VM, fail_netvm_VM, fail_assign;
+# fail_pref_VM_PROP fails setting PROP of VM once, then goes);
 # crash_on_sleep (holding a qube's name) stops that qube at the next sleep;
-# interrupt_on_sleep sends SIGINT to the caller then (Ctrl-C).
-# Like the real one, qvm-run starts a halted qube unless --no-autostart.
+# interrupt_on_sleep sends SIGINT then, as Ctrl-C does, to the whole
+# process group (run.sh runs switch under setsid: the script and the command
+# it is running, this one included, unless they ignore SIGINT), and
+# hangup_on_sleep kills the script(1) the caller runs under, which hangs up
+# its terminal; interrupt_in_rollback sends that SIGINT when a qube is shut
+# down with --force (only rollback does that).
+# Like the real ones: qvm-run starts a halted qube unless --no-autostart;
+# qvm-prefs takes a value that starts with "-" and has no space for an
+# option, and refuses it, unless "--" came before; qvm-pci lists devices as
+# R4.2 does (dom0:57_00.0), or as R4.3 does if $SIM/r43 exists
+# (dom0:00_1c.4-00_00.0, "Network: ...", assignments only with
+# --assignments), and assigns only a device id it lists.
 cmd=$(basename "$0")
 log() { echo "$cmd $*" >> "$SIM/log"; }
+ctrl_c() { kill -INT -- "-$(ps -o pgid= -p $$ | tr -d ' ')"; }
+r43() { [ -e "$SIM/r43" ]; }
+nic() { if r43; then echo dom0:00_1c.4-00_00.0; else echo dom0:57_00.0; fi; }
+desc() { if r43; then echo "Network: Intel Corporation $1"; else echo "$2: Intel Corporation $1"; fi; }
+users() {  # DEV [assignments]: the USED BY column
+  local f="$SIM/assign_${1//[:\/]/_}" vm opts out=() mode
+  [ -e "$f" ] || return 0
+  while IFS='|' read -r vm opts; do
+    if r43; then
+      if [ "${2-}" = assignments ]; then out+=("*$vm (required: $opts)")
+      elif [ -e "$SIM/running/$vm" ]; then out+=("$vm (attached)"); fi
+    else out+=("$vm ($opts)"); fi
+  done < "$f"
+  local IFS=,; echo "${out[*]}" | sed 's/,/, /g'
+}
 case "$cmd" in
 qvm-check)
   running=0; vm=""
@@ -16,12 +42,34 @@ qvm-check)
   [ $running = 0 ] || [ -e "$SIM/running/$vm" ] || exit 1
   exit 0 ;;
 qvm-ls)
-  for f in "$SIM"/vms/*; do n=$(basename "$f"); echo "$n|$(cat "$SIM/netvm/$n" 2>/dev/null)"; done ;;
+  for f in "$SIM"/vms/*; do n=$(basename "$f"); v=$(cat "$SIM/netvm/$n" 2>/dev/null); echo "$n|${v:--}"; done ;;
+qvm-create)
+  log "$*"; vm=${@: -1}
+  [ ! -e "$SIM/vms/$vm" ] || { echo "fake: $vm exists" >&2; exit 1; }
+  touch "$SIM/vms/$vm"; mkdir -p "$SIM/prefs/$vm"
+  prev=""; for a in "$@"; do
+    if [ "$prev" = --property ] || [ "$prev" = --prop ]; then echo "${a#*=}" > "$SIM/prefs/$vm/${a%%=*}"; fi
+    prev=$a
+  done ;;
 qvm-prefs)
-  args=(); for a in "$@"; do [ "$a" = --quiet ] || args+=("$a"); done
-  if [ "${args[0]}" = --set ]; then
-    vm=${args[1]} prop=${args[2]} val=${args[3]-}
+  args=(); dd=0
+  for a in "$@"; do
+    if [ $dd = 0 ]; then
+      case "$a" in
+        --) dd=1; continue ;;
+        --quiet|-q|--set|-s|--get|-g) continue ;;
+        -*" "*) ;;
+        -*) echo "qvm-prefs: error: unrecognized arguments: $a" >&2; exit 2 ;;
+      esac
+    fi
+    args+=("$a")
+  done
+  vm=${args[0]} prop=${args[1]}
+  if [ ${#args[@]} -ge 3 ]; then
+    val=${args[2]}
     log "--set $vm $prop '$val'"
+    if [ -e "$SIM/fail_pref_${vm}_${prop}" ]; then
+      rm -f "$SIM/fail_pref_${vm}_${prop}"; echo "fake: cannot set $prop of $vm" >&2; exit 1; fi
     if [ "$prop" = netvm ] && [ -e "$SIM/fail_netvm_$vm" ]; then echo "fake: cannot set netvm of $vm" >&2; exit 1; fi
     if [ "$prop" = netvm ] && [ "$val" = core-net-u ] && [ -e "$SIM/fail_attach_$vm" ]; then echo "fake: cannot attach $vm" >&2; exit 1; fi
     if [ "$prop" = netvm ] && [ -n "$val" ] && [ ! -e "$SIM/running/$val" ] && [ -e "$SIM/running/$vm" ]; then
@@ -30,7 +78,8 @@ qvm-prefs)
     [ "$prop" = netvm ] && echo "$val" > "$SIM/netvm/$vm"
     exit 0
   fi
-  cat "$SIM/prefs/${args[0]}/${args[1]}" 2>/dev/null || echo "" ;;
+  if [ "$prop" = netvm ]; then cat "$SIM/netvm/$vm" 2>/dev/null || echo ""; exit 0; fi
+  cat "$SIM/prefs/$vm/$prop" 2>/dev/null || echo "" ;;
 qvm-start)
   vm=${@: -1}; log "$*"
   if [ -e "$SIM/running/$vm" ]; then [ "$1" = --skip-if-running ] && exit 0; echo "fake: $vm already running" >&2; exit 1; fi
@@ -38,25 +87,40 @@ qvm-start)
   touch "$SIM/running/$vm" ;;
 qvm-shutdown)
   vm=${@: -1}; log "$*"
+  force=0; for a in "$@"; do [ "$a" = --force ] && force=1; done
+  if [ $force = 1 ] && [ -e "$SIM/interrupt_in_rollback" ]; then rm -f "$SIM/interrupt_in_rollback"; ctrl_c; fi
   for c in "$SIM"/vms/*; do n=$(basename "$c")
-    if [ "$(cat "$SIM/netvm/$n" 2>/dev/null)" = "$vm" ] && [ -e "$SIM/running/$n" ] && [ "$1" != --force ] && [ "$2" != --force ]; then
+    if [ "$(cat "$SIM/netvm/$n" 2>/dev/null)" = "$vm" ] && [ -e "$SIM/running/$n" ] && [ $force = 0 ]; then
       echo "fake: $n still connected to $vm" >&2; exit 1; fi
   done
   rm -f "$SIM/running/$vm" ;;
 qvm-pci)
-  if [ "$1" = assign ] && [ "$2" = --help ]; then [ -e "$SIM/r43" ] && exit 0 || exit 2; fi
-  if [ "$1" = list ] && [ -n "${2-}" ]; then cat "$SIM/pci_$2" 2>/dev/null; exit 0; fi
-  if [ "$1" = list ] || [ $# = 0 ]; then
-    echo "BACKEND:DEVID  DESCRIPTION  USED BY"
-    echo "dom0:57_00.0   Ethernet controller: Intel Corporation Ethernet Controller I226-V  $(cat "$SIM/pci_users" 2>/dev/null)"
-    echo "dom0:00_14.3   Network controller: Intel Corporation Wi-Fi 6E  core-net"
-    exit 0; fi
+  [ "${1-}" = ls ] && set -- list "${@:2}"
+  if [ "${1-}" = assign ] && [ "${2-}" = --help ]; then r43 && exit 0 || exit 2; fi
+  if [ "${1-}" = list ] || [ $# = 0 ]; then
+    shift || true; extra=""
+    for a in "$@"; do case "$a" in
+      --assignments|-s|--with-sbdf) r43 || { echo "qvm-pci: error: unrecognized arguments: $a" >&2; exit 2; }
+                     [ "$a" = --with-sbdf ] || extra=assignments ;;
+      *) echo "fake: qvm-pci list $a: not faked" >&2; exit 2 ;;
+    esac; done
+    [ -e "$SIM/fail_pci_list" ] && { echo "fake: qubesd not answering" >&2; exit 1; }
+    w=$(desc "Wi-Fi 6E AX211 160MHz" "Network controller"); e=$(desc "Ethernet Controller I226-V" "Ethernet controller")
+    echo "dom0:00_14.3  ${w}  $(users dom0:00_14.3)"
+    echo "$(nic)  ${e}  $(users "$(nic)")"
+    if [ -n "$extra" ]; then   # R4.3: a second line per device, for its assignments
+      u=$(users dom0:00_14.3 assignments); [ -z "$u" ] || echo "dom0:00_14.3  ${w}  $u"
+      u=$(users "$(nic)" assignments); [ -z "$u" ] || echo "$(nic)  ${e}  $u"
+    fi
+    exit 0
+  fi
   log "$*"
   [ -e "$SIM/fail_assign" ] && { echo "fake: already assigned" >&2; exit 1; }
   vm=${@: -2:1}; dev=${@: -1}
-  echo "$dev   Ethernet controller: Intel I226-V  $vm (no-strict-reset=True)" >> "$SIM/pci_$vm"
-  echo -n " $vm" >> "$SIM/pci_users" ;;
+  case "$dev" in dom0:00_14.3|"$(nic)") ;; *) echo "fake: backend vm dom0 doesn't expose pci device '${dev#dom0:}'" >&2; exit 1 ;; esac
+  echo "$vm|no-strict-reset=True" >> "$SIM/assign_${dev//[:\/]/_}" ;;
 qvm-run)
+  readlink "/proc/$$/fd/0" >> "$SIM/stdin"
   case " $* " in *" --service "*) ;; *) bash -c "${@: -1}"; exit $?;; esac
   vm=""; prev=""; auto=1
   for a in "$@"; do [ "$prev" = --service ] && vm=$a; [ "$a" = --no-autostart ] && auto=0; prev=$a; done
@@ -71,12 +135,24 @@ qvm-run)
 qvm-features) log "$*" ;;
 qubes-prefs) echo "dom0-ish" ;;
 lspci)
-  if [ "$1" = -nn ]; then echo "57:00.0 Ethernet controller [0200]: Intel Corporation Ethernet Controller I226-V [8086:125c] (rev 04)"; exit 0; fi
-  [ "$3" = 57:00.0 ] && echo "57:00.0 0200: 8086:125c (rev 04)" ;;
+  if [ "${1-}" = -nn ]; then
+    echo "00:14.3 Network controller [0280]: Intel Corporation Wi-Fi 6E AX211 160MHz [8086:7af0] (rev 11)"
+    echo "57:00.0 Ethernet controller [0200]: Intel Corporation Ethernet Controller I226-V [8086:125c] (rev 04)"
+    exit 0; fi
+  case "${3-}" in
+    0000:57:00.0|57:00.0) echo "57:00.0 0200: 8086:125c (rev 04)" ;;
+    0000:00:14.3|00:14.3) echo "00:14.3 0280: 8086:7af0 (rev 11)" ;;
+    0000:00:1c.4|00:1c.4) echo "00:1c.4 0604: 8086:7a38 (rev 11)" ;;
+  esac ;;
 sudo) "$@" ;;
 xl) echo "virt_caps : pv hvm hvm_directio pv_directio hap iommu_hap_pt_share" ;;
 sleep)
   if [ -e "$SIM/crash_on_sleep" ]; then rm -f "$SIM/running/$(cat "$SIM/crash_on_sleep")" "$SIM/crash_on_sleep"; fi
-  if [ -e "$SIM/interrupt_on_sleep" ]; then rm -f "$SIM/interrupt_on_sleep"; kill -INT "$PPID"; fi ;;
+  if [ -e "$SIM/interrupt_on_sleep" ]; then rm -f "$SIM/interrupt_on_sleep"; ctrl_c; fi
+  if [ -e "$SIM/hangup_on_sleep" ]; then
+    rm -f "$SIM/hangup_on_sleep"; p=$PPID
+    while [ "$p" -gt 1 ] && [ "$(cat "/proc/$p/comm")" != script ]; do p=$(awk '{print $4}' "/proc/$p/stat"); done
+    [ "$p" -gt 1 ] && kill -KILL "$p"
+  fi ;;
 *) echo "fake: unknown $cmd" >&2; exit 99 ;;
 esac

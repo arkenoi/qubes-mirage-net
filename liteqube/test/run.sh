@@ -8,7 +8,7 @@ T="$(dirname "$(realpath "$0")")"
 S=${LQ_SCRIPT:-$T/../lq-mirage-net.sh}   # LQ_SCRIPT: another version, for negative controls
 W=${WORKDIR:-$(mktemp -d)}
 mkdir -p "$W/bin"
-for c in qvm-check qvm-ls qvm-prefs qvm-start qvm-shutdown qvm-pci qvm-run qvm-features qubes-prefs \
+for c in qvm-check qvm-ls qvm-create qvm-prefs qvm-start qvm-shutdown qvm-pci qvm-run qvm-features qubes-prefs \
          lspci sudo xl sleep; do
     ln -sf "$T/fake" "$W/bin/$c"
 done
@@ -18,42 +18,81 @@ ok() {  # condition, name
     if eval "$1"; then echo "PASS $2"; passes=$((passes + 1)); else echo "FAIL $2 [$1]"; fails=$((fails + 1)); fi
 }
 
-# core-net running with two clients, core-fw (running) and vault (halted);
-# core-net-u created but stopped.
+# core-net running with two clients, core-fw (running) and vault (halted),
+# and the I226-V and the WiFi card assigned; core-net-u created but stopped.
+# The I226-V is at 57:00.0, behind the bridge at 00:1c.4 (as on a NUC 14).
+# R43=1: dom0's qvm-pci is R4.3's.
 fresh() {
     export SIM="$W/$1"
     rm -rf "$SIM"; mkdir -p "$SIM/vms" "$SIM/netvm" "$SIM/running" "$SIM/prefs"
     for v in core-net core-net-u core-fw vault; do touch "$SIM/vms/$v"; done
     echo core-net > "$SIM/netvm/core-fw"; echo core-net > "$SIM/netvm/vault"
     touch "$SIM/running/core-net" "$SIM/running/core-fw"
-    export LQ_MIRAGE_NET_STATE="$SIM/lqstate" LQ_MIRAGE_NET_KDIR="$SIM/kdir"
+    local d=$SIM/sys/bus/pci/devices nic=dom0_57_00.0
+    mkdir -p "$d/0000:00:1c.4" "$d/0000:57:00.0" "$d/0000:00:14.3"; echo 87 > "$d/0000:00:1c.4/secondary_bus_number"
+    if [ "${R43:-}" = 1 ]; then touch "$SIM/r43"; nic=dom0_00_1c.4-00_00.0; fi
+    echo "core-net|no-strict-reset=True" > "$SIM/assign_${nic}"
+    echo "core-net|no-strict-reset=True" > "$SIM/assign_dom0_00_14.3"
+    export LQ_MIRAGE_NET_STATE="$SIM/lqstate" LQ_MIRAGE_NET_KDIR="$SIM/kdir" LQ_MIRAGE_NET_SYSFS="$SIM/sys"
     shift
     printf '%s\n' "$@" > "$SIM/status"   # liteqube.NetStatus answers, one per call
 }
 on() { [ "$(cat "$SIM/netvm/core-fw")" = "$1" ] && [ "$(cat "$SIM/netvm/vault")" = "$1" ]; }
 up() { [ -e "$SIM/running/$1" ]; }
 autostart() { [ "$(cat "$SIM/prefs/$1/autostart" 2>/dev/null)" = "$2" ]; }
-switch() { echo "${ANSWER:-y}" | bash "$S" switch "$@" > "$SIM/out" 2>&1; }
+# in a session of its own, so that the fake's Ctrl-C reaches its process group only
+switch() { echo "${ANSWER:-y}" | setsid -w bash "$S" switch "$@" > "$SIM/out" 2>&1; }
+assigned() { grep -q "^qvm-pci .* core-net-u $1\$" "$SIM/log"; }   # assigned (or attached) to core-net-u
+saved() { [ -e "$SIM/lqstate/clients" ]; }
+before() { [ "$(grep -n -m1 -F -- "$1" "$SIM/log" | cut -d: -f1)" -lt "$(grep -n -m1 -F -- "$2" "$SIM/log" | cut -d: -f1)" ]; }
 GOOD='link=1000 Mbps full duplex uplink=[192.168.1.5/24 gateway 192.168.1.1 dns [192.168.1.1]] mac=a8:a1:59:00:00:01'
 
 fresh healthy NOAGENT 'link=down uplink=[none] mac=x' "${GOOD}"
 switch; r=$?
 ok '[ $r = 0 ] && on core-net-u && up core-net-u && ! up core-net' "switch: clients on core-net-u once it reports a link and an address"
 ok 'autostart core-net-u True && autostart core-net False' "switch: autostart moved to core-net-u"
+ok 'before "--set core-net autostart '"'False'"'" "--set core-net-u autostart '"'True'"'"' \
+   "switch: core-net's autostart cleared before core-net-u's is set (never both)"
+ok 'assigned dom0:57_00.0 && ! saved' "switch: the I226-V assigned by its R4.2 id; no rollback list left"
+ok '! grep -qv "^/dev/null$" "$SIM/stdin"' "switch: qvm-run reads /dev/null, not the terminal"
 switch; r=$?
 ok '[ $r != 0 ] && on core-net-u && grep -q "running already" "$SIM/out"' "switch again: refused, nothing changed"
 bash "$S" rollback > "$SIM/out" 2>&1; r=$?
-ok '[ $r = 0 ] && on core-net && up core-net && ! up core-net-u' "rollback: clients back on core-net"
+ok '[ $r = 0 ] && on core-net && up core-net && ! up core-net-u && ! saved' "rollback: clients back on core-net"
 ok 'autostart core-net True && autostart core-net-u False' "rollback: autostart back on core-net"
 rm -f "$SIM/status_n"; touch "$SIM/fail_assign"   # R4.2: attaching twice fails
 switch; r=$?
 ok '[ $r = 0 ] && on core-net-u && grep -q "assigned to core-net-u already" "$SIM/out"' \
    "switch after rollback: existing NIC assignment reused"
 
+# autostart is changed last; either change failing rolls the switch back,
+# and at no point do both qubes autostart
+fresh autostart1 "${GOOD}"
+touch "$SIM/fail_pref_core-net_autostart"
+switch; r=$?
+ok '[ $r != 0 ] && on core-net && up core-net && ! up core-net-u && autostart core-net True && ! autostart core-net-u True &&
+    grep -q "autostart of core-net not cleared" "$SIM/out" && ! saved' \
+   "switch: core-net's autostart not cleared: rolled back, core-net-u never set to autostart"
+fresh autostart2 "${GOOD}"
+touch "$SIM/fail_pref_core-net-u_autostart"
+switch; r=$?
+ok '[ $r != 0 ] && on core-net && up core-net && ! up core-net-u && autostart core-net True && ! autostart core-net-u True &&
+    grep -q "autostart of core-net-u not set" "$SIM/out" && ! saved' \
+   "switch: core-net-u's autostart not set: rolled back, core-net's set again"
+fresh autostart3 "${GOOD}"
+switch
+touch "$SIM/fail_pref_core-net_autostart"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r != 0 ] && on core-net && up core-net && saved && grep -q "core-net would not autostart" "$SIM/out"' \
+   "rollback that cannot set core-net's autostart: clients back, says so, keeps the list"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && autostart core-net True && ! autostart core-net-u True && ! saved' \
+   "then rollback again: autostart on core-net, list gone"
+
 fresh degraded 'FAILED: no uplink: igc: no supported Intel I225/I226 controller on the PCI bus'
 switch; r=$?
-ok '[ $r = 1 ] && on core-net && up core-net && ! up core-net-u && autostart core-net True && autostart core-net-u False' \
-   "degraded unikernel: rolled back at once, autostart on core-net only"
+ok '[ $r = 1 ] && on core-net && up core-net && ! up core-net-u && autostart core-net True && autostart core-net-u False &&
+    grep -q "rolling back" "$SIM/out"' "degraded unikernel: rolled back at once, autostart on core-net only"
 
 fresh nolink 'link=down uplink=[none] mac=x'
 LQ_MIRAGE_NET_WAIT=2 switch; r=$?
@@ -62,12 +101,13 @@ ok '[ $r = 1 ] && on core-net && up core-net && grep -q "after 2s" "$SIM/out"' "
 fresh attach "${GOOD}"
 touch "$SIM/fail_attach_vault"
 switch; r=$?
-ok '[ $r = 1 ] && on core-net && up core-net && ! up core-net-u' "a client that will not attach: rolled back"
+ok '[ $r = 1 ] && on core-net && up core-net && ! up core-net-u && grep -q "rolling back" "$SIM/out"' \
+   "a client that will not attach: rolled back"
 
 fresh nostart "${GOOD}"
 touch "$SIM/fail_start_core-net-u"
 switch; r=$?
-ok '[ $r = 1 ] && on core-net && up core-net' "core-net-u does not start: rolled back"
+ok '[ $r = 1 ] && on core-net && up core-net && grep -q "rolling back" "$SIM/out"' "core-net-u does not start: rolled back"
 
 fresh declined "${GOOD}"
 ANSWER=n switch; r=$?
@@ -81,7 +121,8 @@ ok '[ $r != 0 ] && grep -q "nothing to switch" "$SIM/out" && up core-net' "no cl
 fresh crash 'link=down uplink=[none] mac=x' "${GOOD}"
 echo core-net-u > "$SIM/crash_on_sleep"   # stops while switch waits for its link
 switch; r=$?
-ok '[ $r = 1 ] && on core-net && up core-net && ! up core-net-u && ! grep -q "autostart core-net-u" "$SIM/log"' \
+ok '[ $r = 1 ] && on core-net && up core-net && ! up core-net-u && ! grep -q "autostart core-net-u" "$SIM/log" &&
+    grep -q "rolling back" "$SIM/out"' \
    "core-net-u stops while switch waits: rolled back, not restarted behind our back"
 
 fresh interrupt 'link=down uplink=[none] mac=x' "${GOOD}"
@@ -98,6 +139,89 @@ ok '[ $r = 0 ] && ! up core-net-u && grep -q "not running" "$SIM/out"' "status: 
 fresh check "${GOOD}"
 bash "$S" check > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && grep -q "8086:125c, supported" "$SIM/out"' "check: finds and accepts the I226-V"
+
+# Qubes R4.3: the NIC behind a bridge is dom0:00_1c.4-00_00.0 to qvm-pci,
+# described "Network: ..."; it assigns only that id
+R43=1 fresh r43 "${GOOD}"
+bash "$S" check > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && grep -q "candidate NIC(s): dom0:00_1c.4-00_00.0$" "$SIM/out" && grep -q "8086:125c, supported" "$SIM/out"' \
+   "R4.3 check: finds the I226-V by its path id and accepts it"
+switch; r=$?
+ok '[ $r = 0 ] && on core-net-u && assigned dom0:00_1c.4-00_00.0 && grep -q "^qvm-pci assign --required" "$SIM/log"' \
+   "R4.3 switch: the I226-V assigned (assign --required) by its path id"
+bash "$S" rollback > /dev/null 2>&1; rm -f "$SIM/status_n"; touch "$SIM/fail_assign"
+switch; r=$?
+ok '[ $r = 0 ] && on core-net-u && grep -q "assigned to core-net-u already" "$SIM/out"' \
+   "R4.3 switch after rollback: the assignment (listed with --assignments) reused"
+R43=1 fresh r43old "${GOOD}"
+switch dom0:57_00.0; r=$?
+ok '[ $r = 0 ] && on core-net-u && assigned dom0:00_1c.4-00_00.0 && grep -q "is dom0:00_1c.4-00_00.0 for this" "$SIM/out"' \
+   "R4.3 switch dom0:57_00.0 (the R4.2 id): taken as the path id"
+
+fresh wifi "${GOOD}"
+switch dom0:00_14.3; r=$?
+ok '[ $r != 0 ] && on core-net && grep -q "8086:7af0, not an I225/I226" "$SIM/out" && ! saved' "switch to the WiFi card: refused"
+fresh pcifail "${GOOD}"
+touch "$SIM/fail_pci_list"
+bash "$S" check > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && grep -q "candidate NIC(s): (qvm-pci list failed)" "$SIM/out" && grep -q "qubes using core-net" "$SIM/out"' \
+   "check with qvm-pci failing: says so and goes on"
+switch; r=$?
+ok '[ $r != 0 ] && grep -q "qvm-pci list failed" "$SIM/out" && on core-net' "switch with qvm-pci failing: says so, nothing changed"
+
+# rollback: only what switch moved, and what uses core-net-u now
+fresh userset "${GOOD}"
+switch; r=$?
+echo "" > "$SIM/netvm/vault"   # later, the user takes vault off the network
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && [ "$(cat "$SIM/netvm/core-fw")" = core-net ] && [ -z "$(cat "$SIM/netvm/vault")" ]' \
+   "rollback after a switch: a qube the user took off core-net-u stays off"
+fresh killed "${GOOD}"
+mkdir -p "$SIM/lqstate"; echo "core-fw vault" > "$SIM/lqstate/clients"; echo "" > "$SIM/netvm/core-fw"   # kill -9 after one disconnect
+switch; r=$?
+ok '[ $r != 0 ] && grep -q "did not finish" "$SIM/out" && [ -z "$(cat "$SIM/netvm/core-fw")" ]' \
+   "switch after one killed half-way: refused, points to rollback"
+echo dmz-vpn > "$SIM/netvm/vault"; touch "$SIM/vms/dmz-vpn"   # meanwhile the user moved vault
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && [ "$(cat "$SIM/netvm/core-fw")" = core-net ] && [ "$(cat "$SIM/netvm/vault")" = dmz-vpn ] && ! saved' \
+   "then rollback: the disconnected qube back on core-net, one moved elsewhere left alone, list gone"
+
+fresh rbfail "${GOOD}"
+switch; r=$?
+touch "$SIM/fail_netvm_vault"   # vault cannot be moved back
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r != 0 ] && saved && grep -q "vault" "$SIM/lqstate/clients" && grep -q "rollback again" "$SIM/out"' \
+   "rollback that cannot move a qube back: says so, keeps the list"
+rm -f "$SIM/fail_netvm_vault"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && ! saved' "then rollback again: done, list gone"
+
+# signals: a closed terminal (script(1) killed: SIGHUP, and every write
+# fails), and a second Ctrl-C while rolling back
+if command -v script > /dev/null; then
+    fresh hangup 'link=down uplink=[none] mac=x' "${GOOD}"
+    touch "$SIM/hangup_on_sleep"
+    { echo y; /usr/bin/sleep 20; } | script -qfec "bash '$S' switch" /dev/null > /dev/null 2>&1 &
+    p=$!; for i in $(seq 100); do [ -e "$SIM/hangup_on_sleep" ] || break; /usr/bin/sleep 0.1; done
+    for i in $(seq 100); do up core-net && ! up core-net-u && autostart core-net True && break; /usr/bin/sleep 0.1; done
+    ok 'on core-net && up core-net && ! up core-net-u && autostart core-net True && ! saved' \
+       "terminal closed while switch waits: rolled back all the same"
+    wait $p 2> /dev/null
+else
+    echo "SKIP terminal closed while switch waits (no script(1))"
+fi
+# the output through a pipe whose reader goes after the first disconnect
+# (a "| tee" whose terminal closed): rolled back, not killed by SIGPIPE
+fresh pipe "${GOOD}"
+{ echo y | setsid -w bash "$S" switch 2>&1; } |
+    { while IFS= read -r l; do echo "$l" >> "$SIM/out"; case "$l" in *"--set core-fw netvm ") exit 0 ;; esac; done; }
+ok 'on core-net && up core-net && ! up core-net-u && autostart core-net True && ! saved' \
+   "switch whose output pipe breaks after the first disconnect: rolled back all the same"
+fresh twice 'link=down uplink=[none] mac=x' "${GOOD}"
+touch "$SIM/interrupt_on_sleep" "$SIM/interrupt_in_rollback"
+switch; r=$?
+ok '[ $r != 0 ] && on core-net && up core-net && ! up core-net-u && autostart core-net True && ! saved' \
+   "a second Ctrl-C while rolling back: the rollback goes on to the end"
 
 # install, from a "build qube" directory (the fake qvm-run runs locally)
 fresh install "${GOOD}"
@@ -119,9 +243,16 @@ echo True > "$SIM/prefs/core-net-u/autostart"
 bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && grep -q -- "--ipv4=192.168.1.10/24" "$SIM/prefs/core-net-u/kernelopts" && autostart core-net-u True' \
    "install again: kernelopts (a static address) and autostart kept"
+LQ_MIRAGE_NET_KERNELOPTS= bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && grep -q -- "--ipv4=192.168.1.10/24" "$SIM/prefs/core-net-u/kernelopts"' \
+   "install with LQ_MIRAGE_NET_KERNELOPTS empty: kernelopts kept"
 LQ_MIRAGE_NET_KERNELOPTS='--logs=*:debug' bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
-ok '[ $r = 0 ] && [ "$(cat "$SIM/prefs/core-net-u/kernelopts")" = "--logs=*:debug" ]' \
-   "install with LQ_MIRAGE_NET_KERNELOPTS: kernelopts replaced"
+ok '[ $r = 0 ] && [ "$(cat "$SIM/prefs/core-net-u/kernelopts")" = "--logs=*:debug" ] && grep -q "skip-update" "$SIM/log"' \
+   "install with LQ_MIRAGE_NET_KERNELOPTS=--logs=*:debug (no space: qvm-prefs needs --): replaced, install finished"
+rm -f "$SIM/vms/core-net-u"; rm -rf "$SIM/prefs/core-net-u"
+bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && [ -e "$SIM/vms/core-net-u" ] && [ "$(cat "$SIM/prefs/core-net-u/kernelopts")" = "--logs=*:info" ] && [ "$(cat "$SIM/prefs/core-net-u/virt_mode")" = hvm ]' \
+   "install with no core-net-u: created (HVM, default kernelopts)"
 LQ_MIRAGE_NET_MAXFILE=4096 bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
 ok '[ $r != 0 ] && grep -qE "modules.img: (checksum does not match|could not copy)" "$SIM/out" && empty' \
    "install: a file over the size cap is refused, copies removed"
