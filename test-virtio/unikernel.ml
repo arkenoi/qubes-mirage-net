@@ -610,6 +610,60 @@ module Main (Client : Mirage_net.S) = struct
         Lwt.return_unit
     end
 
+  (* GSO from a client, which virtio cannot carry: "gso SIZE MSS SPORT DST
+     DPORT SEQ ACK" to the gateway's UDP port 9001 has the guest build the
+     frame a Linux netfront sends with TSO on (one TCP/IPv4 packet of SIZE
+     payload bytes, byte i = i mod 251, DF, ACK and PSH, the checksum left
+     to the backend: the folded pseudo-header sum) and hand it to the router
+     with the segment size MSS, as the netback does. *)
+  let gso_frame ~src cmd =
+    match String.split_on_char ' ' (String.trim cmd) with
+    | [ "gso"; size; mss; sport; dst; dport; seq; ack ] ->
+        let size = int_of_string size and dst = Ipaddr.V4.of_string_exn dst in
+        let p = Cstruct.create (40 + size) in
+        Cstruct.set_uint8 p 0 0x45;
+        Cstruct.BE.set_uint16 p 2 (40 + size);
+        Cstruct.BE.set_uint16 p 4 0x4242;
+        Cstruct.BE.set_uint16 p 6 0x4000;
+        Cstruct.set_uint8 p 8 64;
+        Cstruct.set_uint8 p 9 6;
+        Cstruct.BE.set_uint32 p 12 (Ipaddr.V4.to_int32 src);
+        Cstruct.BE.set_uint32 p 16 (Ipaddr.V4.to_int32 dst);
+        let sum b off len init =
+          let s = ref init in
+          for i = 0 to (len / 2) - 1 do
+            s := !s + Cstruct.BE.get_uint16 b (off + (2 * i))
+          done;
+          let s = (!s land 0xffff) + (!s lsr 16) in
+          (s land 0xffff) + (s lsr 16)
+        in
+        Cstruct.BE.set_uint16 p 10 (lnot (sum p 0 20 0) land 0xffff);
+        Cstruct.BE.set_uint16 p 20 (int_of_string sport);
+        Cstruct.BE.set_uint16 p 22 (int_of_string dport);
+        Cstruct.BE.set_uint32 p 24 (Int64.to_int32 (Int64.of_string seq));
+        Cstruct.BE.set_uint32 p 28 (Int64.to_int32 (Int64.of_string ack));
+        Cstruct.set_uint8 p 32 0x50;
+        Cstruct.set_uint8 p 33 0x18;
+        Cstruct.BE.set_uint16 p 34 65535;
+        for i = 0 to size - 1 do
+          Cstruct.set_uint8 p (40 + i) (i mod 251)
+        done;
+        Cstruct.BE.set_uint16 p 36 (sum p 12 8 (6 + 20 + size));
+        Some (p, int_of_string mss)
+    | _ -> None
+
+  let gso_request ~gw payload =
+    let ihl = (Cstruct.get_uint8 payload 0 land 0xf) * 4 in
+    if Cstruct.length payload >= ihl + 8
+       && Cstruct.get_uint8 payload 9 = 17
+       && Ipaddr.V4.compare (Ipaddr.V4.of_int32 (Cstruct.BE.get_uint32 payload 16)) gw = 0
+       && Cstruct.BE.get_uint16 payload (ihl + 2) = 9001
+    then
+      gso_frame
+        ~src:(Ipaddr.V4.of_int32 (Cstruct.BE.get_uint32 payload 12))
+        (Cstruct.to_string ~off:(ihl + 8) payload)
+    else None
+
   let rules =
     List.mapi
       (fun number s ->
@@ -670,7 +724,12 @@ module Main (Client : Mirage_net.S) = struct
               | Ok (eth, payload) -> (
                   match eth.Ethernet.Packet.ethertype with
                   | `ARP -> Router.client_handle_arp ~fixed_arp ~iface payload
-                  | `IPv4 -> Router.client_handle_ipv4 frags ~iface ~router:r resolver payload
+                  | `IPv4 -> (
+                      match gso_request ~gw:config.client_gw payload with
+                      | Some (frame, mss) ->
+                          Log.info (fun m -> m "TEST gso frame %d bytes, mss %d" (Cstruct.length frame) mss);
+                          Router.client_handle_ipv4 ~gso:mss frags ~iface ~router:r resolver frame
+                      | None -> Router.client_handle_ipv4 frags ~iface ~router:r resolver payload)
                   | `IPv6 -> Lwt.return_unit))
         in
         (match res with Ok () -> () | Error e -> Log.err (fun m -> m "client listen: %a" Client.pp_error e));
@@ -679,9 +738,9 @@ module Main (Client : Mirage_net.S) = struct
         let c = Router.counters r in
         let s = N.get_stats_counters (Uplink.nic uplink) in
         Log.info (fun m ->
-            m "debug %a rx %ld tx %ld; router bad_checksum=%d csum_offloaded=%d csum_by_nic=%d unparseable=%d dns_redirected=%d arp_drops=%d ms=%Ld"
+            m "debug %a rx %ld tx %ld; router bad_checksum=%d csum_offloaded=%d csum_by_nic=%d gso_frames=%d gso_refused=%d unparseable=%d dns_redirected=%d arp_drops=%d ms=%Ld"
               N.pp_state (Uplink.nic uplink) s.rx_pkts s.tx_pkts c.bad_checksum !Netcore.Verify.offloaded
-              !Netcore.Verify.nic_checked c.unparseable c.dns_redirected
+              !Netcore.Verify.nic_checked c.gso_frames c.gso_refused c.unparseable c.dns_redirected
               (Uplink.arp_drops uplink) (Int64.div (now ()) 1_000_000L)));
     every 10 (fun () -> mem "periodic");
     Log.info (fun m -> m "TEST router-ready");

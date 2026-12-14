@@ -86,7 +86,11 @@ edit it for another. Built with mirage 4.10.1 and solo5 0.9.3. The
 netback is mirage-net-xen 2.1.9, with mirage-xen 9.0.1: newer than that
 opam-repository commit, so `unikernel/config.ml` pins both to their
 release tags' commits and `make lock` takes them from there (nothing else
-changes in the lock; the switch is not touched).
+changes in the lock; the switch is not touched). `unikernel/Makefile.user`
+patches the pulled netback before every build
+(`patches/mirage-net-xen-2.1.9-client-gso.patch`, for GSO from clients;
+once, then checked; the build stops if it neither applies nor is
+applied).
 
 ```sh
 . scripts/env.sh
@@ -315,8 +319,8 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   (RX checksum offload); a TCP or UDP checksum it found right skips the
   software pass over the payload (`csum_by_nic`), anything else (a NIC
   error, a fragment, no verdict) is checked in software as before, and the
-  IPv4 header always is. `hw=[...]` counts the NIC's verdicts
-  (`csum_good`, `csum_ip`, `csum_bad`, `csum_none`).
+  IPv4 header always is. `offload=[...]` in `liteqube.NetStatus` counts
+  the NIC's verdicts (`csum_good`, `csum_ip`, `csum_bad`, `csum_none`).
   The netback (2.1.9) marks every frame it gives a client as
   `data_validated`, so the client's kernel does not check its checksums
   again: true here only because every packet the router forwards has
@@ -334,8 +338,9 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   (after FreeBSD's `igc_tso_setup` and `igc_isc_txd_encap`, the headers
   prepared as iflib does for igc). TX
   descriptors are now reclaimed a packet at a time, at the DD of its last
-  one. Nothing calls it yet: the vendored netback refuses GSO from client
-  qubes, and the router does not build large frames. The suite has the
+  one. The router uses it for client qubes' GSO frames (next item, off by
+  default); `offload=[...]` counts `tso_frames` and `tso_segments`. The
+  suite has the
   test guest send large frames this way and checks every segment on the
   wire: size, payload, sequence numbers, IP ids, options, checksums, and
   that a frame whose segments would pass 1514 bytes is refused. QEMU's igb
@@ -347,6 +352,21 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   segment keeps; they stay at their reset values, as with FreeBSD, and the
   boot log shows them (`TSO TCP flag masks`): the first and middle masks
   should drop FIN (0x01) and PSH (0x08), the last should keep them.
+- **GSO from client qubes**, EXPERIMENTAL, off by default
+  (`--client-gso=true`): the netback (patched, see Build) advertises
+  `feature-gso-tcpv4`, and a Linux client with TSO on, its default, sends
+  TCP frames of up to 64 KB with their segment size where it sent
+  1500-byte ones. The router takes such a frame through the checks, the
+  rules and NAT as one packet, and the I226 cuts it into segments of the
+  client's own size (`Nic.write_tso`), so the client's path MTU and its
+  peer's MSS hold. A GSO frame that is not TCP, or whose segment size is
+  under 256 bytes (one frame would be thousands of segments), goes the
+  plain way, where DF (which Linux sets) drops it. `liteqube.NetStatus`
+  counts `gso_frames` and `gso_refused`. QEMU's test client is virtio, so
+  the router suite has the test guest inject such frames (the netfront's
+  partial checksum included) into a connection of the test client's: the
+  host's echo server must return them whole, cut at the client's size
+  (counted segments). The netback patch itself has not run: Xen only.
 - **Polling** (no interrupts): back-to-back while frames come; after
   traffic (a unicast frame received, any frame sent) every 50 µs for 8
   rounds, as an answer is likely, then every 1 ms; from a second after the
@@ -364,8 +384,8 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   rate of `sleeps` is the driver's wake-ups per second, `woken` counts the
   long sleeps a write ended.
 - **Not done**: IPv6 (not routed, as in the firewall), WiFi, jumbo frames,
-  TX checksum offload for single frames, GSO from client qubes and
-  coalescing (GRO) towards them, MSI/interrupts, Wake-on-LAN.
+  TX checksum offload for single frames, coalescing (GRO) towards client
+  qubes, MSI/interrupts, Wake-on-LAN.
 - **Notifications**, as liteqube's core-net sends them with NetworkManager
   (its wired variant sends only `liteqube.TorSetAP+<interface>` at ifup).
   To dom0's `liteqube.SignalWifi`: `ST-0` and `AP-` once the link has been
@@ -489,6 +509,12 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
     sends them): forwarded with full checksums (QEMU's user network checks
     them), and counted. The replies from the uplink: their TCP checksums
     checked by the NIC, the router's own check skipped (counted).
+  - GSO from a client: frames of 30000 bytes at segment size 1448 and
+    20000 at 1000, injected by the test guest into connections of the test
+    client's, go through NAT whole and leave cut by the NIC at the
+    client's size (21 and 20 segments counted); QEMU's TCP takes every
+    segment and the host echoes the payload back whole. One at segment
+    size 100 is not sent by TSO (`gso_refused`).
   - Bad UDP, TCP and IP-header checksums dropped, not forwarded with fresh
     ones; a datagram with a spoofed source address dropped (judged at the
     host, which gets the genuine datagram sent just before it, not the
@@ -849,6 +875,8 @@ key; suspend (S3) is untested.
   the changes marked; four of them as mirage-qubes 2.1.0 makes them (the
   request id's length check, the V3 trigger's service name, the connect
   handler's request id, and each chunk's own length in `send`).
+- `patches/mirage-net-xen-2.1.9-client-gso.patch`: changes to
+  mirage-net-xen 2.1.9, ISC, under the notices of the files it changes.
 - Everything else is new and has no licence chosen yet.
 - Linux's igc driver and QEMU's igb model (GPL) were read as references
   only. No code was copied from them.

@@ -13,6 +13,17 @@ module Netback = Netif.Make (Xenstore.Make (Xen_os.Xs))
 module ClientEth = Ethernet.Make (Netback)
 module Router = Netcore.Router
 
+(* EXPERIMENTAL, off by default: never run on Xen. *)
+let client_gso =
+  let doc =
+    Cmdliner.Arg.info
+      ~doc:
+        "Take GSO frames from client qubes (feature-gso-tcpv4): TCP of up to 64 KB, which the NIC cuts into \
+         segments of the client's size (TSO). EXPERIMENTAL."
+      [ "client-gso" ]
+  in
+  Mirage_runtime.register_arg Cmdliner.Arg.(value & opt bool false doc)
+
 let src = Logs.Src.create "clients" ~doc:"Client qubes"
 
 module Log = (val Logs.src_log src : Logs.LOG)
@@ -113,7 +124,7 @@ let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qube
   let listener =
     Lwt.catch
       (fun () ->
-        Netback.listen backend ~header_size:Ethernet.Packet.sizeof_ethernet (fun frame ->
+        Netback.listen_gso backend ~header_size:Ethernet.Packet.sizeof_ethernet (fun frame gso ->
             match Ethernet.Packet.of_cstruct frame with
             | Error err ->
                 Log.debug (fun f -> f "%s: invalid Ethernet frame: %s" link#log_header err);
@@ -121,7 +132,7 @@ let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qube
             | Ok (eth, payload) -> (
                 match eth.Ethernet.Packet.ethertype with
                 | `ARP -> Router.client_handle_arp ~fixed_arp ~iface:link payload
-                | `IPv4 -> Router.client_handle_ipv4 fragment_cache ~iface:link ~router resolver payload
+                | `IPv4 -> Router.client_handle_ipv4 ?gso fragment_cache ~iface:link ~router resolver payload
                 | `IPv6 -> Lwt.return_unit (* not routed, as in the firewall *)))
         >|= Netcore.Fw_utils.or_raise "Listen on client interface" Netback.pp_error)
       (function Lwt.Canceled -> Lwt.return_unit | e -> Lwt.fail e)
@@ -143,7 +154,7 @@ let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qube
 let add_client ~router ~resolver vif client_ip qubesDB ~cleanup_tasks =
   Log.info (fun f -> f "add client vif %a with IP %a" Dao.ClientVif.pp vif Ipaddr.V4.pp client_ip);
   let { Dao.ClientVif.domid; device_id } = vif in
-  Netback.make_backend ~domid ~device_id >>= fun backend ->
+  Netback.make_backend ~accept_gso:(client_gso ()) ~domid ~device_id () >>= fun backend ->
   ClientEth.connect backend >>= fun eth ->
   let client_mac = Netback.frontend_mac backend in
   let gateway_ip = Router.client_gw router in

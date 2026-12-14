@@ -138,9 +138,26 @@ let is_broadcast_or_multicast t dst =
   | Some s -> Ipaddr.V4.compare dst (Ipaddr.V4.Prefix.broadcast s.addr.cidr) = 0
   | None -> false
 
+(* One Ethernet frame to [mac] around the IPv4 packet [fill] writes (up to
+   [size] bytes): a TCP frame the NIC segments at [mss] (Nic.write_tso), or,
+   if it fits one frame, sent as it is. *)
+let write_tso_frame t mac ~mss ~size fill =
+  let frame = Cstruct.create (14 + size) in
+  Cstruct.blit_from_string (Macaddr.to_octets mac) 0 frame 0 6;
+  Cstruct.blit_from_string (Macaddr.to_octets (N.mac t.nic)) 0 frame 6 6;
+  Cstruct.BE.set_uint16 frame 12 0x0800;
+  let n = fill (Cstruct.shift frame 14) in
+  if n <= 0 then Lwt.return (Ok ())
+  else if 14 + n <= N.max_tx_frame then
+    N.write t.nic ~size:(14 + n) (fun b ->
+        Cstruct.blit frame 0 b 0 (14 + n);
+        14 + n)
+  else N.write_tso t.nic ~mss (Cstruct.sub frame 0 (14 + n))
+
 (* Send one IPv4 packet that [fill] writes (returning its length) towards
-   [dst], which must not be one of our own addresses. *)
-let send_ipv4 t ~dst ~size fill =
+   [dst], which must not be one of our own addresses; with [tso_mss], a TCP
+   packet of up to 64 KB, for the NIC to segment. *)
+let send_ipv4 ?tso_mss t ~dst ~size fill =
   match t.stack with
   | None -> Lwt.return_unit
   | Some _ when Option.is_none (N.link t.nic) ->
@@ -160,13 +177,18 @@ let send_ipv4 t ~dst ~size fill =
           Lwt.return_unit
       | Some hop -> (
           let write mac =
-            let* r = E.write t.eth mac `IPv4 ~size fill in
+            let* r =
+              match tso_mss with
+              | None -> Lwt.map (Result.map_error (Fmt.to_to_string E.pp_error)) (E.write t.eth mac `IPv4 ~size fill)
+              | Some mss ->
+                  Lwt.map (Result.map_error (Fmt.to_to_string N.pp_error)) (write_tso_frame t mac ~mss ~size fill)
+            in
             (match r with
              | Ok () -> ()
              | Error e ->
                  t.write_errors <- t.write_errors + 1;
                  if t.write_errors land 1023 = 1 then
-                   Log.warn (fun m -> m "uplink write: %a (%d so far)" E.pp_error e t.write_errors));
+                   Log.warn (fun m -> m "uplink write: %s (%d so far)" e t.write_errors));
             Lwt.return_unit
           in
           let resolved mac =

@@ -386,6 +386,12 @@ let hw_counters t =
 let pp_counters ppf c =
   Fmt.pf ppf "crcerrs=%d missed=%d no_desc=%d undersize=%d oversize=%d" c.crcerrs c.mpc c.rnbc c.ruc c.roc
 
+(* What the offloads did: the NIC's checksum verdicts on received TCP/UDP
+   ([rx_l4_ok]) and the frames and segments of [write_tso] *)
+let pp_offload ppf t =
+  Fmt.pf ppf "csum_good=%d csum_ip=%d csum_bad=%d csum_none=%d tso_frames=%d tso_segments=%d" t.csum_good t.csum_ip
+    t.csum_bad t.csum_none t.tso_frames t.tso_segments
+
 let read_mac hw =
   let lo = rd hw (Regs.ral 0) and hi = rd hw (Regs.rah 0) in
   let b = Bytes.create 6 in

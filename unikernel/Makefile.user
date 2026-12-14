@@ -2,3 +2,10 @@
 # ../netcore (symlinked here) to the executable's libraries.
 build::
 	@grep -q '(libraries igc netcore ' dune.build || sed -i 's/(libraries /(libraries igc netcore /' dune.build
+
+# The netback takes GSO frames from clients only with this patch (see its
+# header): applied once, checked on every build.
+NETXEN_PATCH = ../patches/mirage-net-xen-2.1.9-client-gso.patch
+build::
+	@if patch -s -f -R --dry-run -p1 -d duniverse/mirage-net-xen < $(NETXEN_PATCH) >/dev/null 2>&1; then :; \
+	else echo " ↳ patch mirage-net-xen: $(NETXEN_PATCH)"; patch -s -f -p1 -d duniverse/mirage-net-xen < $(NETXEN_PATCH); fi

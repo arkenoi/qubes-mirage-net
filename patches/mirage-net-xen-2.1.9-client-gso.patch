@@ -1,0 +1,143 @@
+mirage-net-xen 2.1.9 (https://github.com/mirage/mirage-net-xen, ISC licence:
+the copyright notices in the patched files apply), patched for
+qubes-mirage-net: a backend may take GSO frames from its frontend.
+
+- Assemble.packet gets gso_size: the segment size of a TCP/IPv4 GSO
+  extra_info descriptor on the packet's first message, which Assemble
+  already read and dropped.
+- Netif.Make: make_backend ?accept_gso advertises feature-gso-tcpv4 (it was
+  hard-wired off, rightly for a caller that cannot segment), and
+  listen_gso hands the callback that size with each frame; listen is
+  listen_gso ignoring it.
+
+Applied by unikernel/Makefile.user before every build (once: a build of an
+already patched tree checks and skips it). The build stops if it neither
+applies nor is applied, for instance after make pull fetched another
+version.
+
+--- a/lib/assemble.ml
++++ b/lib/assemble.ml
+@@ -37,6 +37,10 @@
+      assigned the ids, so a backend reading ids its peer chose must not use
+      these. *)
+   extra_ids: int list;
++  (* The segment size of a TCP/IPv4 GSO descriptor among the first message's
++     extra_info, if it carries one (only read where this end advertised
++     feature-gso-tcpv4). *)
++  gso_size: int option;
+ }
+ 
+ (* [Error frags] reports the fragments of a packet that could not be assembled,
+@@ -237,7 +241,16 @@
+         let rest_fragments = List.map2 (fun msg size ->
+           { id = C.id msg; offset = C.offset msg; size; gref = C.gref msg }
+         ) continuation_msgs rest_sizes in
+-        Ok { total_size; fragments = first_fragment :: rest_fragments; extra_ids }
++        let gso_size =
++          List.find_map
++            (fun e ->
++              if e.Extra.typ = Extra.type_gso && e.Extra.gso_type = Extra.gso_type_tcpv4
++                 && e.Extra.gso_size > 0
++              then Some e.Extra.gso_size
++              else None)
++            (C.extras first_msg)
++        in
++        Ok { total_size; fragments = first_fragment :: rest_fragments; extra_ids; gso_size }
+ 
+   let read_packets ~with_extras ack_fn =
+     let messages = collect_messages ~with_extras ack_fn in
+--- a/lib/assemble.mli
++++ b/lib/assemble.mli
+@@ -37,6 +37,10 @@
+           Derived by position, which is only sound where the reader assigned the
+           ids: valid for a frontend reading responses to its own requests, not
+           for a backend reading ids its peer chose. *)
++  gso_size: int option;
++      (** The segment size of a TCP/IPv4 GSO descriptor among the first
++          message's extra_info, if it carries one. Only read where this end
++          advertised feature-gso-tcpv4 ([with_extras]). *)
+ }
+ 
+ type assembled = (packet, fragment list) result
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -718,7 +718,7 @@
+       in
+       Lwt.fail_with msg
+ 
+-  let create_backend_device ~switch ~domid ~device_id =
++  let create_backend_device ~switch ~accept_gso ~domid ~device_id =
+     let id = `Server (domid, device_id) in
+     let cleanup = Cleanup.create () in
+     Lwt_switch.add_hook (Some switch) (fun () -> Cleanup.perform cleanup);
+@@ -728,8 +728,10 @@
+     (* Do not invite the peer to send what we could not pass on. Only a backend
+        attaches a GSO descriptor, so a frame we accept here and have to forward
+        out of a frontend would need fragmenting, which don't-fragment forbids
+-       and which loses the packet. Revisit once the frontend can aggregate. *)
+-    let backend_features = { Features.supported with gso_tcpv4 = false } in
++       and which loses the packet. Revisit once the frontend can aggregate.
++       [accept_gso] is for a caller that can pass such frames on (a router
++       whose NIC segments them, at the size [listen_gso] reports). *)
++    let backend_features = { Features.supported with gso_tcpv4 = accept_gso } in
+     C.init_backend id backend_features >>= fun _backend_configuration ->
+     C.read_frontend_configuration id >>= fun f ->
+     C.read_mtu id >>= fun mtu ->
+@@ -761,10 +763,10 @@
+     );
+     Lwt.return dev
+ 
+-  let make_backend ~domid ~device_id =
++  let make_backend ?(accept_gso = false) ~domid ~device_id () =
+     let switch = Lwt_switch.create () in
+     Lwt.catch
+-      (fun () -> create_backend_device ~switch ~domid ~device_id)
++      (fun () -> create_backend_device ~switch ~accept_gso ~domid ~device_id)
+       (fun ex -> Lwt_switch.turn_off switch >>= fun () -> Lwt.fail ex)
+ 
+   (* Returns a thread that completes once the peer has answered for every
+@@ -866,13 +868,13 @@
+           (* Lwt.async here would let the next frame start before this one has
+              finished, and would put the callback outside the catch below. The
+              pages are already back in the pool, so waiting holds nothing. *)
+-          callback data
++          callback data packet.Assemble.gso_size
+         ) (fun ex ->
+           Log.err (fun f -> f "[%s-RX] Callback FAILED with exception: %s"
+             (direction nf) (Printexc.to_string ex));
+           Lwt.return_unit))
+ 
+-  let listen nf ~header_size:_ callback =
++  let listen_gso nf ~header_size:_ callback =
+     let rec loop after =
+       rx_poll nf callback >>= fun () ->
+       Unified_RX_Ops.post_receive nf >>= fun () ->
+@@ -891,6 +893,9 @@
+         | Netback_shutdown -> Lwt.return (Ok ())
+         | ex -> Lwt.fail ex)
+ 
++  let listen nf ~header_size callback =
++    listen_gso nf ~header_size (fun data _gso_size -> callback data)
++
+   let frontend_mac nf =
+     match nf.t.ending with
+     | Back { peer_mac ; _ } -> peer_mac
+--- a/lib/netif.mli
++++ b/lib/netif.mli
+@@ -12,7 +12,15 @@
+   val connect : string -> t Lwt.t
+ 
+   (* For Backend *)
+-  val make_backend : domid:int -> device_id:int -> t Lwt.t
++  val make_backend : ?accept_gso:bool -> domid:int -> device_id:int -> unit -> t Lwt.t
++  (** [accept_gso] (default [false]) advertises feature-gso-tcpv4 to the
++      frontend, which may then send TCP/IPv4 frames of up to 64 KB for its
++      backend to segment: only for a caller that can pass them on. *)
++
++  val listen_gso :
++    t -> header_size:int -> (Cstruct.t -> int option -> unit Lwt.t) -> (unit, error) result Lwt.t
++  (** [listen], also handing the callback the frame's GSO segment size (the
++      payload per TCP segment) if the peer sent it as a GSO frame. *)
+   val frontend_mac : t -> Macaddr.t
+ end
+ 

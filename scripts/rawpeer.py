@@ -1358,6 +1358,56 @@ def router_suite(a):
     n_off = counter(last[0], "csum_offloaded") if last else None
     check(n_off is not None and n_off >= 1 + 45, "those packets counted as offloaded (csum_offloaded)",
           "csum_offloaded=%s" % n_off)
+
+    # -- GSO from a client: a Linux netfront with TSO on hands its netback
+    #    TCP frames of up to 64 KB with their segment size, once the netback
+    #    advertises feature-gso-tcpv4 (--client-gso). Virtio cannot carry
+    #    them, so the test guest builds one for a connection of ours (UDP
+    #    "gso ..." to the gateway's port 9001) and hands it to the router
+    #    with that size, as the netback does. Through NAT it must go to the
+    #    NIC whole, to be cut at the client's size (TSO), QEMU's TCP (which
+    #    checks checksums) must take every segment, and the host's echo
+    #    server must send back exactly the payload.
+    GSO_COUNTERS = ("tso_frames", "tso_segments", "gso_frames", "gso_refused")
+    def fresh_counters():
+        n0 = len(debug_lines(a.console))
+        end = time.time() + 6
+        while time.time() < end and len(debug_lines(a.console)) <= n0:
+            time.sleep(0.2)
+        last = debug_lines(a.console)[-1:]
+        return {k: counter(last[0], k) for k in GSO_COUNTERS} if last else None
+    def gso_echo(size, mss):
+        t = MiniTcp(w, CMAC, gmac, CIP, HOST, random.randint(20000, 60000), 8003, partial=True)
+        p = t.connect()
+        if p is None or p.ip["payload"][13] & 0x12 != 0x12:
+            return False, None, 0
+        before = fresh_counters()
+        cmd = "gso %d %d %d %s %d %d %d" % (size, mss, t.sport, HOST, 8003, t.snd_nxt, t.rcv_nxt)
+        w.send(eth(gmac, CMAC, 0x0800, ipv4(CIP, GW, 17, udp(CIP, GW, 40001, 9001, cmd.encode()))))
+        t.snd_nxt = (t.snd_nxt + size) % (1 << 32)
+        end = time.time() + 15
+        while time.time() < end and len(t.received) < size:
+            q = w.wait(t.mine, 0.5)
+            if q is not None:
+                t.handle(q)
+        ok = t.received[:size] == bytes(i % 251 for i in range(size))
+        t.seg(0x11)
+        after = fresh_counters()
+        delta = ({k: after[k] - before[k] for k in GSO_COUNTERS
+                  if after[k] is not None and before[k] is not None} if before and after else {})
+        return ok, delta, t.peer_win
+    results = [(s, m) + gso_echo(s, m) for s, m in ((30000, 1448), (20000, 1000))]
+    check(all(ok and d.get("gso_frames") == 1 and d.get("tso_frames") == 1
+              and d.get("tso_segments") == -(-s // m) for s, m, ok, d, _ in results),
+          "GSO from a client: a 30000 B frame at segment size 1448 and a 20000 B one at 1000, "
+          "cut by the NIC at the client's size (TSO) and echoed whole by the host",
+          "; ".join("%d/%d: echo %s, %s, window %s" % (s, m, "ok" if ok else "BAD", d, win)
+                    for s, m, ok, d, win in results))
+    ok, d, _ = gso_echo(8000, 100)
+    check(d.get("gso_refused") == 1 and d.get("tso_frames") == 0 and d.get("gso_frames") == 0,
+          "a GSO frame with a segment size under 256 is not sent by TSO: it goes the plain way, "
+          "where DF drops it (gso_refused)",
+          "%s, echo %s" % (d, "ok" if ok else "none"))
     # and the replies from the uplink (over 200 segments of the two echoes):
     # TCP checksums the NIC checked, so the router skips its own pass
     by_nic = counter(last[0], "csum_by_nic") if last else None

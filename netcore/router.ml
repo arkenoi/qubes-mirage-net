@@ -52,6 +52,8 @@ type counters = {
   mutable bad_checksum : int;
   mutable unparseable : int;
   mutable dns_redirected : int;
+  mutable gso_frames : int; (* client GSO frames sent for the NIC to segment *)
+  mutable gso_refused : int; (* client GSO frames sent the plain way instead *)
 }
 
 type t = {
@@ -74,7 +76,7 @@ let create ~config ~nat ~uplink ~memory_ok =
     uplink_frags = Fragments.Cache.empty (256 * 1024);
     memory_ok;
     dns_responses = Lwt_mvar.create_empty ();
-    counters = { bad_checksum = 0; unparseable = 0; dns_redirected = 0 };
+    counters = { bad_checksum = 0; unparseable = 0; dns_redirected = 0; gso_frames = 0; gso_refused = 0 };
   }
 
 let counters t = t.counters
@@ -162,9 +164,40 @@ let transmit_ipv4 packet (iface : interface) =
       Lwt.return_unit)
 
 
-let transmit_uplink t packet =
-  let (`IPv4 (ip, _)) = packet in
+(* The smallest segment size taken from a client's GSO frame: smaller, one
+   frame from a client would become thousands of segments on the LAN. Such
+   a frame (and a GSO frame that is not TCP) goes the plain way, as any
+   packet too large for the uplink: IPv4 fragments, or, with DF (which
+   Linux sets on TCP), dropped; counted in gso_refused. *)
+let min_gso_mss = 256
+
+(* [packet] whole, into [b], which holds any IPv4 packet *)
+let fill_whole packet ~peer b =
+  match Nat_packet.into_cstruct packet b with
+  | Ok (n, []) -> n
+  | Ok (_, _ :: _) -> 0 (* cannot happen: [b] holds 64 KB *)
+  | Error e ->
+      Log.msg (level_for "marshal") (fun f -> f "Failed to write packet to %a: %a" Ipaddr.V4.pp peer Nat_packet.pp_error e);
+      0
+
+let rec transmit_uplink ?gso t packet =
+  let (`IPv4 (ip, transport)) = packet in
   let dst = ip.Ipv4_packet.dst in
+  match (gso, transport) with
+  | Some mss, `TCP _ when mss >= min_gso_mss ->
+      (* a client's GSO frame (up to 64 KB of TCP): the NIC cuts it into
+         segments of the client's own size *)
+      t.counters.gso_frames <- t.counters.gso_frames + 1;
+      Lwt.catch
+        (fun () -> Uplink.send_ipv4 ~tso_mss:mss t.uplink ~dst ~size:0xffff (fill_whole packet ~peer:dst))
+        (fun ex ->
+          Log.msg (level_for "uplink send") (fun f ->
+              f "Failed to send a GSO frame to %a on the uplink: %s" Ipaddr.V4.pp dst (Printexc.to_string ex));
+          Lwt.return_unit)
+  | Some _, _ ->
+      t.counters.gso_refused <- t.counters.gso_refused + 1;
+      transmit_uplink t packet
+  | None, _ ->
   Lwt.catch
     (fun () ->
       let fragments = ref [] in
@@ -187,7 +220,7 @@ let transmit_uplink t packet =
    was, so a client's ICMP errors stop here: forwarded, they would carry
    its private address onto the LAN, or (matched against another client's
    NAT entry) reach that client. *)
-let send_from_client t packet =
+let send_from_client ?gso t packet =
   let (`IPv4 (ip, _)) = packet in
   let src = ip.Ipv4_packet.src and dst = ip.Ipv4_packet.dst in
   if not (is_uplink_ip t src) then begin
@@ -200,7 +233,7 @@ let send_from_client t packet =
           packet);
     Lwt.return_unit
   end
-  else transmit_uplink t packet
+  else transmit_uplink ?gso t packet
 
 (* A packet from the uplink, after NAT: to a client link only. Not awaited:
    a client that stops reading its ring holds up its own frames (a bounded
@@ -220,7 +253,7 @@ let send_from_uplink t packet =
 
 let translate t packet = My_nat.translate t.nat packet
 
-let add_nat_and_forward_ipv4 t packet =
+let add_nat_and_forward_ipv4 ?gso t packet =
   match Uplink.ip t.uplink with
   | None ->
       Log.debug (fun f -> f "no uplink address yet, dropping %a" Nat_packet.pp packet);
@@ -229,13 +262,13 @@ let add_nat_and_forward_ipv4 t packet =
       match My_nat.add_nat_rule_and_translate t.nat ~xl_host `NAT packet with
       | Ok packet' ->
           Nat_trace.debug (fun f -> f "NAT %a = %a" pp_endpoints packet pp_endpoints packet');
-          send_from_client t packet'
+          send_from_client ?gso t packet'
       | Error e ->
           Log.msg (level_for "nat add") (fun f -> f "Failed to add NAT rewrite rule: %s (%a)" e Nat_packet.pp packet);
           Lwt.return_unit)
 
 (* Redirect this conversation to [host:port], from our uplink address. *)
-let nat_to t ~host ~port packet =
+let nat_to ?gso t ~host ~port packet =
   match (resolve t host, Uplink.ip t.uplink) with
   | None, _ ->
       Log.debug (fun f -> f "NAT target %a unknown, dropping" Packet.pp_host host);
@@ -248,25 +281,25 @@ let nat_to t ~host ~port packet =
       match My_nat.add_nat_rule_and_translate t.nat ~xl_host (`Redirect (target, port)) packet with
       | Ok packet' ->
           Nat_trace.debug (fun f -> f "NAT %a = %a" pp_endpoints packet pp_endpoints packet');
-          send_from_client t packet'
+          send_from_client ?gso t packet'
       | Error e ->
           Log.msg (level_for "nat add") (fun f -> f "Failed to add NAT redirect rule: %s (%a)" e Nat_packet.pp packet);
           Lwt.return_unit)
 
-let apply_rules t ~from (rules : ('a, 'b) Packet.t -> Packet.action Lwt.t) ~dst
+let apply_rules ?gso t ~from (rules : ('a, 'b) Packet.t -> Packet.action Lwt.t) ~dst
     (annotated_packet : ('a, 'b) Packet.t) : unit Lwt.t =
   let packet = Packet.to_mirage_nat_packet annotated_packet in
   rules annotated_packet >>= fun action ->
   match (action, dst, from) with
   | `Accept, `Client _, `Uplink -> send_from_uplink t packet
-  | `Accept, (`External _ | `NetVM), `Client -> send_from_client t packet
+  | `Accept, (`External _ | `NetVM), `Client -> send_from_client ?gso t packet
   | `Accept, _, _ ->
       Log.msg (level_for "bad accept") (fun f -> f "Bad rule: cannot accept %a without NAT" Nat_packet.pp packet);
       Lwt.return_unit
   | `NAT, _, `Client ->
       Log.debug (fun f -> f "adding NAT rule for %a" Nat_packet.pp packet);
-      add_nat_and_forward_ipv4 t packet
-  | `NAT_to (host, port), _, `Client -> nat_to t packet ~host ~port
+      add_nat_and_forward_ipv4 ?gso t packet
+  | `NAT_to (host, port), _, `Client -> nat_to ?gso t packet ~host ~port
   | (`NAT | `NAT_to _), _, `Uplink ->
       Log.msg (level_for "bad nat") (fun f -> f "Bad rule: no NAT for packets from the uplink %a" Nat_packet.pp packet);
       Lwt.return_unit
@@ -332,11 +365,11 @@ let ipv4_from_uplink t packet =
 
 (* Packets from clients *)
 
-let ipv4_from_client resolver t ~src packet =
+let ipv4_from_client ?gso resolver t ~src packet =
   if not (t.memory_ok ()) then Lwt.return_unit
   else
     match translate t packet with
-    | Some frame -> send_from_client t frame (* an existing connection or redirect *)
+    | Some frame -> send_from_client ?gso t frame (* an existing connection or redirect *)
     | None -> (
         let (`IPv4 (ip, _transport)) = packet in
         match classify t (Ipaddr.V4 ip.Ipv4_packet.src) with
@@ -344,7 +377,7 @@ let ipv4_from_client resolver t ~src packet =
             let dst = classify t (Ipaddr.V4 ip.Ipv4_packet.dst) in
             match Packet.of_mirage_nat_packet ~src:(`Client src) ~dst packet with
             | None -> Lwt.return_unit
-            | Some firewall_packet -> apply_rules t ~from:`Client (client_rules t resolver) ~dst firewall_packet)
+            | Some firewall_packet -> apply_rules ?gso t ~from:`Client (client_rules t resolver) ~dst firewall_packet)
         | `NetVM | `External _ ->
             Log.msg (level_for "client source") (fun f ->
                 f "Frame from a client has an external source address! %a" Nat_packet.pp packet);
@@ -375,8 +408,9 @@ let client_handle_arp ~fixed_arp ~(iface : client_link) request =
               Lwt.return_unit))
 
 (** Handle an IPv4 packet from a client ([cache] is that client's fragment
-    reassembly state). *)
-let client_handle_ipv4 cache ~(iface : client_link) ~router resolver packet =
+    reassembly state; [gso], the segment size of a GSO frame, which the
+    netback reports). *)
+let client_handle_ipv4 ?gso cache ~(iface : client_link) ~router resolver packet =
   let cache', r = Verify.of_ipv4_packet ~sender_offload:true !cache ~now:(Mirage_mtime.elapsed_ns ()) packet in
   cache := cache';
   match r with
@@ -388,7 +422,7 @@ let client_handle_ipv4 cache ~(iface : client_link) ~router resolver packet =
   | Ok (Some packet) ->
       let (`IPv4 (ip, _)) = packet in
       let src = ip.Ipv4_packet.src in
-      if Ipaddr.V4.compare src iface#other_ip = 0 then ipv4_from_client resolver router ~src:iface packet
+      if Ipaddr.V4.compare src iface#other_ip = 0 then ipv4_from_client ?gso resolver router ~src:iface packet
       else begin
         Log.msg (level_for "client spoofing") (fun f ->
             f "Incorrect source IP %a in IP packet from %a (dropping)" Ipaddr.V4.pp src Ipaddr.V4.pp
