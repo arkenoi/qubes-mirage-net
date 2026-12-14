@@ -173,6 +173,8 @@ let announce t ~tor = function
       let* () = signal t ("AP-" ^ t.config.name) in
       let* () = signal t "ST-100" in
       if tor then begin
+        (* an answer to a waiting request counts for [ap_interval] *)
+        if t.ap_wanted then t.last_ap <- Some (t.now ());
         t.ap_wanted <- false;
         tor_set_ap t
       end
@@ -313,7 +315,7 @@ let refresh t =
    [ap_interval] of the last one answered is dropped. *)
 let request_ap t =
   match t.config.tor with
-  | None -> Log.info (fun m -> m "liteqube.WifiRequestAP: no --net-name, so no liteqube.TorSetAP")
+  | None -> Log.info (fun m -> m "liteqube.WifiRequestAP: no Tor qube (no --net-name, or --tor-qube empty)")
   | Some _ ->
       let due =
         match t.last_ap with None -> true | Some l -> Int64.compare (Int64.sub (t.now ()) l) t.config.ap_interval >= 0

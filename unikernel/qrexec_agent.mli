@@ -47,7 +47,8 @@ val connect : domid:int -> unit -> t Lwt.t
 val listen :  t -> handler -> unit Lwt.t
 (** [listen t handler] is a thread that reads incoming requests from [t]
     and handles each one asynchronously with [handler]. The loop ends if
-    the client disconnects. *)
+    the client disconnects. qubes-mirage-net: or if a message over 64 KiB
+    arrives; a request from a domain other than dom0 is refused. *)
 
 val qrexec : ?timeout:unit Lwt.t -> t -> vm:string -> service:string -> client -> [`Ok | `Closed] Lwt.t
 (** [qrexec t ~vm ~service ~client] initiates a qrexec call to [vm]'s service

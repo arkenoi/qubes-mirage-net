@@ -348,7 +348,7 @@ let notify_unit () =
       (exactly (connected 3000 @ [ sw 10000 "AP-Ethernet"; sw 10000 "ST-100" ]))
   in
   let* () =
-    scenario "Tor asks (WifiRequestAP): once connected, at most every 10 s" ~until:30_000
+    scenario "Tor asks (WifiRequestAP): answered once connected, at most every 10 s" ~until:30_000
       [
         (1000, Notify.request_ap);
         (2000, fun n -> link true n; bound true n);
@@ -356,7 +356,7 @@ let notify_unit () =
         (8000, Notify.request_ap);
         (16_000, Notify.request_ap);
       ]
-      (exactly (connected 5000 @ [ tor 6000; tor 16000 ]))
+      (exactly (connected 5000 @ [ tor 16000 ]))
   in
   let refuse_tor_first =
     let first = ref true in

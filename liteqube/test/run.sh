@@ -59,7 +59,7 @@ renamed() {
 }
 # a rule in a policy file, whatever the spacing
 rule() { sed 's/  */ /g' "$SIM/policy.d/$1" 2>/dev/null | grep -qxF -- "$2"; }
-REDIRECT=30-lq-mirage-net-switched.policy
+SWITCHED=30-lq-mirage-net-switched.policy
 GOOD='link=1000 Mbps full duplex uplink=[192.168.1.5/24 gateway 192.168.1.1 dns [192.168.1.1]] mac=a8:a1:59:00:00:01'
 
 fresh healthy NOAGENT 'link=down uplink=[none] mac=x' "${GOOD}"
@@ -70,24 +70,32 @@ ok 'before "--set core-net autostart '"'False'"'" "--set core-net-u autostart '"
    "switch: core-net's autostart cleared before core-net-u's is set (never both)"
 ok 'assigned dom0:57_00.0 && ! saved' "switch: the I226-V assigned by its R4.2 id; no rollback list left"
 ok '! grep -qv "^/dev/null$" "$SIM/stdin"' "switch: qvm-run reads /dev/null, not the terminal"
-ok 'rule $REDIRECT "liteqube.WifiRequestAP * core-tor core-net allow target=core-net-u" && renamed $REDIRECT' \
-   "switch: core-tor's liteqube.WifiRequestAP goes to core-net-u (written as .new, renamed into place)"
+ok 'rule $SWITCHED "liteqube.WifiRequestAP * core-tor core-net deny notify=no" && [ "$(grep -vc "^#" "$SIM/policy.d/$SWITCHED")" = 1 ] &&
+    renamed $SWITCHED' \
+   "switch: core-tor's liteqube.WifiRequestAP to core-net refused without a popup, not sent to core-net-u (written as .new, renamed into place)"
 switch; r=$?
 ok '[ $r != 0 ] && on core-net-u && grep -q "running already" "$SIM/out"' "switch again: refused, nothing changed"
-mv "$SIM/policy.d/$REDIRECT" "$SIM/redirect.saved"
 bash "$S" status > "$SIM/out" 2>&1; r=$?
-ok '[ $r = 0 ] && grep -q "warning: core-net-u stands in for core-net, but .*$REDIRECT is missing" "$SIM/out"' \
-   "status while switched, the redirect missing: says so"
+ok '[ $r = 0 ] && ! grep -q warning "$SIM/out"' "status while switched, with the switched policy: no warning"
+mv "$SIM/policy.d/$SWITCHED" "$SIM/switched.saved"
+bash "$S" status > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && grep -q "warning: core-net-u stands in for core-net, but .*$SWITCHED is missing" "$SIM/out"' \
+   "status while switched, the switched policy missing: says so"
 bash "$S" check > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && grep -q "warning: core-net-u stands in for core-net" "$SIM/out"' \
-   "check while switched, the redirect missing: says so"
-mv "$SIM/redirect.saved" "$SIM/policy.d/$REDIRECT"
+   "check while switched, the switched policy missing: says so"
+echo False > "$SIM/prefs/core-net-u/autostart"
+bash "$S" status > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && grep -q "warning: core-net-u stands in for core-net" "$SIM/out"' \
+   "status, the switched policy missing, core-net-u running (no autostart) while core-net is not: says so"
+echo True > "$SIM/prefs/core-net-u/autostart"
+mv "$SIM/switched.saved" "$SIM/policy.d/$SWITCHED"
 bash "$S" rollback > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && on core-net && up core-net && ! up core-net-u && ! saved' "rollback: clients back on core-net"
-ok 'outbefore "+ sudo rm -f $SIM/policy.d/$REDIRECT" "+ qvm-prefs --quiet --set core-fw netvm"' \
-   "rollback: the redirect removed first, before any client is moved"
+ok 'outbefore "+ sudo rm -f $SIM/policy.d/$SWITCHED" "+ qvm-prefs --quiet --set core-fw netvm"' \
+   "rollback: the switched policy removed first, before any client is moved"
 ok 'autostart core-net True && autostart core-net-u False' "rollback: autostart back on core-net"
-ok '[ ! -e "$SIM/policy.d/$REDIRECT" ]' "rollback: liteqube.WifiRequestAP goes to core-net again"
+ok '[ ! -e "$SIM/policy.d/$SWITCHED" ]' "rollback: liteqube.WifiRequestAP goes to core-net again"
 rm -f "$SIM/status_n"; touch "$SIM/fail_assign"   # R4.2: attaching twice fails
 switch; r=$?
 ok '[ $r = 0 ] && on core-net-u && grep -q "assigned to core-net-u already" "$SIM/out"' \
@@ -121,7 +129,7 @@ fresh degraded 'FAILED: no uplink: igc: no supported Intel I225/I226 controller 
 switch; r=$?
 ok '[ $r = 1 ] && on core-net && up core-net && ! up core-net-u && autostart core-net True && autostart core-net-u False &&
     grep -q "rolling back" "$SIM/out"' "degraded unikernel: rolled back at once, autostart on core-net only"
-ok '[ ! -e "$SIM/policy.d/$REDIRECT" ]' "failed switch: no liteqube.WifiRequestAP redirect"
+ok '[ ! -e "$SIM/policy.d/$SWITCHED" ]' "failed switch: no switched policy"
 
 fresh nolink 'link=down uplink=[none] mac=x'
 LQ_MIRAGE_NET_WAIT=2 switch; r=$?
@@ -162,12 +170,22 @@ ok '[ $r != 0 ] && on core-net && up core-net && ! up core-net-u && grep -q "int
 ok 'autostart core-net True && autostart core-net-u False' "switch interrupted: autostart on core-net only"
 
 fresh intdone "${GOOD}"
-touch "$SIM/interrupt_on_done"   # Ctrl-C at switch's last step, once the redirect is written
+touch "$SIM/interrupt_on_done"   # Ctrl-C at switch's last step, once the switched policy is written
 switch; r=$?
 ok '[ $r != 0 ] && on core-net && up core-net && ! up core-net-u && grep -q "interrupted" "$SIM/out" &&
-    grep -q "^qrexec policy $SIM/policy.d/$REDIRECT:" "$SIM/out" && [ ! -e "$SIM/policy.d/$REDIRECT" ] &&
+    grep -q "^qrexec policy $SIM/policy.d/$SWITCHED:" "$SIM/out" && [ ! -e "$SIM/policy.d/$SWITCHED" ] &&
     autostart core-net True && ! autostart core-net-u True && ! saved' \
-   "switch interrupted after the redirect is written: rolled back, the redirect removed"
+   "switch interrupted after the switched policy is written: rolled back, the policy removed"
+
+# the terminal (or a "| tee") goes while switch writes its policy: the
+# writer ignores SIGPIPE, so the policy is still written and no temp file stays
+fresh pipe "${GOOD}"
+export TMPDIR="$SIM/tmp"; mkdir -p "$TMPDIR"
+echo y | setsid -w bash "$S" switch 2> "$SIM/err" | sed '/--set core-net-u autostart/q' > "$SIM/out"
+ok 'on core-net-u && rule $SWITCHED "liteqube.WifiRequestAP * core-tor core-net deny notify=no" &&
+    [ -z "$(ls -A "$TMPDIR")" ] && ! saved' \
+   "switch whose output pipe closes before its policy is written: switched, the policy written, no temp file left"
+unset TMPDIR
 
 fresh status "${GOOD}"
 bash "$S" status > "$SIM/out" 2>&1; r=$?
@@ -303,14 +321,21 @@ ok '[ $r = 0 ] && grep -q -- "--ipv4=192.168.1.10/24" "$SIM/prefs/core-net-u/ker
 LQ_MIRAGE_NET_KERNELOPTS='--logs=*:debug' bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && [ "$(cat "$SIM/prefs/core-net-u/kernelopts")" = "--logs=*:debug" ] && grep -q "skip-update" "$SIM/log"' \
    "install with LQ_MIRAGE_NET_KERNELOPTS=--logs=*:debug (no space: qvm-prefs needs --): replaced, install finished"
-echo "--logs=*:info --net-name=old --ipv4=192.168.1.10/24 --net-name other" > "$SIM/prefs/core-net-u/kernelopts"
+echo "--logs=*:info --net-name=old --ipv4=192.168.1.10/24 --net=x --net-name other" > "$SIM/prefs/core-net-u/kernelopts"
 LQ_MIRAGE_NET_NAME=eth0 bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && [ "$(cat "$SIM/prefs/core-net-u/kernelopts")" = "--logs=*:info --ipv4=192.168.1.10/24 --net-name=eth0" ] &&
     ! grep -q "no --net-name" "$SIM/out"' \
-   "install with LQ_MIRAGE_NET_NAME=eth0: --net-name=eth0 in place of the kernelopts' own"
+   "install with LQ_MIRAGE_NET_NAME=eth0: --net-name=eth0 in place of the kernelopts' own (--net=x, a prefix Cmdliner takes, included)"
+echo "--logs=*:info --net-n=eth0" > "$SIM/prefs/core-net-u/kernelopts"
+bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && [ "$(cat "$SIM/prefs/core-net-u/kernelopts")" = "--logs=*:info --net-n=eth0" ] && ! grep -q "no --net-name" "$SIM/out"' \
+   "install again, kernelopts with --net-n=eth0: kept, taken as a --net-name"
 LQ_MIRAGE_NET_NAME='my net' bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
-ok '[ $r != 0 ] && grep -q "LQ_MIRAGE_NET_NAME my net: 1 to 31" "$SIM/out" && grep -q -- "--net-name=eth0" "$SIM/prefs/core-net-u/kernelopts"' \
+ok '[ $r != 0 ] && grep -q "LQ_MIRAGE_NET_NAME my net: 1 to 31" "$SIM/out" && grep -q -- "--net-n=eth0" "$SIM/prefs/core-net-u/kernelopts"' \
    "install with LQ_MIRAGE_NET_NAME='my net': refused, nothing changed"
+LQ_MIRAGE_NET_NAME=$'eth0\033]0;owned\007\033[2J' bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
+ok '[ $r != 0 ] && grep -q "LQ_MIRAGE_NET_NAME eth0" "$SIM/out" && ! grep -q "$(printf "\033")" "$SIM/out"' \
+   "install with an LQ_MIRAGE_NET_NAME holding escape sequences (as a hostile core-tor could give): refused, none reach the terminal"
 LC_ALL=en_US.UTF-8 LQ_MIRAGE_NET_TOR=core-tér bash "$S" check > "$SIM/out" 2>&1; r=$?
 ok '[ $r != 0 ] && grep -q "not a qube name" "$SIM/out"' \
    "LQ_MIRAGE_NET_TOR=core-tér in an en_US.UTF-8 locale: not a qube name"
@@ -319,6 +344,10 @@ bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && [ -e "$SIM/vms/core-net-u" ] && [ "$(cat "$SIM/prefs/core-net-u/kernelopts")" = "--logs=*:info" ] && [ "$(cat "$SIM/prefs/core-net-u/virt_mode")" = hvm ] &&
     grep -q "no --net-name: core-net-u sends core-tor no liteqube.TorSetAP" "$SIM/out"' \
    "install with no core-net-u: created (HVM, default kernelopts; no --net-name, says so)"
+rm -f "$SIM/vms/core-net-u"; rm -rf "$SIM/prefs/core-net-u"
+LQ_MIRAGE_NET_NAME=eth0 bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && [ -e "$SIM/vms/core-net-u" ] && [ "$(cat "$SIM/prefs/core-net-u/kernelopts")" = "--logs=*:info --net-name=eth0" ]' \
+   "install with no core-net-u and LQ_MIRAGE_NET_NAME=eth0: created with --net-name=eth0"
 LQ_MIRAGE_NET_MAXFILE=4096 bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
 ok '[ $r != 0 ] && grep -qE "modules.img: (checksum does not match|could not copy)" "$SIM/out" && empty' \
    "install: a file over the size cap is refused, copies removed"

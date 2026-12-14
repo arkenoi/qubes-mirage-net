@@ -222,7 +222,10 @@ let start () =
   (match notify_config with
    | Some { Notify.tor = Some q; name; _ } ->
        Log.info (fun m -> m "notifications: to dom0, and liteqube.TorSetAP+%s to %s" name q)
-   | Some _ -> Log.info (fun m -> m "notifications: to dom0; no liteqube.TorSetAP (no --net-name)")
+   | Some _ ->
+       Log.info (fun m ->
+           m "notifications: to dom0; no liteqube.TorSetAP (%s)"
+             (if net_name () = None then "no --net-name" else "--tor-qube empty"))
    | None -> Log.info (fun m -> m "notifications: off"));
   let notifier ~link =
     Option.map (fun config -> Notify.create ~config ~send:(qrexec_call qrexec) ~link ~bound:false ()) notify_config

@@ -15,9 +15,9 @@
    waits for any more is closed; a message's length is checked before it
    is read (2.0.0 and 2.1.0 read whatever length the peer's header gives);
    a hello must be 4 bytes and, on a call's connection, come within 15 s,
-   and one that fails closes that vchan. Otherwise the agent side
-   (connect, listen, Flow, exec) is 2.0.0's. Each change is marked
-   "qubes-mirage-net". *)
+   and one that fails closes that vchan; exec takes calls from dom0 only.
+   Otherwise the agent side (connect, listen, Flow, exec) is 2.0.0's. Each
+   change is marked "qubes-mirage-net". *)
 
 open Lwt.Infix
 open Qubes (* qubes-mirage-net: outside the library *)
@@ -76,10 +76,11 @@ let rec send t ~version ~ty data =
         send t ~version ~ty data'
 
 (* qubes-mirage-net: the length is checked before anything is read for
-   it, as libqrexec does (a data chunk over MAX_DATA_CHUNK_V3, 65536, is an
-   error; the daemon takes control messages up to MAX_QREXEC_CMD_LEN,
-   65535); 2.0.0 read whatever length the header gave, into one string. A
-   longer message ends the stream, as if the peer had closed it. *)
+   it, as libqrexec does for V3 (a data chunk over MAX_DATA_CHUNK_V3, 65536,
+   is an error; for a V2 peer libqrexec allows 4096); the daemon takes
+   control messages up to MAX_QREXEC_CMD_LEN, 65535. 2.0.0 read whatever
+   length the header gave, into one string. A longer message ends the
+   stream, as if the peer had closed it. *)
 let max_msg_len = 65536
 
 let recv t =
@@ -198,9 +199,11 @@ module Client_flow = struct
     | `Ok (`Data_exit_code, data) ->
       Lwt.return (`Exit_code (Formats.Qrexec.get_exit_status_return_code data))
     | `Ok (ty, _) ->
+      (* qubes-mirage-net: no disconnect here (2.0.0's): its caller closes
+         the flow, and a close started here could be cancelled with the
+         read, which would leave the vchan's grant unreleased *)
       Log.err Formats.Qrexec.(fun f -> f "unexpected message of type %ld (%s) received; \
-                                          closing connection" (int_of_type ty) (string_of_type ty));
-      QV.disconnect t.dstream >>= fun () ->
+                                          ending the call" (int_of_type ty) (string_of_type ty));
       Lwt.return `Eof
     | `Eof -> Lwt.return `Eof
 
@@ -337,6 +340,15 @@ let exec t ~ty ~handler msg =
     Log.debug (fun f -> f "Execute %S" cmdline);
     Lwt.finalize
       (fun () ->
+        (* qubes-mirage-net: calls from dom0 only. For a call from another
+           qube this side is the vchan client, of rings that qube sizes (up
+           to 2 MiB each, mapped from the pool netback maps client frames
+           with) and with no time limit; 2.0.0 took a call from anyone the
+           policy allowed. Refused without connecting. *)
+        if domid <> 0 then begin
+          Log.warn (fun f -> f "qrexec call from domain %d refused: only dom0 may call this qube (%S)" domid cmdline);
+          Lwt.return_unit
+        end else
         with_flow ~ty ~domid ~port (fun flow ->
           parse_cmdline cmdline >>= fun (user, cmd) ->
           handler ~user cmd flow >>= fun return_code ->
@@ -399,15 +411,16 @@ let start_connection t params = (* qubes-mirage-net: t, for its control channel 
           Log.debug (fun f -> f "request_id %S without client" request_id);
           (* qubes-mirage-net: the call timed out; let the service end *)
           QV.disconnect remote)
-      (fun ex -> (* qubes-mirage-net *)
+      (fun ex -> (* qubes-mirage-net: the call fails first: the close waits
+                    until the peer has unmapped the page *)
         Log.warn (fun f -> f "qrexec connection to domain %lu, port %s: %s"
                      domid (Vchan.Port.to_string port) (Printexc.to_string ex));
-        QV.disconnect remote >>= fun () ->
-        match Hashtbl.find_opt clients request_id with
-        | Some client ->
-          Hashtbl.remove clients request_id;
-          client (`Error (Printexc.to_string ex))
-        | None -> Lwt.return_unit))
+        (match Hashtbl.find_opt clients request_id with
+         | Some client ->
+           Hashtbl.remove clients request_id;
+           client (`Error (Printexc.to_string ex))
+         | None -> Lwt.return_unit) >>= fun () ->
+        QV.disconnect remote))
       (fun () ->
         send t.t ~version:t.version ~ty:`Connection_terminated
           (String.sub params 0 sizeof_exec_params) >|= function
