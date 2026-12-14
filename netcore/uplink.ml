@@ -262,7 +262,7 @@ let listen t ~ipv4 =
 
 (* Address from DHCP, kept up to date: [on_change] runs after every change
    of address, prefix, gateway or resolvers. *)
-let dhcp t ~on_change =
+let dhcp ?on_bound t ~on_change =
   let* lease = Igc.Dhcp.acquire t.dhcp in
   let* () = set_addr t (addr_of_lease lease) in
   let* () = on_change () in
@@ -276,7 +276,7 @@ let dhcp t ~on_change =
           Igc.Dhcp.watch_link t.dhcp ~is_up:(fun () -> Option.is_some (N.link t.nic))));
   Lwt.async (fun () ->
       logged "DHCP lease maintenance" (fun () ->
-          Igc.Dhcp.maintain t.dhcp ~on_change:(fun l ->
+          Igc.Dhcp.maintain ?on_bound t.dhcp ~on_change:(fun l ->
               let* () = set_addr t (addr_of_lease l) in
               on_change ())));
   Lwt.return_unit

@@ -1,5 +1,6 @@
 #!/bin/bash
-# Fake Qubes dom0 tools (qvm-*, qubes-prefs, lspci, sudo, xl, sleep) for
+# Fake Qubes dom0 tools (qvm-*, qubes-prefs, lspci, sudo, xl, sleep,
+# qubes-policy-lint: fails while fail_lint exists) for
 # liteqube/test/run.sh: linked under each tool's name, state in $SIM. Just
 # enough of each to exercise lq-mirage-net.sh; flags files in $SIM make
 # steps fail (fail_start_VM, fail_attach_VM, fail_netvm_VM, fail_assign;
@@ -145,6 +146,10 @@ lspci)
     0000:00:1c.4|00:1c.4) echo "00:1c.4 0604: 8086:7a38 (rev 11)" ;;
   esac ;;
 sudo) "$@" ;;
+qubes-policy-lint)
+  [ "$*" = - ] || { echo "fake lint: want the policy on stdin" >&2; exit 2; }
+  cat > "$SIM/linted"
+  [ ! -e "$SIM/fail_lint" ] || { echo "fake lint: refused" >&2; exit 1; } ;;
 xl) echo "virt_caps : pv hvm hvm_directio pv_directio hap iommu_hap_pt_share" ;;
 sleep)
   if [ -e "$SIM/crash_on_sleep" ]; then rm -f "$SIM/running/$(cat "$SIM/crash_on_sleep")" "$SIM/crash_on_sleep"; fi

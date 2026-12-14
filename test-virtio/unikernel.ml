@@ -12,6 +12,12 @@
            = the virtio-net device, wired to rawpeer.py playing a client
            qube (--uplink=hostile adds a second client, see [sink_client]).
 
+   notify  ../netcore/notify.ml against a fake clock (no network): boot,
+           flaps, rate limit, refusals, slow and hung calls.
+
+   Raw mode also runs the connection notifier, as the Xen unikernel wires
+   it, with the console for qrexec: "NOTIFY <vm> <service>" lines.
+
    --rx-test=split|jumbo selects the driver's test RX layouts. Lines
    starting with "TEST" are what the scripts look for.
 
@@ -28,7 +34,7 @@ let src = Logs.Src.create "igc-test" ~doc:"igc driver test"
 module Log = (val Logs.src_log src : Logs.LOG)
 
 let mode =
-  let doc = Arg.info ~doc:"slirp, raw or router" [ "mode" ] in
+  let doc = Arg.info ~doc:"slirp, raw, router or notify" [ "mode" ] in
   Mirage_runtime.register_arg Arg.(value & opt string "slirp" doc)
 
 let rx_test =
@@ -193,9 +199,202 @@ let tcp_echo flow =
   in
   loop ()
 
-(* The plain stack used by the slirp and raw modes. *)
-let plain_stack () =
+(* ---- connection notifications (../netcore/notify.ml) ---- *)
+
+module Notify = Netcore.Notify
+
+(* The console as qrexec: each call a "NOTIFY <vm> <service>" line. *)
+let console_send ~vm ~service =
+  Log.info (fun m -> m "NOTIFY %s %s" vm service);
+  Lwt.return `Ok
+
+(* A clock that moves only when told to, waking sleepers in order. *)
+module Clock = struct
+  let t = ref 0L
+  let seq = ref 0
+  let waiters = ref []
+
+  let sleep d =
+    let p, u = Lwt.wait () in
+    incr seq;
+    waiters := (Int64.add !t d, !seq, u) :: !waiters;
+    p
+
+  let now () = !t
+
+  let reset () =
+    t := 0L;
+    waiters := []
+
+  let settle () =
+    let rec go n =
+      if n = 0 then Lwt.return_unit
+      else
+        let* () = Lwt.pause () in
+        go (n - 1)
+    in
+    go 5
+
+  let rec run_to until =
+    let* () = settle () in
+    let due = List.filter (fun (d, _, _) -> Int64.compare d until <= 0) !waiters in
+    match List.sort (fun (d1, s1, _) (d2, s2, _) -> compare (d1, s1) (d2, s2)) due with
+    | [] ->
+        t := until;
+        settle ()
+    | (d, s, u) :: _ ->
+        waiters := List.filter (fun (_, s', _) -> s' <> s) !waiters;
+        if Int64.compare d !t > 0 then t := d;
+        Lwt.wakeup u ();
+        run_to until
+end
+
+let ms n = Int64.mul (Int64.of_int n) 1_000_000L
+
+(* --mode=notify. Each scenario: a notifier made at time 0 (default
+   config: 3 s debounce, 15 s boot grace, 4 tokens and one per 15 s, 10 s
+   between WifiRequestAP answers, 20 s call timeout), events at given
+   milliseconds, and the calls it made, as "ms vm service". *)
+let notify_unit () =
+  let failures = ref 0 in
+  let scenario name ?(send = fun ~vm:_ ~service:_ -> Lwt.return `Ok) ?(link = false) ?(bound = false) ~until events
+      verdict =
+    Clock.reset ();
+    let calls = ref [] in
+    let send ~vm ~service =
+      calls := Fmt.str "%Ld %s %s" (Int64.div !Clock.t 1_000_000L) vm service :: !calls;
+      send ~vm ~service
+    in
+    let n = Notify.create ~sleep:Clock.sleep ~now:Clock.now ~send ~link ~bound () in
+    let rec go = function
+      | [] -> Clock.run_to (ms until)
+      | (at, f) :: rest ->
+          let* () = Clock.run_to (ms at) in
+          f n;
+          go rest
+    in
+    let* () = go events in
+    let got = List.rev !calls in
+    let ok, why = verdict got in
+    if ok then Log.info (fun m -> m "TEST notify ok %s" name)
+    else begin
+      incr failures;
+      Log.err (fun m -> m "TEST notify FAIL %s: %s; got [%s]" name why (String.concat "; " got))
+    end;
+    Lwt.return_unit
+  in
+  let exactly want got = (got = want, "want [" ^ String.concat "; " want ^ "]") in
+  let sw t code = Fmt.str "%d dom0 liteqube.SignalWifi+%s" t code in
+  let tor t = Fmt.str "%d core-tor liteqube.TorSetAP+Ethernet" t in
+  let connected t = [ sw t "AP-Ethernet"; sw t "ST-100"; tor t ] in
+  let disconnected t = [ sw t "ST-0"; sw t "AP-" ] in
+  let link b n = Notify.set_link n b and bound b n = Notify.set_bound n b in
+  let toggles ~from ~every ~count =
+    List.init count (fun i -> (from + (i * every), link (i mod 2 = 1)))
+  in
+  let* () =
+    scenario "boot: one announcement, 3 s after the lease" ~until:60_000
+      [ (1000, link true); (2000, bound true) ]
+      (exactly (connected 5000))
+  in
+  let* () = scenario "boot without a link: disconnected after the 15 s grace" ~until:60_000 [] (exactly (disconnected 15000)) in
+  let* () =
+    scenario "boot with a link but no lease: connecting at 15 s, then connected" ~until:60_000
+      [ (1000, link true); (30_000, bound true) ]
+      (exactly ([ sw 15000 "ST-30" ] @ connected 33000))
+  in
+  let* () =
+    scenario "a 1 s link flap sends nothing" ~link:true ~bound:true ~until:60_000
+      [ (10_000, link false); (11_000, link true) ]
+      (exactly (connected 3000))
+  in
+  let* () =
+    scenario "link down 10 s: disconnected, then connected again" ~link:true ~bound:true ~until:60_000
+      [ (10_000, link false); (20_000, link true) ]
+      (exactly (connected 3000 @ disconnected 13000 @ connected 23000))
+  in
+  let* () =
+    scenario "link flapping every second for a minute sends nothing" ~link:true ~bound:true ~until:100_000
+      (toggles ~from:10_000 ~every:1000 ~count:60)
+      (exactly (connected 3000))
+  in
+  let* () =
+    scenario "link changing every 4 s for 2 minutes: rate limited, ends connected" ~link:true ~bound:true
+      ~until:200_000
+      (toggles ~from:10_000 ~every:4000 ~count:30)
+      (fun got ->
+        (* 45 s of credit left after the boot announcement, 15 s a state:
+           at most (45 + 137) / 15 = 12 more by the end, at 140 s *)
+        let ends suffix c = String.ends_with ~suffix c in
+        let n = List.length (List.filter (fun c -> ends "+ST-0" c || ends "+ST-100" c) got) - 1 in
+        let last_connected = match List.rev got with c :: _ -> ends "liteqube.TorSetAP+Ethernet" c | [] -> false in
+        ( n >= 4 && n <= 12 && last_connected,
+          Fmt.str "%d states sent for the 30 changes, want 4 to 12, the last one connected" n ))
+  in
+  let refuse_signal ~vm:_ ~service =
+    Lwt.return (if String.starts_with ~prefix:"liteqube.SignalWifi" service then `Denied else `Ok)
+  in
+  let* () =
+    scenario "refused SignalWifi: not called again, TorSetAP still is" ~send:refuse_signal ~link:true ~bound:true
+      ~until:60_000
+      [ (10_000, link false); (20_000, link true) ]
+      (exactly [ sw 3000 "AP-Ethernet"; tor 3000; tor 23000 ])
+  in
+  let* () =
+    scenario "dom0 asks again (WifiMonitor): the state without TorSetAP" ~link:true ~bound:true ~until:30_000
+      [ (10_000, Notify.refresh) ]
+      (exactly (connected 3000 @ [ sw 10000 "AP-Ethernet"; sw 10000 "ST-100" ]))
+  in
+  let* () =
+    scenario "Tor asks (WifiRequestAP): once connected, at most every 10 s" ~until:30_000
+      [
+        (1000, Notify.request_ap);
+        (2000, fun n -> link true n; bound true n);
+        (6000, Notify.request_ap);
+        (8000, Notify.request_ap);
+        (16_000, Notify.request_ap);
+      ]
+      (exactly (connected 5000 @ [ tor 6000; tor 16000 ]))
+  in
+  let* () =
+    scenario "uplink failure: disconnected, and the reason" ~until:60_000
+      [ (0, fun n -> Notify.failed n "no uplink: igc: no I225/I226 (PCI 8086:15f3?)") ]
+      (exactly
+         (disconnected 0 @ [ "0 dom0 liteqube.Error+Ethernet_failed_no_uplink_igc_no_I225_I226_PCI_8086_15f3_" ]))
+  in
+  let hang_first =
+    let first = ref true in
+    fun ~vm:_ ~service:_ ->
+      if !first then begin
+        first := false;
+        fst (Lwt.wait ())
+      end
+      else Lwt.return `Ok
+  in
+  let* () =
+    scenario "a call that hangs times out at 20 s, the rest still goes out" ~send:hang_first ~link:true
+      ~bound:true ~until:60_000
+      [ (10_000, link false) ]
+      (exactly [ sw 3000 "AP-Ethernet"; sw 23000 "ST-100"; tor 23000; sw 23000 "ST-0"; sw 23000 "AP-" ])
+  in
+  let slow ~vm:_ ~service:_ =
+    let* () = Clock.sleep (ms 5000) in
+    Lwt.return `Ok
+  in
+  let* () =
+    scenario "a change during slow calls goes out after them, in order" ~send:slow ~link:true ~bound:true
+      ~until:60_000
+      [ (4000, link false) ]
+      (exactly [ sw 3000 "AP-Ethernet"; sw 8000 "ST-100"; tor 13000; sw 18000 "ST-0"; sw 23000 "AP-" ])
+  in
+  Log.info (fun m -> m "TEST notify-done failures=%d" !failures);
+  fst (Lwt.wait ())
+
+(* The plain stack used by the slirp and raw modes; [on_nic] sees the NIC
+   before its receive loop starts. *)
+let plain_stack ?(on_nic = ignore) () =
   let* nic = N.connect ~qemu_igb:true ?rx_test:(rx_test_mode ()) () in
+  on_nic nic;
   let* eth = E.connect nic in
   let* arp = A.connect eth in
   let stack = ref None in
@@ -258,7 +457,17 @@ let slirp () =
 (* ---- raw mode ---- *)
 
 let raw () =
-  let* nic, dhcp, lease, udp, tcp = plain_stack () in
+  (* the notifier as ../unikernel wires it, before the receive loop; with
+     room for 50 states back to back: the flaps the suite makes would use up
+     the default 4 tokens, and the rate limit is tested in --mode=notify *)
+  let notifier = ref None in
+  let on_nic nic =
+    let config = { Notify.default_config with burst = 50 } in
+    let n = Notify.create ~config ~send:console_send ~link:(Option.is_some (N.link nic)) ~bound:false () in
+    N.on_link_change nic (fun l -> Notify.set_link n (Option.is_some l));
+    notifier := Some n
+  in
+  let* nic, dhcp, lease, udp, tcp = plain_stack ~on_nic () in
   let* () = write_validation nic in
   U.listen udp ~port:7 (fun ~src ~dst:_ ~src_port buf ->
       let* r = U.write ~src_port:7 ~dst:src ~dst_port:src_port udp buf in
@@ -266,7 +475,7 @@ let raw () =
       Lwt.return_unit);
   T.listen tcp ~port:7 tcp_echo;
   Lwt.async (fun () ->
-      Igc.Dhcp.maintain dhcp ~on_change:(fun l ->
+      Igc.Dhcp.maintain ?on_bound:(Option.map Notify.set_bound !notifier) dhcp ~on_change:(fun l ->
           Log.info (fun m -> m "TEST dhcp-changed %a" Igc.Dhcp.pp_lease l);
           Lwt.return_unit));
   Lwt.async (fun () -> Igc.Dhcp.watch_link dhcp ~is_up:(fun () -> Option.is_some (N.link nic)));
@@ -398,5 +607,6 @@ module Main (Client : Mirage_net.S) = struct
     | "slirp" -> slirp ()
     | "raw" -> raw ()
     | "router" -> router client_net
+    | "notify" -> notify_unit ()
     | m -> failwith ("unknown --mode " ^ m)
 end

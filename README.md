@@ -16,8 +16,8 @@ separate AI reviewers, not by an outside auditor (see
 | dir | what | origin |
 |---|---|---|
 | `igc/` | polling driver for I225/I226, a `Mirage_net.S`; DHCP client (charrua) | `nic.ml`, `regs.ml` transcribed from FreeBSD `sys/dev/igc` (BSD-3 and BSD-2); the rest new |
-| `netcore/` | the router: client links ↔ uplink, NAT, Qubes firewall rules, checksum checks, DNS for the virtual resolvers | from qubes-mirage-firewall 0.9.5 (BSD-2), except `uplink.ml` (new) and `verify.ml` (new, one function adapted from mirage-nat, ISC) |
-| `unikernel/` | the Xen unikernel: QubesDB, qrexec, netback clients, igc uplink | glue from qubes-mirage-firewall 0.9.5 (BSD-2) |
+| `netcore/` | the router: client links ↔ uplink, NAT, Qubes firewall rules, checksum checks, DNS for the virtual resolvers; connection notifications | from qubes-mirage-firewall 0.9.5 (BSD-2), except `uplink.ml` and `notify.ml` (new) and `verify.ml` (new, one function adapted from mirage-nat, ISC) |
+| `unikernel/` | the Xen unikernel: QubesDB, qrexec, netback clients, igc uplink | glue from qubes-mirage-firewall 0.9.5 (BSD-2); `qrexec_agent.ml` is mirage-qubes 2.0.0's qrexec agent (BSD-2), its calls fixed |
 | `hvmboot/` | boot shim: lets an HVM qube boot the solo5-xen image | new |
 | `liteqube/lq-mirage-net.sh` | dom0: install, switch, status, logs, rollback | new |
 | `test-virtio/`, `scripts/` | QEMU test harness (solo5 virtio target, QEMU's emulated 82576 "igb") | new, except router mode's client link in `test-virtio/unikernel.ml` (from `unikernel/clients.ml`, BSD-2) |
@@ -149,6 +149,20 @@ Running `install` again, with a new build, updates core-net-u's kernel,
 memory and vcpus but keeps its kernelopts and autostart;
 `LQ_MIRAGE_NET_KERNELOPTS=...` (not empty) sets kernelopts.
 
+`install` also writes the qrexec policy for core-net-u's connection
+notifications (see [What it does](#what-it-does)),
+`/etc/qubes/policy.d/30-lq-mirage-net.policy`. It shows the file first,
+checks it with `qubes-policy-lint` (R4.2 and R4.3 have it), and renames it
+into place, since a policy file that does not parse makes dom0 deny every
+qrexec call. The rules: `liteqube.SignalWifi`
+and `liteqube.Error` to dom0; `liteqube.TorSetAP` to core-tor
+(`LQ_MIRAGE_NET_TOR`; it must match `--tor-qube`), without starting it;
+`TorSetAP` to any other qube denied without a popup. While switched,
+`30-lq-mirage-net-switched.policy` sends core-tor's
+`liteqube.WifiRequestAP`, which names core-net, to core-net-u: otherwise
+core-tor's boot would try to start core-net, which cannot have the NIC
+while core-net-u runs. `rollback` removes that file first.
+
 ### Where it can fail, in boot order
 
 1. **Stubdomain doesn't pass the kernel** (empty kernelopts, or modules.img
@@ -163,8 +177,8 @@ memory and vcpus but keeps its kernelopts and autostart;
    event channels, grant tables, XenStore in an HVM (not PVH) guest.
 4. **Kernel options**: an unknown option, or a non-number for
    `--nat-table-size`, stops the unikernel at once, before it can report
-   anything to `status`; `logs` shows why. A bad `--ipv4` value does reach
-   the degraded mode below.
+   anything to `status`; `logs` shows why. A bad `--ipv4`, `--net-name` or
+   `--tor-qube` value does reach the degraded mode below.
 5. **Driver**: `PCI ...` lines, `using ...: I226-V`, `BAR0 at ...`,
    `BAR0 mapping: solo5-xen identity map`, `PHY id ...`, `MAC ...`,
    `link up, 2500 Mb/s full-duplex`, then the DHCP lease. A BAR above 4 GB
@@ -178,7 +192,8 @@ Kernel options (`qvm-prefs core-net-u kernelopts -- '...'`, kept
 non-empty; the `--` lets qvm-prefs take a value that starts with `--`):
 `--logs=*:info` (default), `--logs=*:debug`, `--ipv4=192.168.1.10/24
 --ipv4-gw=192.168.1.1 --ipv4-dns=192.168.1.1` instead of DHCP,
-`--nat-table-size=N`.
+`--nat-table-size=N`, `--net-name=NAME` (default `Ethernet`),
+`--tor-qube=QUBE` (default `core-tor`; empty: none), `--notify=false`.
 
 ## What it does
 
@@ -240,10 +255,43 @@ non-empty; the `--` lets qvm-prefs take a value that starts with `--`):
 - **Not done**: IPv6 (not routed, as in the firewall), WiFi, jumbo frames,
   offloads, MSI/interrupts (polled: back-to-back under load, every 1 ms when
   idle), Wake-on-LAN, EEE tuning.
-- qrexec: `qubes.WaitForSession`, `qubes.SetDateTime` (ignored), and
+- **Notifications**, as liteqube's core-net sends them with NetworkManager
+  (its wired variant sends only `liteqube.TorSetAP+<interface>` at ifup).
+  To dom0's `liteqube.SignalWifi`: `ST-0` and `AP-` once the link has been
+  down 3 s (liteqube's dom0 handler, written for WiFi, shows "WiFi
+  Disconnected"); `ST-30` while there is a link but no lease ("WiFi
+  Connecting"); `AP-Ethernet` and `ST-100` once a lease or the static
+  address is held ("Connected to Ethernet"). Then `liteqube.TorSetAP+Ethernet`
+  to core-tor, which keeps Tor's guards per network name. They come from
+  the driver's link-change hook and the DHCP client's lease hook. A state
+  is sent once it has held 3 s, so a glitch, or a lease confirmed at once
+  after the link comes back, sends nothing. In the first 15 s only
+  "connected" is sent, so a normal boot gives one popup. At most 4 states
+  go back to back, then one per 15 s, the latest winning, so a flapping
+  cable or a hostile DHCP server cannot flood dom0 with calls and popups.
+  A call the policy refuses is not made again (dom0 shows a popup for every
+  refusal). If the uplink cannot be brought up, `liteqube.Error` carries
+  the reason. `liteqube.WifiMonitor` (from dom0) sends the state again;
+  `liteqube.WifiRequestAP` (core-tor, at its boot) gets `TorSetAP` once
+  connected. `--net-name` sets the name: core-tor keeps separate guards per
+  name, so to keep core-net's across `switch` and `rollback`, give the name
+  core-net uses (liteqube's wired core-net: its interface, such as `eth0`).
+  `--notify=false` turns them off. The calls go through a copy of
+  mirage-qubes' qrexec agent (`unikernel/qrexec_agent.ml`): mirage-qubes
+  2.0.0 cannot make one (its request id fails its own length check, its V3
+  trigger carries no service name, and its connect handler cuts the request
+  id out of range); 2.1.0 fixes these but speaks only qrexec V4 (Qubes
+  4.3), while the copy speaks V3 (Qubes 4.2; 4.3 still accepts it). Neither
+  tells dom0 when a call is over (`MSG_CONNECTION_TERMINATED`), so each
+  call would keep one of dom0's vchan ports for that qube for good; the
+  copy does. **Never run on Qubes**: tested against a fake clock, and with
+  the console standing in for qrexec.
+- qrexec: `qubes.WaitForSession`, `qubes.SetDateTime` (ignored),
+  `liteqube.WifiMonitor` and `liteqube.WifiRequestAP` (above), and
   `liteqube.NetStatus` (one line: link, address, counters including
   `rx_busy_drops`, `arp_drops`, `link_down_drops`, `async_errors`, free
-  memory; or `FAILED: why`).
+  memory, and the notifications: last state sent, calls, failures, refused
+  services; or `FAILED: why`). A service name may come with a `+argument`.
 
 ## Tests (QEMU, `scripts/test-all.sh`)
 
@@ -285,6 +333,11 @@ non-empty; the `--` lets qvm-prefs take a value that starts with `--`):
     confirmed when that wait ends. A NAK, then a lost DISCOVER: DISCOVER
     again when the renewal's 10 s wait ends, not half the remaining lease
     later.
+  - Notifications, wired as in the Xen unikernel with the console standing
+    in for qrexec: connected once at boot and nothing before; disconnected
+    once the link has been down 3 s; connected again once the lease is
+    confirmed; connecting while the confirmation goes unanswered, then
+    connected; no call but the six core-net makes.
 - **router** (`test-peer.sh router`): the igb on QEMU's user network as the
   uplink, a virtio-net wired to `rawpeer.py` as a client qube. Checks:
   - Gateway ARP.
@@ -312,6 +365,13 @@ non-empty; the `--` lets qvm-prefs take a value that starts with `--`):
     64 that wait (at most 424 frames from the sweep until 10 s after it;
     385 here).
   - 2000 random frames from the client.
+- **notify** (`test-notify.sh`): `netcore/notify.ml` against a fake clock,
+  13 scenarios: boot with and without a link or a lease; a 1 s flap and 10 s
+  down; a minute of 1 s flaps (nothing sent); 2 minutes of 4 s changes
+  (rate limited, ends connected); a refused service; `WifiMonitor` and
+  `WifiRequestAP`; an uplink failure's message; a call that hangs (timed
+  out at 20 s) and slow calls (order kept). Against a notifier without its
+  debounce and rate limit, 11 of the 13 fail.
 - **router-hostile** (`test-peer.sh router-hostile`): a second client
   (10.137.0.51, logging whatever reaches it) and a lease whose gateway and
   resolver are that client's address. Neither the first client's packet to
@@ -321,16 +381,16 @@ non-empty; the `--` lets qvm-prefs take a value that starts with `--`):
   and failed there: the isolation checks (the router before the audit), the
   DHCP renewal-flap check, and the dom0 script's checks for `status`, a
   crash or Ctrl-C during `switch`, re-running `install`, and escape
-  sequences. After the third review round, 25 of the dom0 script's 47
-  checks fail against the script before it (R4.3 ids, `--` for kernelopts,
-  the rollback list, signals, autostart, `qvm-run`'s input, `qvm-pci`
-  failing). With that round's changes undone in the test
+  sequences. In the third review round's commit, 25 of the dom0 script's
+  47 checks then failed against the script before it (R4.3 ids, `--` for
+  kernelopts, the rollback list, signals, autostart, `qvm-run`'s input,
+  `qvm-pci` failing); with that round's changes undone in its test
   unikernel (no log limiter, the NAK taken as no answer, every hop looked
   up, both spoofing checks and the port-53-only rule off), the raw (2 KB
-  buffers) and router suites fail exactly the five checks about them (597
-  ARP messages logged, DISCOVER 20 s after the NAK, 1201 frames sent during
-  the sweep, the spoofed datagram delivered, port 5353 translated) and pass
-  the other 53.
+  buffers) and router suites failed exactly the five checks about them
+  (597 ARP messages logged, DISCOVER 20 s after the NAK, 1201 frames sent
+  during the sweep, the spoofed datagram delivered, port 5353 translated)
+  and passed the other 53.
 - **dom0 script** (`liteqube/test/run.sh`): `lq-mirage-net.sh` against fake
   `qvm-*` tools. Like the real ones, the fake `qvm-run` starts a halted
   qube, `qvm-prefs` refuses a value that starts with `--` unless `--` came
@@ -357,9 +417,13 @@ non-empty; the `--` lets qvm-prefs take a value that starts with `--`):
   a damaged or oversized file refused, the temporary copies removed however
   it ends, the qube created if missing, and a second `install` keeping
   kernelopts and autostart, or setting kernelopts given (with no space,
-  like `--logs=*:debug`). What the fakes cannot show: how qubesd, qrexec
-  and PCI passthrough behave, and the real tools beyond their argument
-  parsing and list formats (as read in qubesadmin 4.2.18 and 4.3.35).
+  like `--logs=*:debug`). The notification policy `install` writes (also
+  without core-tor, and the old one kept when `qubes-policy-lint` refuses
+  the new one); the `WifiRequestAP` redirect `switch` writes and `rollback`
+  removes, absent after a failed switch. What the fakes cannot show: how
+  qubesd, qrexec and PCI passthrough behave, and the real tools beyond their
+  argument parsing and list formats (as read in qubesadmin 4.2.18 and
+  4.3.35).
 - **hvmboot** (`hvmboot/test/run.sh`): a probe payload checks the multiboot
   magic, the command line, that both PICs and the I/O APIC entries are
   masked when it starts (the I/O APIC's are masked after reset already, so
@@ -524,6 +588,9 @@ key; suspend (S3) is untested.
   Each file's header says which.
 - `netcore/verify.ml`'s `of_ipv4_packet`: adapted from mirage-nat 3.0.2,
   ISC (`LICENSE.mirage-nat.md`).
+- `unikernel/qrexec_agent.ml`, `.mli`: mirage-qubes 2.0.0's
+  `lib/rExec.ml`, `.mli`, BSD-2-Clause (`LICENSE.mirage-qubes.md`), with
+  the changes marked; three of them as mirage-qubes 2.1.0 makes them.
 - Everything else is new and has no licence chosen yet.
 - Linux's igc driver and QEMU's igb model (GPL) were read as references
   only. No code was copied from them.

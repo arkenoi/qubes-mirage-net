@@ -269,6 +269,34 @@ def tail(path, pattern, timeout):
         time.sleep(0.2)
     return None
 
+CONNECTED = ["dom0 liteqube.SignalWifi+AP-Ethernet", "dom0 liteqube.SignalWifi+ST-100",
+             "core-tor liteqube.TorSetAP+Ethernet"]
+DISCONNECTED = ["dom0 liteqube.SignalWifi+ST-0", "dom0 liteqube.SignalWifi+AP-"]
+CONNECTING = ["dom0 liteqube.SignalWifi+ST-30"]
+
+def notify_lines(path):
+    """The connection notifier's calls ("NOTIFY vm service" lines), in order."""
+    out = []
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                m = re.search(r"NOTIFY (\S+) (\S+)", line)
+                if m:
+                    out.append(m.group(1) + " " + m.group(2))
+    except FileNotFoundError:
+        pass
+    return out
+
+def wait_notify(path, start, want, timeout):
+    """The calls after the first [start], once they begin with [want] (or at
+    [timeout]), and the seconds that took."""
+    t0 = time.time()
+    while True:
+        got = notify_lines(path)[start:]
+        if got[:len(want)] == want or time.time() - t0 > timeout:
+            return got, time.time() - t0
+        time.sleep(0.2)
+
 def hmp(sock_path, cmd):
     """One QEMU human-monitor command over its unix socket."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -407,6 +435,9 @@ def raw_suite(a):
     m = tail(a.console, r"TEST raw-ready", 300)
     if not check(m is not None, "guest up (DHCP lease from the peer)"):
         return
+    got, _ = wait_notify(a.console, 0, CONNECTED, 10)
+    check(got[:3] == CONNECTED, "notified at boot: connected, once (AP-Ethernet, ST-100, TorSetAP), nothing before",
+          "; ".join(got[:4]))
     gmac = w.guest_mac
     info("guest MAC", gmac)
     rx_test = a.rx_test
@@ -704,20 +735,51 @@ def raw_suite(a):
               "link back during an unanswered renewal: lease confirmed when its wait ends",
               "next REQUEST %s s after the ignored one" % ("%.1f" % (t_next - t_ign) if t_ign and t_next else "never"))
 
+        # -- notifications from the driver's link hook and DHCP's bound hook
+        #    (3 s debounce; the guest's notifier has 50 tokens, so the rate
+        #    limit, tested in the notify suite, does not come into it)
+        info("notifications so far", "; ".join(notify_lines(a.console)))
+        n2 = len(notify_lines(a.console))
+        hmp(a.monitor, "set_link peer off")
+        got, dt = wait_notify(a.console, n2, DISCONNECTED, 25)
+        check(got[:2] == DISCONNECTED, "link down 3 s and more: notified disconnected (ST-0, AP-)",
+              "%.1f s; %s" % (dt, "; ".join(got[:3])))
+        n3 = len(notify_lines(a.console))
+        hmp(a.monitor, "set_link peer on")
+        got, dt = wait_notify(a.console, n3, CONNECTED, 30)
+        check(got[:3] == CONNECTED, "link back, lease confirmed: notified connected",
+              "%.1f s; %s" % (dt, "; ".join(got[:4])))
+        n4 = len(notify_lines(a.console))
+        hmp(a.monitor, "set_link peer off")
+        wait_notify(a.console, n4, DISCONNECTED, 25)
+        n5 = len(notify_lines(a.console))
+        dhcp.ignore = 1  # the confirming REQUEST: no answer, so no lease for 10 s
+        hmp(a.monitor, "set_link peer on")
+        got, dt = wait_notify(a.console, n5, CONNECTING, 25)
+        check(got[:1] == CONNECTING, "link back, lease not confirmed yet: notified connecting (ST-30)",
+              "%.1f s; %s" % (dt, "; ".join(got[:2])))
+        got, dt = wait_notify(a.console, n5, CONNECTING + CONNECTED, 45)
+        check(got[:4] == CONNECTING + CONNECTED, "then the lease: notified connected",
+              "%.1f s; %s" % (dt, "; ".join(got[:5])))
+
         # -- a NAK, then the DISCOVER after it lost: the client starts over
         #    when the renewal's 10 s wait ends, not half the remaining lease
         #    later
-        n2 = len(dhcp.events)
+        nk = len(dhcp.events)
         dhcp.nak_next, dhcp.ignore_discover = 1, 1
-        t_nak = dhcp_event(n2, lambda k: k == "nak", 35)
-        t_disc = dhcp_event(n2, lambda k: k == "discover", 60)
+        t_nak = dhcp_event(nk, lambda k: k == "nak", 35)
+        t_disc = dhcp_event(nk, lambda k: k == "discover", 60)
         info("DHCP around a NAK and a lost DISCOVER",
-             ", ".join("%s@%.1f" % (k, t - (t_nak or t)) for t, k in dhcp.events[n2:]))
+             ", ".join("%s@%.1f" % (k, t - (t_nak or t)) for t, k in dhcp.events[nk:]))
         check(t_nak is not None and t_disc is not None and t_disc - t_nak <= 15,
               "a NAK and a lost DISCOVER: DISCOVER again when the renewal's wait ends",
               "%s s after the NAK" % ("%.1f" % (t_disc - t_nak) if t_nak and t_disc else "never"))
         r, _ = ping(64, seq=7102, timeout=5)
         check(r is not None, "traffic flows after the NAK")
+
+        allowed = set(CONNECTED + DISCONNECTED + CONNECTING)
+        odd = [c for c in notify_lines(a.console) if c not in allowed]
+        check(not odd, "every notification is one of the 6 calls core-net makes", "; ".join(odd[:3]))
 
     # -- every frame the guest sent
     check(not w.bad, "all %d frames from the guest: >= 60 bytes, valid checksums, zero padding" % w.frames,

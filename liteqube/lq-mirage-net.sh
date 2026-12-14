@@ -28,6 +28,12 @@
 # core-net-u, and those an unfinished switch had moved; it leaves alone a
 # qube whose netvm was set to something else since.
 #
+# Connection notifications: core-net-u calls liteqube.SignalWifi (dom0) and
+# liteqube.TorSetAP (core-tor) as core-net does; install writes the qrexec
+# policy for them, /etc/qubes/policy.d/30-lq-mirage-net.policy. While
+# switched, core-tor's liteqube.WifiRequestAP to core-net goes to core-net-u
+# (30-lq-mirage-net-switched.policy, removed by rollback).
+#
 # core-net-u is an HVM (PCI passthrough needs one): its stubdomain's QEMU
 # boots hvmboot's vmlinuz with the unikernel as the initramfs, both read
 # from the kernel's modules.img. Memory: 64 MB guest + the 128 MB stubdomain
@@ -54,6 +60,11 @@ KOPTS=${LQ_MIRAGE_NET_KERNELOPTS:---logs=*:info}
 NO_STRICT_RESET=${LQ_NET_NO_STRICT_RESET:-True}
 STATE=${LQ_MIRAGE_NET_STATE:-/var/lib/qubes/lq-mirage-net}
 SYSFS=${LQ_MIRAGE_NET_SYSFS:-/sys}
+POLICY_DIR=${LQ_MIRAGE_NET_POLICY_DIR:-/etc/qubes/policy.d}
+POLICY=${POLICY_DIR}/30-lq-mirage-net.policy
+REDIRECT=${POLICY_DIR}/30-lq-mirage-net-switched.policy
+# The qube that gets liteqube.TorSetAP (core-net-u's --tor-qube must match).
+TOR=${LQ_MIRAGE_NET_TOR:-core-tor}
 SUPPORTED_IDS="8086:15f2 8086:15f3 8086:3100 8086:15f8 8086:15f7 8086:3101 8086:5502 8086:3102 8086:5503 8086:0d9f 8086:125b 8086:125c 8086:125d 8086:125e 8086:125f 8086:15fd"
 
 die() { echo "lq-mirage-net: $*" >&2; exit 1; }
@@ -61,6 +72,29 @@ die() { echo "lq-mirage-net: $*" >&2; exit 1; }
 run() { echo "+ $*" || true; "$@"; }
 # Text that came from a qube, without terminal control sequences.
 printable() { tr -cd '[:print:]\n'; }
+is_qube_name() { [[ "$1" =~ ^[A-Za-z][A-Za-z0-9_.-]{0,30}$ ]]; }
+for q in "${VM}" "${OLD}" "${TOR}"; do is_qube_name "${q}" || die "${q}: not a qube name"; done
+
+# A qrexec policy file from stdin: shown, checked, put in place. A policy
+# file that does not parse makes dom0 deny every qrexec call, so it is
+# checked with qubes-policy-lint (in R4.2 and R4.3) and then renamed into
+# place: no half-written file is ever read. 1 (nothing changed) on failure.
+write_policy() {
+    local file=$1 tmp; tmp=$(mktemp)
+    cat > "${tmp}"
+    echo "qrexec policy ${file}:"; sed 's/^/  /' "${tmp}"
+    if ! command -v qubes-policy-lint >/dev/null 2>&1; then
+        echo "  (no qubes-policy-lint in dom0: not checked)"
+    elif ! qubes-policy-lint - < "${tmp}"; then
+        echo "${file}: qubes-policy-lint refused it; not written" >&2
+        rm -f "${tmp}"; return 1
+    fi
+    # ".new": not a *.policy name, so never read half-written
+    if ! run sudo install -m 0644 "${tmp}" "${file}.new" || ! run sudo mv -f "${file}.new" "${file}"; then
+        sudo rm -f "${file}.new"; rm -f "${tmp}"; return 1
+    fi
+    rm -f "${tmp}"
+}
 
 # R4.3 splits persistent PCI assignment out of attach ("assign --required");
 # R4.2 has "attach --persistent".
@@ -179,6 +213,9 @@ cmd_check() {
         echo "== ${VM}: $(qvm-prefs "${VM}" virt_mode) kernel=$(qvm-prefs "${VM}" kernel) kernelopts=$(qvm-prefs "${VM}" kernelopts)"
         echo "== qubes using ${VM} as netvm: $(clients_of "${VM}" | tr '\n' ' ')"
     fi
+    local f; for f in "${POLICY}" "${REDIRECT}"; do
+        if [ -e "${f}" ]; then echo "== ${f}:"; grep -v '^#' "${f}" | sed 's/^/  /'; else echo "== ${f}: none"; fi
+    done
 }
 
 cmd_install() {
@@ -232,6 +269,17 @@ cmd_install() {
     run qvm-features "${VM}" qubes-firewall 1
     run qvm-features "${VM}" servicevm 1
     run qvm-features "${VM}" skip-update 1
+    # its connection notifications, as liteqube allows OLD's (40-config-liteqube.policy)
+    {
+        echo "# Written by lq-mirage-net.sh install (qubes-mirage-net, EXPERIMENTAL):"
+        echo "# ${VM}'s connection notifications, as liteqube allows ${OLD}'s."
+        echo "liteqube.SignalWifi  *  ${VM}  dom0  allow"
+        echo "liteqube.Error  *  ${VM}  dom0  allow"
+        if qvm-check --quiet "${TOR}" 2>/dev/null; then
+            echo "liteqube.TorSetAP  *  ${VM}  ${TOR}  allow autostart=no"
+        fi
+        echo "liteqube.TorSetAP  *  ${VM}  @anyvm  deny notify=no"
+    } | write_policy "${POLICY}" || echo "no notifications: ${POLICY} not written" >&2
     echo "installed ${KDIR}; qube ${VM} (HVM, ${MEM} MB, kernelopts '${KOPTS}')"
     echo "next: $0 switch"
 }
@@ -319,6 +367,13 @@ EOT
     # cleared before set: stopped in between, neither autostarts, never both
     run qvm-prefs --quiet --set "${OLD}" autostart False || rollback_after "autostart of ${OLD} not cleared"
     run qvm-prefs --quiet --set "${VM}" autostart True || rollback_after "autostart of ${VM} not set"
+    # TOR asks OLD by name at its boot (liteqube.WifiRequestAP): VM answers
+    # now. Written while an interruption still rolls back, which removes it.
+    {
+        echo "# Written by lq-mirage-net.sh switch, removed by its rollback: while ${OLD}"
+        echo "# is down, ${TOR}'s liteqube.WifiRequestAP to it goes to ${VM}."
+        echo "liteqube.WifiRequestAP  *  ${TOR}  ${OLD}  allow target=${VM}"
+    } | write_policy "${REDIRECT}" || echo "${REDIRECT} not written: ${TOR} would start ${OLD} at its boot" >&2
     # done: no list left (a Ctrl-C until the trap goes still rolls back)
     sudo rm -f "${STATE}/clients"
     trap - INT TERM HUP PIPE
@@ -351,6 +406,8 @@ cmd_logs() {
 
 cmd_rollback() {
     local clients c n failed="" auto_failed=""
+    # first: from now on TOR's liteqube.WifiRequestAP goes to OLD again
+    [ ! -e "${REDIRECT}" ] || run sudo rm -f "${REDIRECT}" || echo "could not remove ${REDIRECT}" >&2
     # any qube using VM now, and those an unfinished switch or rollback
     # moved (it left their list) unless their netvm was set to something
     # else since

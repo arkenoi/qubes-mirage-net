@@ -9,7 +9,7 @@ S=${LQ_SCRIPT:-$T/../lq-mirage-net.sh}   # LQ_SCRIPT: another version, for negat
 W=${WORKDIR:-$(mktemp -d)}
 mkdir -p "$W/bin"
 for c in qvm-check qvm-ls qvm-create qvm-prefs qvm-start qvm-shutdown qvm-pci qvm-run qvm-features qubes-prefs \
-         lspci sudo xl sleep; do
+         lspci sudo xl sleep qubes-policy-lint; do
     ln -sf "$T/fake" "$W/bin/$c"
 done
 export PATH="$W/bin:$PATH"
@@ -25,7 +25,7 @@ ok() {  # condition, name
 fresh() {
     export SIM="$W/$1"
     rm -rf "$SIM"; mkdir -p "$SIM/vms" "$SIM/netvm" "$SIM/running" "$SIM/prefs"
-    for v in core-net core-net-u core-fw vault; do touch "$SIM/vms/$v"; done
+    for v in core-net core-net-u core-fw vault core-tor; do touch "$SIM/vms/$v"; done
     echo core-net > "$SIM/netvm/core-fw"; echo core-net > "$SIM/netvm/vault"
     touch "$SIM/running/core-net" "$SIM/running/core-fw"
     local d=$SIM/sys/bus/pci/devices nic=dom0_57_00.0
@@ -34,6 +34,8 @@ fresh() {
     echo "core-net|no-strict-reset=True" > "$SIM/assign_${nic}"
     echo "core-net|no-strict-reset=True" > "$SIM/assign_dom0_00_14.3"
     export LQ_MIRAGE_NET_STATE="$SIM/lqstate" LQ_MIRAGE_NET_KDIR="$SIM/kdir" LQ_MIRAGE_NET_SYSFS="$SIM/sys"
+    export LQ_MIRAGE_NET_POLICY_DIR="$SIM/policy.d"
+    mkdir -p "$SIM/policy.d"
     shift
     printf '%s\n' "$@" > "$SIM/status"   # liteqube.NetStatus answers, one per call
 }
@@ -45,6 +47,9 @@ switch() { echo "${ANSWER:-y}" | setsid -w bash "$S" switch "$@" > "$SIM/out" 2>
 assigned() { grep -q "^qvm-pci .* core-net-u $1\$" "$SIM/log"; }   # assigned (or attached) to core-net-u
 saved() { [ -e "$SIM/lqstate/clients" ]; }
 before() { [ "$(grep -n -m1 -F -- "$1" "$SIM/log" | cut -d: -f1)" -lt "$(grep -n -m1 -F -- "$2" "$SIM/log" | cut -d: -f1)" ]; }
+# a rule in a policy file, whatever the spacing
+rule() { sed 's/  */ /g' "$SIM/policy.d/$1" 2>/dev/null | grep -qxF -- "$2"; }
+REDIRECT=30-lq-mirage-net-switched.policy
 GOOD='link=1000 Mbps full duplex uplink=[192.168.1.5/24 gateway 192.168.1.1 dns [192.168.1.1]] mac=a8:a1:59:00:00:01'
 
 fresh healthy NOAGENT 'link=down uplink=[none] mac=x' "${GOOD}"
@@ -55,11 +60,14 @@ ok 'before "--set core-net autostart '"'False'"'" "--set core-net-u autostart '"
    "switch: core-net's autostart cleared before core-net-u's is set (never both)"
 ok 'assigned dom0:57_00.0 && ! saved' "switch: the I226-V assigned by its R4.2 id; no rollback list left"
 ok '! grep -qv "^/dev/null$" "$SIM/stdin"' "switch: qvm-run reads /dev/null, not the terminal"
+ok 'rule $REDIRECT "liteqube.WifiRequestAP * core-tor core-net allow target=core-net-u"' \
+   "switch: core-tor's liteqube.WifiRequestAP goes to core-net-u"
 switch; r=$?
 ok '[ $r != 0 ] && on core-net-u && grep -q "running already" "$SIM/out"' "switch again: refused, nothing changed"
 bash "$S" rollback > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && on core-net && up core-net && ! up core-net-u && ! saved' "rollback: clients back on core-net"
 ok 'autostart core-net True && autostart core-net-u False' "rollback: autostart back on core-net"
+ok '[ ! -e "$SIM/policy.d/$REDIRECT" ]' "rollback: liteqube.WifiRequestAP goes to core-net again"
 rm -f "$SIM/status_n"; touch "$SIM/fail_assign"   # R4.2: attaching twice fails
 switch; r=$?
 ok '[ $r = 0 ] && on core-net-u && grep -q "assigned to core-net-u already" "$SIM/out"' \
@@ -93,6 +101,7 @@ fresh degraded 'FAILED: no uplink: igc: no supported Intel I225/I226 controller 
 switch; r=$?
 ok '[ $r = 1 ] && on core-net && up core-net && ! up core-net-u && autostart core-net True && autostart core-net-u False &&
     grep -q "rolling back" "$SIM/out"' "degraded unikernel: rolled back at once, autostart on core-net only"
+ok '[ ! -e "$SIM/policy.d/$REDIRECT" ]' "failed switch: no liteqube.WifiRequestAP redirect"
 
 fresh nolink 'link=down uplink=[none] mac=x'
 LQ_MIRAGE_NET_WAIT=2 switch; r=$?
@@ -238,6 +247,20 @@ bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && cmp -s "$K/initramfs" "$SIM/kdir/initramfs" && [ "$(cat "$SIM/prefs/core-net-u/kernel")" = mirage-net ] && empty' \
    "install: files checked and installed, qube updated, copies removed"
 ok '! grep -q "$(printf "\033")" "$SIM/out"' "install: no escape sequence from SHA256SUMS reaches the terminal"
+P=30-lq-mirage-net.policy
+ok 'rule $P "liteqube.SignalWifi * core-net-u dom0 allow" && rule $P "liteqube.Error * core-net-u dom0 allow" &&
+    rule $P "liteqube.TorSetAP * core-net-u core-tor allow autostart=no" && rule $P "liteqube.TorSetAP * core-net-u @anyvm deny notify=no" &&
+    [ "$(grep -vc "^#" "$SIM/policy.d/$P")" = 4 ] && cmp -s "$SIM/linted" "$SIM/policy.d/$P" && [ ! -e "$SIM/policy.d/$P.new" ]' \
+   "install: qrexec policy for the notifications (SignalWifi, Error to dom0; TorSetAP to core-tor only), linted, renamed into place"
+rm -f "$SIM/vms/core-tor"; touch "$SIM/fail_lint"
+bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && grep -q "not written" "$SIM/out" && rule $P "liteqube.TorSetAP * core-net-u core-tor allow autostart=no"' \
+   "install: a policy qubes-policy-lint refuses is not written (the old one stays)"
+rm -f "$SIM/fail_lint"
+bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && ! grep -q "allow autostart" "$SIM/policy.d/$P" && rule $P "liteqube.TorSetAP * core-net-u @anyvm deny notify=no"' \
+   "install without core-tor: TorSetAP denied, without a popup"
+touch "$SIM/vms/core-tor"
 echo "--ipv4=192.168.1.10/24 --ipv4-gw=192.168.1.1" > "$SIM/prefs/core-net-u/kernelopts"
 echo True > "$SIM/prefs/core-net-u/autostart"
 bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?

@@ -12,12 +12,14 @@
 open Lwt.Syntax
 open Qubes
 open Cmdliner
+module RExec = Qrexec_agent (* mirage-qubes' RExec, with calls that work *)
 
 let src = Logs.Src.create "unikernel" ~doc:"Main unikernel code"
 
 module Log = (val Logs.src_log src : Logs.LOG)
 module Uplink = Netcore.Uplink
 module Router = Netcore.Router
+module Notify = Netcore.Notify
 
 let nat_table_size =
   let doc =
@@ -39,6 +41,85 @@ let ipv4_gw =
 let ipv4_dns =
   let doc = Arg.info ~doc:"Uplink resolvers, comma-separated, with --ipv4." [ "ipv4-dns" ] in
   Mirage_runtime.register_arg Arg.(value & opt (list string) [] doc)
+
+let notify =
+  let doc =
+    Arg.info
+      ~doc:
+        "Connection notifications as liteqube's core-net sends them: liteqube.SignalWifi to dom0, \
+         liteqube.TorSetAP to the Tor qube (--notify=false: none)."
+      [ "notify" ]
+  in
+  Mirage_runtime.register_arg Arg.(value & opt bool true doc)
+
+let net_name =
+  let doc =
+    Arg.info
+      ~doc:
+        "The network's name in the notifications (Connected to NAME) and for the Tor qube, which keeps its \
+         guards per name: 1 to 31 of A-Z a-z 0-9 _ - ."
+      [ "net-name" ]
+  in
+  Mirage_runtime.register_arg Arg.(value & opt string "Ethernet" doc)
+
+let tor_qube =
+  let doc = Arg.info ~doc:"The qube that gets liteqube.TorSetAP; empty: none." [ "tor-qube" ] in
+  Mirage_runtime.register_arg Arg.(value & opt string "core-tor" doc)
+
+let notify_config () =
+  let name = net_name () in
+  if not (notify ()) then Ok None
+  else if not (Notify.valid_name name) then Error (Fmt.str "--net-name %S: 1 to 31 of A-Z a-z 0-9 _ - ." name)
+  else
+    match tor_qube () with
+    | "" -> Ok (Some { Notify.default_config with name; tor = None })
+    | q when Notify.valid_qube q -> Ok (Some { Notify.default_config with name; tor = Some q })
+    | q -> Error (Fmt.str "--tor-qube %S: not a qube name" q)
+
+(* A qrexec call from this qube, as qrexec-client-vm makes it with no input:
+   `Ok once the service has exited 0. The connection is closed however the
+   call ends; 15 s without an answer from dom0, or without the service's
+   exit code, and it has failed. *)
+let qrexec_call agent ~vm ~service =
+  let deadline = Mirage_sleep.ns (Duration.of_sec 15) in
+  let result, u = Lwt.wait () in
+  let finish r = if Lwt.is_sleeping result then Lwt.wakeup_later u r in
+  let client = function
+    | `Ok flow ->
+        let rec drain () =
+          let* r = RExec.Client_flow.read flow in
+          match r with
+          | `Stdout _ | `Stderr _ -> drain ()
+          | `Exit_code 0l -> Lwt.return `Ok
+          | `Exit_code c -> Lwt.return (`Error (Fmt.str "exit code %ld" c))
+          | `Eof -> Lwt.return (`Error "closed before the exit code")
+        in
+        let* r =
+          Lwt.catch
+            (fun () ->
+              Lwt.choose
+                [
+                  (let* _ = RExec.Client_flow.write flow "" (* end of input *) in
+                   drain ());
+                  (let* () = deadline in
+                   Lwt.return (`Error "no exit code in 15 s"));
+                ])
+            (fun e -> Lwt.return (`Error (Printexc.to_string e)))
+        in
+        finish r;
+        RExec.Client_flow.close flow
+    | `Permission_denied ->
+        finish `Denied;
+        Lwt.return_unit
+    | `Closed ->
+        finish (`Error "qrexec closed");
+        Lwt.return_unit
+    | `Error e ->
+        finish (`Error e);
+        Lwt.return_unit
+  in
+  let* r = RExec.qrexec ~timeout:deadline agent ~vm ~service client in
+  match r with `Closed -> Lwt.return (`Error "qrexec closed") | `Ok -> result
 
 let static_addr () =
   let ( let* ) = Result.bind in
@@ -76,13 +157,15 @@ let () =
         Log.err (fun f ->
             f "uncaught exception in a background thread: %s (%d so far)" (Printexc.to_string e) !async_errors)
 
-let status uplink router () =
+let notify_status = function None -> "notify=off" | Some n -> Fmt.str "%a" Notify.pp_status n
+
+let status uplink router notifier () =
   let nic = Uplink.nic uplink in
   let c = Router.counters router in
   let s = Igc.Nic.get_stats_counters nic in
   Fmt.str
     "link=%s uplink=[%a] mac=%a rx_pkts=%lu tx_pkts=%lu rx_errors=%d rx_busy_drops=%d hw=[%a] bad_checksum=%d \
-     unparseable=%d dns_redirected=%d arp_drops=%d link_down_drops=%d async_errors=%d mem_free=%.0f%%"
+     unparseable=%d dns_redirected=%d arp_drops=%d link_down_drops=%d async_errors=%d mem_free=%.0f%% %s"
     (Option.value ~default:"down" (Igc.Nic.link nic))
     Fmt.(option ~none:(any "none") Uplink.pp_addr)
     (Uplink.addr uplink) Macaddr.pp (Uplink.mac uplink) s.Mirage_net.rx_pkts s.Mirage_net.tx_pkts
@@ -90,6 +173,7 @@ let status uplink router () =
     c.Router.bad_checksum c.unparseable c.dns_redirected (Uplink.arp_drops uplink) (Uplink.link_down_drops uplink)
     !async_errors
     (100. *. Memory_pressure.fraction_free ())
+    (notify_status notifier)
 
 let rec every seconds f =
   let* () = Mirage_sleep.ns (Duration.of_sec seconds) in
@@ -97,10 +181,16 @@ let rec every seconds f =
   every seconds f
 
 (* Without a usable uplink, stay up for qrexec, so that liteqube.NetStatus
-   and the console say why, until dom0 shuts us down. *)
-let degraded ~agent_listener ~shutdown_rq why =
+   and the console say why, and a notification (liteqube.Error) if they
+   are on, until dom0 shuts us down. *)
+let degraded ?notifier ~agent_listener ~shutdown_rq why =
   Log.err (fun f -> f "%s" why);
   Command.status := (fun () -> "FAILED: " ^ why);
+  Option.iter
+    (fun n ->
+      Command.wifi_monitor := (fun () -> Notify.refresh n);
+      Notify.failed n why)
+    notifier;
   let* () = Lwt.choose [ agent_listener; shutdown_rq ] in
   Mirage_sleep.ns (Duration.of_sec 1)
 
@@ -116,8 +206,15 @@ let start () =
   in
   let* config = Dao.read_netvm_config qubesDB in
   Dao.print_netvm_config config;
+  let bad_options e = "bad command line (qvm-prefs kernelopts): " ^ e in
+  match notify_config () with
+  | Error e -> degraded ~agent_listener ~shutdown_rq (bad_options e)
+  | Ok notify_config -> (
+  let notifier ~link =
+    Option.map (fun config -> Notify.create ~config ~send:(qrexec_call qrexec) ~link ~bound:false ()) notify_config
+  in
   match static_addr () with
-  | Error e -> degraded ~agent_listener ~shutdown_rq ("bad command line (qvm-prefs kernelopts): " ^ e)
+  | Error e -> degraded ?notifier:(notifier ~link:false) ~agent_listener ~shutdown_rq (bad_options e)
   | Ok static -> (
       let* uplink =
         Lwt.catch
@@ -125,8 +222,19 @@ let start () =
           (fun e -> Lwt.return (Error (Printexc.to_string e)))
       in
       match uplink with
-      | Error e -> degraded ~agent_listener ~shutdown_rq ("no uplink: " ^ e)
+      | Error e -> degraded ?notifier:(notifier ~link:false) ~agent_listener ~shutdown_rq ("no uplink: " ^ e)
       | Ok uplink ->
+          (* Before the receive loop starts, which samples the link: the
+             first "link up" comes through the hook. *)
+          let nic = Uplink.nic uplink in
+          let notifier = notifier ~link:(Option.is_some (Igc.Nic.link nic)) in
+          Option.iter
+            (fun n ->
+              Igc.Nic.on_link_change nic (fun l -> Notify.set_link n (Option.is_some l));
+              Command.wifi_monitor := (fun () -> Notify.refresh n);
+              Command.request_ap := fun () -> Notify.request_ap n)
+            notifier;
+          let on_bound = Option.map Notify.set_bound notifier in
           (* However this unikernel ends (return, exit, uncaught exception),
              stop the NIC's DMA first: Xen is about to take this memory back. *)
           Mirage_runtime.at_exit (fun () -> Uplink.disconnect uplink);
@@ -148,11 +256,12 @@ let start () =
             match static with
             | Some a ->
                 let* () = Uplink.set_addr uplink a in
+                Option.iter (fun f -> f true) on_bound;
                 on_change ()
             | None ->
                 Lwt.async (fun () ->
                     Lwt.catch
-                      (fun () -> Uplink.dhcp uplink ~on_change)
+                      (fun () -> Uplink.dhcp ?on_bound uplink ~on_change)
                       (fun e ->
                         Log.err (fun f -> f "DHCP client failed: %s" (Printexc.to_string e));
                         Lwt.return_unit));
@@ -160,9 +269,10 @@ let start () =
           in
           let resolver = Router.dns_resolver router in
           let* () = Dao.set_iptables_error qubesDB "" in
-          Command.status := status uplink router;
+          Command.status := status uplink router notifier;
           Memory_pressure.init ();
-          Lwt.async (fun () -> every 300 (fun () -> Log.info (fun f -> f "status %s" (status uplink router ()))));
+          Lwt.async (fun () ->
+              every 300 (fun () -> Log.info (fun f -> f "status %s" (status uplink router notifier ()))));
           let* () =
             Lwt.choose
               [ agent_listener; uplink_listener; Clients.wait_clients ~router ~resolver qubesDB; shutdown_rq ]
@@ -170,4 +280,4 @@ let start () =
           (* Stop the NIC's DMA before Xen takes this memory back. *)
           Log.info (fun f -> f "shutting down");
           let* () = Uplink.disconnect uplink in
-          Mirage_sleep.ns (Duration.of_sec 1))
+          Mirage_sleep.ns (Duration.of_sec 1)))

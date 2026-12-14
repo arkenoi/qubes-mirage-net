@@ -191,8 +191,11 @@ let seconds_since t0 = Int64.to_int (Int64.div (Int64.sub (Mirage_mtime.elapsed_
    gateway or resolvers differ from the previous lease. After [relink], the
    lease is confirmed with a REQUEST (RFC 2131 3.2, INIT-REBOOT in spirit;
    a server on another network NAKs and charrua starts over with DISCOVER);
-   with no answer at all, DISCOVER. *)
-let maintain t ~on_change =
+   with no answer at all, DISCOVER. [on_bound true] runs whenever a lease is
+   held or confirmed (renewals included), [on_bound false] when it is in
+   doubt: while being confirmed after the link came back, and from the
+   moment it is given up until a new one is held. *)
+let maintain ?(on_bound = fun _ -> ()) t ~on_change =
   let rec bound (l : lease) =
     let t0 = Mirage_mtime.elapsed_ns () in
     let* why = sleep_or_relink t ~since:t.relinks (renewal_time l) in
@@ -201,6 +204,7 @@ let maintain t ~on_change =
     | `Relinked -> relinked l
   and relinked l =
     Log.info (fun m -> m "link up again: confirming the lease");
+    on_bound false;
     let* r = renew_once t in
     match (r, t.current) with
     | `Acked, Some l' -> check l l'
@@ -208,6 +212,7 @@ let maintain t ~on_change =
         Log.warn (fun m -> m "no answer for the lease after the link came back: starting over");
         restart l
   and restart l =
+    on_bound false;
     let* l' = acquire t in
     check l l'
   and renewing l remaining =
@@ -240,6 +245,11 @@ let maintain t ~on_change =
         on_change l
       end
     in
+    on_bound true;
     bound l
   in
-  match t.current with Some l -> bound l | None -> Lwt.fail_with "Dhcp.maintain before a lease"
+  match t.current with
+  | Some l ->
+      on_bound true;
+      bound l
+  | None -> Lwt.fail_with "Dhcp.maintain before a lease"

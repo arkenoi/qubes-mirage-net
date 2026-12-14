@@ -26,7 +26,9 @@ let main =
         package "ipaddr" ~min:"5.2.0";
         package "macaddr";
         package "mirage-net";
-        package "mirage-qubes" ~min:"0.9.1";
+        (* < 2.1.0: qrexec_agent.ml is 2.0.0's agent and uses its
+           Formats (2.1.0 dropped qrexec V3) *)
+        package "mirage-qubes" ~min:"0.9.1" ~max:"2.1.0";
         package ~min:"3.0.1" "mirage-nat";
         package "mirage-logs";
         package "mirage-xen" ~min:"8.0.0";
