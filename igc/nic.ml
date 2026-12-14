@@ -1,14 +1,15 @@
 (* Polling driver for the Intel I225/I226 (igc) 2.5 GbE controller, as a
    Mirage_net.S network device.
 
-   Transcribed from FreeBSD's sys/dev/igc: the reset, semaphore, PHY and
-   link sequences from igc_i225.c, igc_base.c, igc_mac.c and igc_phy.c
+   Transcribed from FreeBSD's sys/dev/igc: the reset, semaphore, PHY, link
+   and EEE sequences from igc_i225.c, igc_base.c, igc_mac.c and igc_phy.c
    (BSD-3-Clause), the ring setup, the settle time after a reset and the
-   firmware handover from if_igc.c (BSD-2-Clause); both notices are in
-   LICENSE.freebsd-igc. One RX and one TX queue,
-   advanced descriptors, 2 KB buffers copied in both directions, no offloads,
-   no interrupts: the device is polled, back-to-back while frames flow and
-   less often the longer there has been no traffic (see [listen]).
+   firmware handover from if_igc.c, and the RX checksum verdict from
+   igc_txrx.c (both BSD-2-Clause); the notices are in LICENSE.freebsd-igc.
+   One RX and one TX queue, advanced descriptors, 2 KB buffers copied in
+   both directions, RX checksum offload only, no interrupts: the device is
+   polled, back-to-back while frames flow and less often the longer there
+   has been no traffic (see [listen]).
 
    The same data path runs on QEMU's emulated 82576 ("-device igb"), which
    shares the queue registers and descriptor formats; the test harness uses
@@ -340,6 +341,12 @@ type t = {
   mutable woken : int; (* long sleeps that [wake] ended early *)
   mutable link_checks : int; (* link samples, about one a second *)
   mutable link_flaps : int; (* down-and-up between two samples, from ICR.LSC *)
+  (* the NIC's checksum verdicts on delivered frames: TCP/UDP right, IPv4
+     header only checked, an error, nothing checked *)
+  mutable csum_good : int;
+  mutable csum_ip : int;
+  mutable csum_bad : int;
+  mutable csum_none : int;
   hwc : counters;
   mutable link_hooks : (string option -> unit) list;
 }
@@ -438,8 +445,9 @@ let setup_rings t =
   let rctl =
     if t.rx_test = Some `Jumbo then (wr hw Regs.rlpml 9018; rctl lor Regs.rctl_lpe) else rctl
   in
-  (* no checksum offload: clear TCP/UDP offload *)
-  wr hw Regs.rxcsum (rd hw Regs.rxcsum land lnot 0x200);
+  (* the NIC checks IPv4 header and TCP/UDP checksums and reports them in
+     each descriptor ([rx_l4_ok]); it drops nothing for them *)
+  wr hw Regs.rxcsum (rd hw Regs.rxcsum lor Regs.rxcsum_ipofl lor Regs.rxcsum_tuofl);
   let srrctl = (t.rx_limit lsr Regs.srrctl_bsizepkt_shift) lor Regs.srrctl_desctype_adv_onebuf in
   let rx_pa = Hw.addr t.rx_ring in
   wr hw Regs.rdlen (n_rx * desc_size);
@@ -556,6 +564,21 @@ let listener_errors = ref 0
 
 (* Deliver up to [budget] completed frames; returns how many descriptors
    were consumed. *)
+(* Whether the NIC checked the frame's TCP or UDP checksum and found it
+   right, after igc_rx_checksum (FreeBSD's igc_txrx.c): no "ignore
+   checksum" (IXSM), neither error (IPE, TCPE), the IPv4 header checked
+   (IPCS) and the TCP or UDP checksum checked (TCPCS, UDPCS; a fragment's
+   is not). *)
+let rx_l4_ok t staterr =
+  if staterr land Regs.rxd_stat_ixsm <> 0 then (t.csum_none <- t.csum_none + 1; false)
+  else if staterr land (Regs.rxdext_staterr_ipe lor Regs.rxdext_staterr_tcpe) <> 0 then begin
+    t.csum_bad <- t.csum_bad + 1;
+    false
+  end
+  else if staterr land Regs.rxd_stat_ipcs = 0 then (t.csum_none <- t.csum_none + 1; false)
+  else if staterr land (Regs.rxd_stat_tcpcs lor Regs.rxd_stat_udpcs) = 0 then (t.csum_ip <- t.csum_ip + 1; false)
+  else (t.csum_good <- t.csum_good + 1; true)
+
 let rx_poll t budget fn =
   let rec go n last =
     if n >= budget then (n, last)
@@ -580,6 +603,7 @@ let rx_poll t budget fn =
         then t.rx_errors <- t.rx_errors + 1
         else if t.rx_inflight >= max_rx_inflight then t.rx_busy_drops <- t.rx_busy_drops + 1
         else begin
+          let l4_ok = rx_l4_ok t staterr in
           let frame = Cstruct.create_unsafe len in
           Cstruct.blit t.rx_bufs (i * buf_size) frame 0 len;
           Mirage_net.Stats.rx t.stats (Int64.of_int len);
@@ -592,7 +616,7 @@ let rx_poll t budget fn =
           Lwt.async (fun () ->
               Lwt.finalize
                 (fun () ->
-                  Lwt.catch (fun () -> fn frame) (fun e ->
+                  Lwt.catch (fun () -> fn frame l4_ok) (fun e ->
                       incr listener_errors;
                       if !listener_errors land 1023 = 1 then
                         Log.warn (fun m ->
@@ -615,10 +639,11 @@ let pp_state ppf t =
   let hw = t.hw in
   Fmt.pf ppf
     "RDH=%d RDT=%d rx_next=%d TDH=%d TDT=%d tx_clean=%d tx_tail=%d rx_errors=%d rx_multi=%d \
-     rx_inflight=%d rx_busy_drops=%d tx_waiters=%d %a link_checks=%d link_flaps=%d STATUS=%#x %a"
+     rx_inflight=%d rx_busy_drops=%d tx_waiters=%d %a link_checks=%d link_flaps=%d csum_good=%d csum_ip=%d \
+     csum_bad=%d csum_none=%d STATUS=%#x %a"
     (rd hw Regs.rdh) (rd hw Regs.rdt) t.rx_next (rd hw Regs.tdh) (rd hw Regs.tdt) t.tx_clean t.tx_tail
     t.rx_errors t.rx_multi t.rx_inflight t.rx_busy_drops t.tx_waiters pp_poller t t.link_checks t.link_flaps
-    (rd hw Regs.status)
+    t.csum_good t.csum_ip t.csum_bad t.csum_none (rd hw Regs.status)
     pp_counters
     (hw_counters t)
 
@@ -681,7 +706,9 @@ let long_sleep t =
    [fast_polls] rounds [fast_poll_us] apart, then every [poll_us] until
    [deep_idle_after], then [long_sleep]. The link is sampled by the clock,
    as a round takes from microseconds to [t.idle_poll_us]. *)
-let listen t ~header_size:_ fn =
+(* [listen], with each frame the NIC's TCP/UDP checksum verdict
+   ([rx_l4_ok]). *)
+let listen_csum t fn =
   let start = Mirage_mtime.elapsed_ns () in
   let last_link = ref start and last_traffic = ref start in
   let rec loop fast =
@@ -718,6 +745,8 @@ let listen t ~header_size:_ fn =
     end
   in
   loop 0
+
+let listen t ~header_size:_ fn = listen_csum t (fun frame _ -> fn frame)
 
 (* Stop both queues, release the device to firmware (igc_release_hw_control)
    and turn off bus mastering, so nothing is DMA'd into memory Xen is about
@@ -870,6 +899,7 @@ let connect ?(qemu_igb = false) ?rx_test ?(idle_poll_ms = default_idle_poll_ms) 
                 rx_inflight = 0; rx_busy_drops = 0; tx_waiters = 0; link_hooks = [];
                 idle_poll_us = idle_poll_ms * 1000; traffic = false; waker = None;
                 sleeps = 0; woken = 0; link_checks = 0; link_flaps = 0;
+                csum_good = 0; csum_ip = 0; csum_bad = 0; csum_none = 0;
                 hwc = { crcerrs = 0; mpc = 0; rnbc = 0; ruc = 0; roc = 0 } }
             in
             setup_rings t;

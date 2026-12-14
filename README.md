@@ -306,7 +306,13 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   forwarded copy gets a full one; from the uplink it is a wrong checksum.
   Without this, every TCP connection and UDP datagram from a Linux client
   would be dropped as `bad_checksum` (ping works either way). QEMU's test
-  client is virtio, so the suite builds such packets itself.
+  client is virtio, so the suite builds such packets itself. From the
+  uplink, the NIC checks IPv4 header and TCP/UDP checksums as it receives
+  (RX checksum offload); a TCP or UDP checksum it found right skips the
+  software pass over the payload (`csum_by_nic`), anything else (a NIC
+  error, a fragment, no verdict) is checked in software as before, and the
+  IPv4 header always is. `hw=[...]` counts the NIC's verdicts
+  (`csum_good`, `csum_ip`, `csum_bad`, `csum_none`).
 - **EEE** (Energy Efficient Ethernet) is turned off on the I225/I226, as
   FreeBSD's igc does by default: no EEE in the autonegotiation
   advertisement, no low-power idle (the boot log shows IPCNFG and EEER
@@ -328,7 +334,7 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   rate of `sleeps` is the driver's wake-ups per second, `woken` counts the
   long sleeps a write ended.
 - **Not done**: IPv6 (not routed, as in the firewall), WiFi, jumbo frames,
-  offloads, MSI/interrupts, Wake-on-LAN.
+  TX offloads (checksums, TSO), MSI/interrupts, Wake-on-LAN.
 - **Notifications**, as liteqube's core-net sends them with NetworkManager
   (its wired variant sends only `liteqube.TorSetAP+<interface>` at ifup).
   To dom0's `liteqube.SignalWifi`: `ST-0` and `AP-` once the link has been
@@ -392,6 +398,9 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   sends: at least 60 bytes, valid IP/TCP/UDP/ICMP checksums, zero padding (no
   Etherleak). Checks:
   - ARP filtering.
+  - The NIC's checksum verdicts as the driver reads them from the
+    descriptors: right TCP and UDP, wrong TCP, UDP and IPv4 header
+    checksums, ICMP (IPv4 header only), each counted as such.
   - ICMP echo at every size 0–1472, with content checked: answered up to
     what one receive buffer holds (all of them with 2 KB buffers), dropped
     whole above that.
@@ -447,7 +456,8 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   - UDP and a 64 KB TCP echo from a client that offloads its checksums
     (the field holding the pseudo-header sum only, as Linux's netfront
     sends them): forwarded with full checksums (QEMU's user network checks
-    them), and counted.
+    them), and counted. The replies from the uplink: their TCP checksums
+    checked by the NIC, the router's own check skipped (counted).
   - Bad UDP, TCP and IP-header checksums dropped, not forwarded with fresh
     ones; a datagram with a spoofed source address dropped (judged at the
     host, which gets the genuine datagram sent just before it, not the
@@ -792,8 +802,9 @@ key; suspend (S3) is untested.
 ## Licensing
 
 - `igc/regs.ml`, `igc/nic.ml`: transcribed from FreeBSD's `sys/dev/igc`:
-  BSD-3-Clause for the shared code, BSD-2-Clause for `if_igc.c` and
-  `if_igc.h`. Both notices, and the FreeBSD revision: `LICENSE.freebsd-igc`.
+  BSD-3-Clause for the shared code, BSD-2-Clause for `if_igc.c`,
+  `if_igc.h` and `igc_txrx.c`. The notices, and the FreeBSD revision:
+  `LICENSE.freebsd-igc`.
 - From qubes-mirage-firewall 0.9.5, BSD-2-Clause
   (`LICENSE.qubes-mirage-firewall.md`): `netcore/` except `uplink.ml` and
   `verify.ml`; in `unikernel/`, `cleanup.ml`, `clients.ml`, `command.ml`,

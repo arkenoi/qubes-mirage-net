@@ -256,9 +256,9 @@ let icmp_input t ~src ~dst payload =
 (* The receive loop: DHCP replies to the DHCP client, ARP to ARP, IPv4 to
    [ipv4] (a raw packet, starting at the IP header). *)
 let listen t ~ipv4 =
-  N.listen t.nic ~header_size:Ethernet.Packet.sizeof_ethernet (fun frame ->
+  N.listen_csum t.nic (fun frame l4_ok ->
       if Igc.Dhcp.is_reply frame then Igc.Dhcp.input t.dhcp frame
-      else E.input t.eth ~arpv4:(A.input t.arp) ~ipv4 ~ipv6:(fun _ -> Lwt.return_unit) frame)
+      else E.input t.eth ~arpv4:(A.input t.arp) ~ipv4:(ipv4 ~l4_ok) ~ipv6:(fun _ -> Lwt.return_unit) frame)
 
 (* Address from DHCP, kept up to date: [on_change] runs after every change
    of address, prefix, gateway or resolvers. *)

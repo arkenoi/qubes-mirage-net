@@ -548,6 +548,34 @@ def raw_suite(a):
     w.send(eth(BCAST, PEER_MAC, 0x0806, arp(1, PEER_MAC, HOST, "00:00:00:00:00:00", "10.9.0.99")))
     check(w.wait(lambda p: p.arp and p.arp[0] == 2, 1.0) is None, "no ARP reply for someone else's address")
 
+    # -- the NIC's checksum verdicts (RX checksum offload on), as the driver
+    #    reads them from each descriptor (csum_good/ip/bad/none in its debug
+    #    line); every frame is still delivered, and the stack checks it
+    def csum_counts():
+        n0 = len(debug_lines(a.console))
+        end = time.time() + 5
+        while time.time() < end and len(debug_lines(a.console)) <= n0:
+            time.sleep(0.1)
+        last = debug_lines(a.console)[-1:]
+        return {k: (counter(last[0], "csum_" + k) if last else None) for k in ("good", "ip", "bad", "none")}
+    c0 = csum_counts()
+    for i in range(5):
+        sp = 40000 + i
+        for proto, seg in ((17, udp(HOST, GUEST, sp, 9, b"x" * 64)), (6, tcp(HOST, GUEST, sp, 9, 1, 0, 0x02)),
+                           (17, udp(HOST, GUEST, sp, 9, b"x" * 64, bad=True)),
+                           (6, tcp(HOST, GUEST, sp, 9, 1, 0, 0x02, bad=True))):
+            w.send(eth(gmac, PEER_MAC, 0x0800, ipv4(HOST, GUEST, proto, seg)))
+        w.send(eth(gmac, PEER_MAC, 0x0800, ipv4(HOST, GUEST, 17, udp(HOST, GUEST, sp, 9, b"x" * 64), bad=True)))
+        time.sleep(0.05)
+    for i in range(5):
+        ping(64, seq=9000 + i, timeout=1.0)
+    c1 = csum_counts()
+    d = {k: (c1[k] - c0[k] if None not in (c0[k], c1[k]) else None) for k in c0}
+    check(None not in d.values() and d["good"] >= 10 and d["bad"] == 15 and d["ip"] >= 5,
+          "the NIC's checksum verdicts, read from the descriptors: 10 right TCP/UDP, 15 errors "
+          "(TCP, UDP, IP header), 5 pings with only the IP header checked",
+          "good=%s bad=%s ip=%s none=%s" % (d["good"], d["bad"], d["ip"], d["none"]))
+
     # -- every frame size: ICMP echo, payload 0..1472 (frames 42..1514)
     limit = 1472 if rx_test != "split" else 1024 - 42
     bad_sizes, t0 = [], time.time()
@@ -1258,6 +1286,13 @@ def router_suite(a):
     n_off = counter(last[0], "csum_offloaded") if last else None
     check(n_off is not None and n_off >= 1 + 45, "those packets counted as offloaded (csum_offloaded)",
           "csum_offloaded=%s" % n_off)
+    # and the replies from the uplink (over 200 segments of the two echoes):
+    # TCP checksums the NIC checked, so the router skips its own pass
+    by_nic = counter(last[0], "csum_by_nic") if last else None
+    nic_good = counter(last[0], "csum_good") if last else None
+    check(by_nic is not None and by_nic >= 200 and nic_good is not None and nic_good >= by_nic,
+          "packets from the uplink whose checksums the NIC checked: the router's own check skipped (csum_by_nic)",
+          "csum_by_nic=%s csum_good=%s" % (by_nic, nic_good))
     t2 = MiniTcp(w, CMAC, gmac, CIP, HOST, random.randint(20000, 60000), 8003)
     bad = ipv4(CIP, HOST, 6, tcp(CIP, HOST, t2.sport, 8003, 1, 0, 0x02, bad=True))
     send_ip(bad)

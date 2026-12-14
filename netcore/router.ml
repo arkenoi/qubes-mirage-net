@@ -407,8 +407,8 @@ let is_resolver t ip =
 (* One IPv4 packet from the uplink (raw, from the IP header on). Replies to
    our own DNS client go to [dns_responses]: from the resolver it asks, port
    53, to a port it holds. *)
-let uplink_ipv4 t raw =
-  let cache, r = Verify.of_ipv4_packet t.uplink_frags ~now:(Mirage_mtime.elapsed_ns ()) raw in
+let uplink_ipv4 t ~l4_ok raw =
+  let cache, r = Verify.of_ipv4_packet ~nic_l4_ok:l4_ok t.uplink_frags ~now:(Mirage_mtime.elapsed_ns ()) raw in
   t.uplink_frags <- cache;
   match r with
   | Error e ->

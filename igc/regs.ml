@@ -165,6 +165,17 @@ let tx_hthresh = 1
 let rxd_stat_dd = 0x01
 let rxd_stat_eop = 0x02
 let rxdext_staterr_rxe = 0x80000000
+
+(* RX checksum offload (igc_defines.h): RXCSUM's IPv4 and TCP/UDP enables;
+   the descriptor's status (low 16 bits) and error (top 8 bits) flags *)
+let rxcsum_ipofl = 0x100
+let rxcsum_tuofl = 0x200
+let rxd_stat_ixsm = 0x04
+let rxd_stat_udpcs = 0x10
+let rxd_stat_tcpcs = 0x20
+let rxd_stat_ipcs = 0x40
+let rxdext_staterr_tcpe = 0x20000000
+let rxdext_staterr_ipe = 0x40000000
 let advtxd_dtyp_data = 0x00300000
 let advtxd_dcmd_eop = 0x01000000
 let advtxd_dcmd_ifcs = 0x02000000

@@ -85,7 +85,13 @@ let pp_error ppf = function
 
 (* As Nat_packet.of_ipv4_packet, plus the checks. Fragments are reassembled
    first (their individual checksums cover nothing at layer 4). *)
-let of_ipv4_packet ?(sender_offload = false) cache ~now packet :
+(* Packets from the uplink whose TCP or UDP checksum the NIC checked and
+   found right ([nic_l4_ok]), not reassembled: the software check is
+   skipped, the one that reads the whole payload. The IPv4 header is still
+   checked here; a NIC error or no verdict leaves it all to the software. *)
+let nic_checked = ref 0
+
+let of_ipv4_packet ?(sender_offload = false) ?(nic_l4_ok = false) cache ~now packet :
     Fragments.Cache.t * (Nat_packet.t option, error) result =
   if not (ipv4_header_ok packet) then (cache, Error `Bad_ip_checksum)
   else
@@ -100,7 +106,14 @@ let of_ipv4_packet ?(sender_offload = false) cache ~now packet :
               (* reassembly accepts offsets up to 8191 * 8 + payload *)
               if Ipv4_wire.sizeof_ipv4 + Cstruct.length ip.Ipv4_packet.options + Cstruct.length transport > 0xffff
               then Error (`Parse "reassembled datagram longer than 65535 bytes")
-              else if not (transport_ok ~sender_offload ip transport) then Error `Bad_transport_checksum
+              else if
+                not
+                  ((nic_l4_ok
+                   && Cstruct.BE.get_uint16 packet 6 land 0x3fff = 0 (* not a fragment *)
+                   && (ip.proto = 6 || ip.proto = 17)
+                   && (incr nic_checked; true))
+                  || transport_ok ~sender_offload ip transport)
+              then Error `Bad_transport_checksum
               else
                 match Ipv4_packet.Unmarshal.int_to_protocol ip.proto with
                 | Some `TCP -> (

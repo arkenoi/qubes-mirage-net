@@ -635,8 +635,9 @@ module Main (Client : Mirage_net.S) = struct
         let c = Router.counters r in
         let s = N.get_stats_counters (Uplink.nic uplink) in
         Log.info (fun m ->
-            m "debug %a rx %ld tx %ld; router bad_checksum=%d csum_offloaded=%d unparseable=%d dns_redirected=%d arp_drops=%d ms=%Ld"
-              N.pp_state (Uplink.nic uplink) s.rx_pkts s.tx_pkts c.bad_checksum !Netcore.Verify.offloaded c.unparseable c.dns_redirected
+            m "debug %a rx %ld tx %ld; router bad_checksum=%d csum_offloaded=%d csum_by_nic=%d unparseable=%d dns_redirected=%d arp_drops=%d ms=%Ld"
+              N.pp_state (Uplink.nic uplink) s.rx_pkts s.tx_pkts c.bad_checksum !Netcore.Verify.offloaded
+              !Netcore.Verify.nic_checked c.unparseable c.dns_redirected
               (Uplink.arp_drops uplink) (Int64.div (now ()) 1_000_000L)));
     every 10 (fun () -> mem "periodic");
     Log.info (fun m -> m "TEST router-ready");
