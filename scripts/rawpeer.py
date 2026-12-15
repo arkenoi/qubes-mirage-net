@@ -1370,7 +1370,8 @@ def router_suite(a):
     #    NIC whole, to be cut at the client's size (TSO), QEMU's TCP (which
     #    checks checksums) must take every segment, and the host's echo
     #    server must send back exactly the payload.
-    GSO_COUNTERS = ("tso_frames", "tso_segments", "tso_refused", "gso_frames", "gso_refused")
+    GSO_COUNTERS = ("tso_frames", "tso_segments", "tso_refused", "gso_frames", "gso_refused",
+                    "uplink_write_errors")
     def fresh_counters():
         n0 = len(debug_lines(a.console))
         end = time.time() + 6
@@ -1408,7 +1409,15 @@ def router_suite(a):
                     for s, m, o, ok, d, win in results))
     ok, d, _ = gso_echo(1000, 1448, 1)
     check(ok and d.get("gso_frames") == 1 and d.get("tso_frames") == 0,
-          "a GSO frame that fits one frame (1000 B at 1448) goes out as it is, not to TSO",
+          "a GSO frame of one segment (1000 B at 1448) goes out as it is, not to TSO",
+          "%s, echo %s" % (d, "ok" if ok else "BAD"))
+    # audit router-3: a short frame (1054 bytes) whose payload is two of the
+    # client's segments must still be cut at its size. QEMU's TCP takes a
+    # segment over the MSS, so only the counters can show it.
+    ok, d, _ = gso_echo(1000, 500)
+    check(ok and d.get("gso_frames") == 1 and d.get("tso_frames") == 1 and d.get("tso_segments") == 2,
+          "a GSO frame that fits one frame but holds two segments (1000 B at 500) goes to TSO, "
+          "cut in two at the client's size",
           "%s, echo %s" % (d, "ok" if ok else "BAD"))
     ok, d, _ = gso_echo(8000, 1461)
     check(d.get("gso_frames") == 1 and d.get("tso_refused") == 1 and d.get("tso_frames") == 0 and not ok,
@@ -1416,9 +1425,11 @@ def router_suite(a):
           "refused by the driver and counted (tso_refused)",
           "%s, echo %s" % (d, "ok" if ok else "none"))
     ok, d, _ = gso_echo(8000, 100)
-    check(d.get("gso_refused") == 1 and d.get("tso_frames") == 0 and d.get("gso_frames") == 0,
+    check(d.get("gso_refused") == 1 and d.get("tso_frames") == 0 and d.get("gso_frames") == 0
+          and d.get("uplink_write_errors") == 1,
           "a GSO frame with a segment size under 256 is not sent by TSO: it goes the plain way, "
-          "where DF drops it (gso_refused)",
+          "where DF drops it (gso_refused), and nothing goes on the wire: the empty frame is "
+          "refused and counted (uplink_write_errors, audit router-4)",
           "%s, echo %s" % (d, "ok" if ok else "none"))
     # GRO (this suite runs the router with --client-gro=true): the echoes
     # above came back from the uplink in bursts, coalesced for the client

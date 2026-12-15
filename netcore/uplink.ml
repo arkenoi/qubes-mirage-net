@@ -145,19 +145,18 @@ let is_broadcast_or_multicast t dst =
   | None -> false
 
 (* One Ethernet frame to [mac] around the IPv4 packet [fill] writes (up to
-   [size] bytes): a TCP frame the NIC segments at [mss] (Nic.write_tso), or,
-   if it fits one frame, sent as it is. *)
+   [size] bytes), a TCP frame the NIC segments at [mss] (Nic.write_tso),
+   even one that fits a frame: [fill] (Router.fill_tso) leaves the TCP
+   checksum for the NIC to complete, so it cannot go as it is (the router
+   sends a packet of one segment the plain way). A [fill] that wrote
+   nothing is an error, counted by the caller (audit router-4). *)
 let write_tso_frame t mac ~mss ~size fill =
   let frame = Cstruct.create (14 + size) in
   Cstruct.blit_from_string (Macaddr.to_octets mac) 0 frame 0 6;
   Cstruct.blit_from_string (Macaddr.to_octets (N.mac t.nic)) 0 frame 6 6;
   Cstruct.BE.set_uint16 frame 12 0x0800;
   let n = fill (Cstruct.shift frame 14) in
-  if n <= 0 then Lwt.return (Ok ())
-  else if 14 + n <= N.max_tx_frame then
-    N.write t.nic ~size:(14 + n) (fun b ->
-        Cstruct.blit frame 0 b 0 (14 + n);
-        14 + n)
+  if n <= 0 then Lwt.return (Error `Invalid_length)
   else N.write_tso t.nic ~mss (Cstruct.sub frame 0 (14 + n))
 
 (* Send one IPv4 packet that [fill] writes (returning its length) towards

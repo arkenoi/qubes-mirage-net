@@ -417,12 +417,17 @@ time, once the steps above pass.
   peer's MSS. The router writes such a packet as mirage-nat does but for
   the TCP checksum (`Router.fill_tso`): the driver seeds that field and
   the NIC completes it per segment, so a sum over up to 64 KB would be
-  thrown away; one that fits a frame goes as it is, with its sum. Like
+  thrown away; one whose payload is a single segment of the client's
+  size, in one frame, goes as it is, with its sum (a short frame of two
+  segments or more goes to the NIC too). Like
   every packet the router forwards, they leave without
   DF: mirage-nat rewrites the flags, as in qubes-mirage-firewall. A GSO
   frame that is not TCP, or whose segment size is under 256 bytes (one
   frame would be thousands of segments), goes the plain way, where DF
-  (which Linux sets) drops it. `liteqube.NetStatus` counts `gso_frames`
+  (which Linux sets) drops it: the router writes nothing, and the driver
+  refuses the frame that would be the Ethernet header alone, so nothing
+  goes on the wire and it counts in `uplink_write_errors` too (as does any
+  packet the router cannot write). `liteqube.NetStatus` counts `gso_frames`
   and `gso_refused`; in `offload=[...]`, `tso_refused` counts frames the
   driver would not take (a segment size too large for 1514-byte frames:
   a client MTU over 1500), and `uplink_write_errors` any failed uplink
@@ -539,7 +544,8 @@ time, once the steps above pass.
 
 - **slirp** (`test-virtio.sh`): DHCP from QEMU and a renew; 16 MB down and
   up with SHA-256 checks; 4 MB TCP echo; `write` argument validation
-  (sizes 0, 1515, 9000, fill > size, fill 0).
+  (sizes 0, 1515, 9000, fill > size, fill 0, a fill of an Ethernet header
+  alone).
 - **raw** (`test-peer.sh raw none|split|jumbo`): the igb wired to
   `rawpeer.py`, which controls every byte and audits every frame the guest
   sends: at least 60 bytes, valid IP/TCP/UDP/ICMP checksums, zero padding (no
@@ -611,9 +617,12 @@ time, once the steps above pass.
     client's, go through NAT whole and leave cut by the NIC at the
     client's size (21, 20 and 21 segments counted); QEMU's TCP takes every
     segment and the host echoes the payload back whole. A 1000-byte one
-    goes out as it is; one at segment size 100 is not sent by TSO
-    (`gso_refused`); one at 1461, whose segments would pass 1514 bytes, is
-    refused by the driver (`tso_refused`). A self-test in the guest
+    at 1448 goes out as it is; a 1000-byte one at 500, which fits a frame,
+    goes to the NIC all the same and leaves as two segments; one at
+    segment size 100 is not sent by TSO (`gso_refused`), and nothing for
+    it reaches the wire (one `uplink_write_errors`); one at 1461, whose
+    segments would pass 1514 bytes, is refused by the driver
+    (`tso_refused`). A self-test in the guest
     checks that `fill_tso` writes mirage-nat's bytes but for the TCP
     checksum (with and without timestamps), and leaves a packet with IP
     options to mirage-nat. (QEMU ignores the checksum seed, as it ignores
@@ -625,8 +634,9 @@ time, once the steps above pass.
     wants one of 4 segments or more); the test client checks each one's
     IP and TCP checksums, cuts it again, and the echoes arrive whole. A
     self-test in the guest runs Gro's rules on packets it builds, a batch
-    a case (25): what merges; what each of a gap, another
-    acknowledgement, window or TTL, other TCP options, a longer or
+    a case (27): what merges; two connections on the same ports but
+    another server or another client, not merged; what each of a gap,
+    another acknowledgement, window or TTL, other TCP options, a longer or
     shorter segment, PSH, FIN, RST, SYN, URG, no ACK, IP options, a
     fragment, the 64 KB cap and a ninth connection sends, in order; a
     link backed up mid-batch or at the batch's end gets the segments as
@@ -1020,7 +1030,7 @@ audit's fixes, before the first boot on Xen: idle polling, offloaded client
 checksums, EEE off, short link flaps, the DHCP xid, the larger RX ring, RX
 checksum offload, the netback upgrade, TSO, client GSO and GRO. 16
 findings, 2 of them duplicates (notes: `docs/audit-2026-12-15/findings.md`):
-10 fixed, 1 in part, 3 open. Each was checked against the code by the
+13 fixed, 1 in part, none open. Each was checked against the code by the
 session that fixed it, not by a second reviewer. Fixed:
 
 - **important**: mirage-xen's main loop armed a new sleep only on an
@@ -1062,16 +1072,22 @@ session that fixed it, not by a second reviewer. Fixed:
   uplink side of the checksum check stopped checking (a self-test now
   calls the router's two checks, and fails for each of four broken
   versions).
+- **minor**: a GSO frame that fit one Ethernet frame left as one segment
+  even when its payload was larger than the client's segment size, its
+  peer's MSS or its path MTU (`--client-gso`); the choice is now made on
+  the payload. A frame the router could not write (a refused GSO frame,
+  DF over the MTU: a hostile client could send them without
+  `--client-gso`) put a 60-byte empty IPv4 frame on the LAN, not counted;
+  the driver now refuses a frame of no more than an Ethernet header, and
+  it counts in `uplink_write_errors`. Both with router suite checks that
+  fail without the fix.
 - **nit**: offloaded client packets were summed in full before the
   one-word test, which now comes first (cost only; the same packets are
-  taken).
+  taken); the GRO self-test never varied the addresses (two cases now
+  do, and fail if the connection's key drops them).
 
 In part: a client is still not disconnected after repeated ring faults
-(only its own traffic stops). Open: a GSO frame that fits one Ethernet
-frame leaves as one segment even when larger than the client's segment
-size (`--client-gso`); a refused GSO frame puts a 60-byte header-only frame
-on the LAN (`--client-gso`; a hostile client without it); the GRO self-test
-never varies the addresses.
+(only its own traffic stops).
 
 A review of these fixes by one more agent (Claude Fable, read-only) found
 nothing that blocks the first boot: 2 minor findings and 5 nits (R1-R7 in

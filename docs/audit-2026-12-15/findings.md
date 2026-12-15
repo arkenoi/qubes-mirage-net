@@ -21,11 +21,11 @@ a second reviewer. Nothing here has run on Xen or an I226.
 | driver-4 | nit | all | fixed: nic.ml's header |
 | router-1 | important | all | same as clients-2 |
 | router-2 | important | all | same as clients-1 |
-| router-3 | minor | client-gso | open (--client-gso only) |
-| router-4 | minor | client-gso | open (--client-gso; a hostile client in plain mode too) |
+| router-3 | minor | client-gso | fixed: transmit_uplink sends a GSO frame the plain way only when its payload is at most the client's segment size and it fits a frame; anything else goes to Nic.write_tso, which Uplink.write_tso_frame now always uses (fill_tso's partial checksum cannot go as it is). The router suite's gso_echo(1000, 500) wants tso_frames 1 and tso_segments 2, and fails without the fix |
+| router-4 | minor | client-gso | fixed: Nic.write refuses a fill of 14 bytes or fewer (Ethernet.write's header for a payload fill that returned 0) with Invalid_length, counted by Uplink.send_ipv4 in uplink_write_errors; Uplink.write_tso_frame returns Invalid_length for a fill of 0. Tests: write-validation's fill 14 case, and the router suite's gso_echo(8000, 100) wants exactly one uplink_write_errors (fails without the fix) |
 | router-5 | minor | all | fixed: test-virtio's verify_unit calls the router's two checks (Router.verify_from_uplink and verify_from_client) with 17 cases; it fails for the fragment guard removed, the verdict trusted for other protocols, sender_offload on the uplink, and the verdict wired on |
 | router-6 | minor | plain | fixed: a router-plain suite runs the router checks with --client-gro off |
-| router-7 | nit | client-gro | open |
+| router-7 | nit | client-gro | fixed: gro_unit has two more cases, the same ports with another source and with another destination address, each wanting no merge; both fail with a flow key of ports only |
 | router-8 | nit | all | fixed: with sender_offload the one-word test comes first (netcore/verify.ml), the same packets taken |
 
 ## clients: client links, netback 2.1.9 and mirage-xen 9.0.1
@@ -286,7 +286,7 @@ File: `netcore/log_limit.ml` 9-11; unikernel/duniverse/mirage-net-xen/lib/netif.
 
 ### router-3 (minor, client-gso): A client GSO frame that fits 1514 bytes is sent as one segment even when its payload exceeds the client's segment size
 
-Status: open (--client-gso only).
+Status: fixed: transmit_uplink sends a GSO frame the plain way only when its payload is at most the client's segment size and it fits a frame; anything else goes to Nic.write_tso, which Uplink.write_tso_frame now always uses (fill_tso's partial checksum cannot go as it is). The router suite's gso_echo(1000, 500) wants tso_frames 1 and tso_segments 2, and fails without the fix.
 
 File: `netcore/router.ml` 223-224; netcore/uplink.ml:151-156; README.md:391-395
 
@@ -304,7 +304,7 @@ File: `netcore/router.ml` 223-224; netcore/uplink.ml:151-156; README.md:391-395
 
 ### router-4 (minor, client-gso): A refused GSO frame (or any marshal failure) puts a 60-byte header-only frame on the LAN and is not counted as a write error
 
-Status: open (--client-gso; a hostile client in plain mode too).
+Status: fixed: Nic.write refuses a fill of 14 bytes or fewer (Ethernet.write's header for a payload fill that returned 0) with Invalid_length, counted by Uplink.send_ipv4 in uplink_write_errors; Uplink.write_tso_frame returns Invalid_length for a fill of 0. Tests: write-validation's fill 14 case, and the router suite's gso_echo(8000, 100) wants exactly one uplink_write_errors (fails without the fix).
 
 File: `netcore/router.ml` 147-154, 231-238; unikernel/duniverse/ethernet/src/ethernet.ml:112-113; igc/nic.ml:563-565; README.md:396-399
 
@@ -358,7 +358,7 @@ File: `scripts/test-peer.sh` 38
 
 ### router-7 (nit, client-gro): gro_unit never varies the IP addresses, so a flow key without addresses would pass
 
-Status: open.
+Status: fixed: gro_unit has two more cases, the same ports with another source and with another destination address, each wanting no merge; both fail with a flow key of ports only.
 
 File: `test-virtio/unikernel.ml` 725-727; netcore/gro.ml:187-191
 

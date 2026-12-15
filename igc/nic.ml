@@ -631,7 +631,13 @@ let rec write t ~size fill =
          padding must not leak an earlier frame's bytes. *)
       Cstruct.memset (Cstruct.sub slot_buf 0 (max size min_frame)) 0;
       let len = fill (Cstruct.sub slot_buf 0 size) in
-      if len <= 0 || len > size then Lwt.return (Error `Invalid_length)
+      (* 14 bytes or fewer: no more than an Ethernet header. Ethernet.write
+         adds its 14 to what the payload's fill returns, 0 when it had
+         nothing to write (a packet the router could not marshal: DF over
+         the MTU, ...), and padded to 60 bytes it would go on the wire as
+         an empty IPv4 frame (audit router-4). Refused, the caller counts
+         it (uplink_write_errors). *)
+      if len <= 14 || len > size then Lwt.return (Error `Invalid_length)
       else begin
         let len = max len min_frame in
         let d = tx_desc t i in

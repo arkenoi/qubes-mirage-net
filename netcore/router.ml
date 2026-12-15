@@ -217,17 +217,22 @@ let rec transmit_uplink ?gso t packet =
   match (gso, transport) with
   | Some mss, `TCP (tcp, payload) when mss >= min_gso_mss ->
       (* a client's GSO frame (up to 64 KB of TCP): the NIC cuts it into
-         segments of the client's own size; one that fits a frame goes as
-         it is, with its checksum *)
+         segments of the client's own size. Only one whose payload is a
+         single such segment, in one frame, goes the plain way, with its
+         checksum; a short frame with more than one segment's payload goes
+         to the NIC too (audit router-3: the choice was on the frame's size
+         alone, and such a frame left as one segment over the size the
+         client asked for, its peer's MSS or its path MTU). *)
       t.counters.gso_frames <- t.counters.gso_frames + 1;
       let whole = 14 + 20 + Gro.tcp_header_size tcp + Cstruct.length payload in
-      let fill = if whole > Igc.Nic.max_tx_frame then fill_tso packet ~peer:dst else fill_whole packet ~peer:dst in
-      Lwt.catch
-        (fun () -> Uplink.send_ipv4 ~tso_mss:mss t.uplink ~dst ~size:0xffff fill)
-        (fun ex ->
-          Log.msg (level_for "uplink send") (fun f ->
-              f "Failed to send a GSO frame to %a on the uplink: %s" Ipaddr.V4.pp dst (Printexc.to_string ex));
-          Lwt.return_unit)
+      if Cstruct.length payload <= mss && whole <= Igc.Nic.max_tx_frame then transmit_uplink t packet
+      else
+        Lwt.catch
+          (fun () -> Uplink.send_ipv4 ~tso_mss:mss t.uplink ~dst ~size:0xffff (fill_tso packet ~peer:dst))
+          (fun ex ->
+            Log.msg (level_for "uplink send") (fun f ->
+                f "Failed to send a GSO frame to %a on the uplink: %s" Ipaddr.V4.pp dst (Printexc.to_string ex));
+            Lwt.return_unit)
   | Some _, _ ->
       t.counters.gso_refused <- t.counters.gso_refused + 1;
       transmit_uplink t packet

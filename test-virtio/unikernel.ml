@@ -123,7 +123,10 @@ let write_validation nic =
   let* c = expect "size 9000" 9000 (fun _ -> 60) in
   let* d = expect "fill > size" 100 (fun _ -> 101) in
   let* e = expect "fill 0" 100 (fun _ -> 0) in
-  let ok = a && b && c && d && e in
+  (* an Ethernet header alone: what Ethernet.write returns for a payload
+     fill that wrote nothing (audit router-4) *)
+  let* f = expect "fill 14 (a header only)" 100 (fun _ -> 14) in
+  let ok = a && b && c && d && e && f in
   Log.info (fun m -> m "TEST write-validation %s" (if ok then "ok" else "FAIL"));
   Lwt.return_unit
 
@@ -1081,9 +1084,13 @@ module Main (Client : Mirage_net.S) = struct
 
   let gro_unit () =
     let open Netcore in
-    let src = Ipaddr.V4.of_string_exn "192.0.2.1" and dst = Ipaddr.V4.of_string_exn "10.137.0.50" in
-    let pkt ?(port = 40000) ?(ack = 1) ?(window = 1000) ?(ttl = 63) ?(psh = false) ?(fin = false) ?(rst = false)
-        ?(syn = false) ?(urg = false) ?(has_ack = true) ?(ip_options = false) ?(off = 0x4000) ?ts seq len =
+    let src0 = Ipaddr.V4.of_string_exn "192.0.2.1" and dst = Ipaddr.V4.of_string_exn "10.137.0.50" in
+    (* another server, and another client (audit router-7: a connection is
+       its addresses as well as its ports) *)
+    let src1 = Ipaddr.V4.of_string_exn "192.0.2.2" and dst1 = Ipaddr.V4.of_string_exn "10.137.0.51" in
+    let pkt ?(src = src0) ?(dst = dst) ?(port = 40000) ?(ack = 1) ?(window = 1000) ?(ttl = 63) ?(psh = false)
+        ?(fin = false) ?(rst = false) ?(syn = false) ?(urg = false) ?(has_ack = true) ?(ip_options = false)
+        ?(off = 0x4000) ?ts seq len =
       let payload = Cstruct.create len in
       for i = 0 to len - 1 do
         Cstruct.set_uint8 payload i ((seq + i) mod 251)
@@ -1161,6 +1168,14 @@ module Main (Client : Mirage_net.S) = struct
           `Batch,
           [ pkt 1000 1460; pkt ~port:40001 5000 1460; pkt 2460 1460; pkt ~port:40001 6460 1460 ],
           [ s 1000 2920 2; s ~port:40001 5000 2920 2 ] );
+        ( "same ports, another server",
+          `Batch,
+          [ pkt 1000 1460; pkt ~src:src1 2460 1460 ],
+          [ s 1000 1460 1; s 2460 1460 1 ] );
+        ( "same ports, another client",
+          `Batch,
+          [ pkt 1000 1460; pkt ~dst:dst1 2460 1460 ],
+          [ s 1000 1460 1; s 2460 1460 1 ] );
         ( "nine connections",
           `Batch,
           nine,
@@ -1362,10 +1377,10 @@ module Main (Client : Mirage_net.S) = struct
         let c = Router.counters r in
         let s = N.get_stats_counters (Uplink.nic uplink) in
         Log.info (fun m ->
-            m "debug %a rx %ld tx %ld; router bad_checksum=%d csum_offloaded=%d csum_by_nic=%d gso_frames=%d gso_refused=%d gro_frames=%d gro_segments=%d unparseable=%d dns_redirected=%d arp_drops=%d ms=%Ld"
+            m "debug %a rx %ld tx %ld; router bad_checksum=%d csum_offloaded=%d csum_by_nic=%d gso_frames=%d gso_refused=%d gro_frames=%d gro_segments=%d unparseable=%d dns_redirected=%d arp_drops=%d uplink_write_errors=%d ms=%Ld"
               N.pp_state (Uplink.nic uplink) s.rx_pkts s.tx_pkts c.bad_checksum !Netcore.Verify.offloaded
               !Netcore.Verify.nic_checked c.gso_frames c.gso_refused c.gro_frames c.gro_segments c.unparseable c.dns_redirected
-              (Uplink.arp_drops uplink) (Int64.div (now ()) 1_000_000L)));
+              (Uplink.arp_drops uplink) (Uplink.write_errors uplink) (Int64.div (now ()) 1_000_000L)));
     every 10 (fun () -> mem "periodic");
     Log.info (fun m -> m "TEST router-ready");
     fst (Lwt.wait ())
