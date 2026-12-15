@@ -7,8 +7,9 @@ the timer heap only in Time.select_next, which it calls only when no thread
 is paused and no event channel is pending. The driver's poller pauses after
 every poll that found frames, so under sustained receive no sleep started
 meanwhile ever fired (the driver's TX-slot waits, DHCP's timers, the
-notification debounce), and a client qube that kept its event channel
-pending on every iteration could stop the poller itself. The same change is
+notification debounce), and, by reading the code (not observed), a
+client qube that kept its event channel pending on every iteration could
+stop the poller itself. The same change is
 made to mirage-solo5 for the QEMU tests
 (patches/mirage-solo5-0.10.0-sleepers.patch), where test-virtio's
 sleep-unit self-test checks it.

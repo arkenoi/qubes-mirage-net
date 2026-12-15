@@ -68,9 +68,11 @@ packets waiting for ARP (so at most 64 lookups of addresses that have not
 answered before), 16 echo replies, and 256 frames waiting on each client's
 ring. Each frame from a client is handled on its own thread (netback 2.1.9
 would wait for it, see `unikernel/clients.ml`), held only while it waits
-for ARP, a TX descriptor or a `dsthost=` lookup, and at most 64 of one
-client's frames wait at once: past that they are dropped
-(`client_busy_drops`). A qrexec
+for ARP, a TX descriptor or a `dsthost=` lookup (a frame that waits can be
+overtaken by the client's later ones, as with netback 2.1.6 and in
+qubes-mirage-firewall), and at most 256 of one client's frames wait at
+once, more than the 64 ARP and 64 TX-descriptor waits together: past that
+they are dropped (`client_busy_drops`). A qrexec
 message is at most 64 KiB (its length is checked before it is read); calls
 come from dom0 only, and the rings of this qube's own calls are 1 and 2
 KiB, inside the one page it shares; a call's vchan that its peer keeps
@@ -945,7 +947,7 @@ Left open (documented, judged not worth an untestable change):
   (inherited; Linux netvms keep established flows too).
 - From the third round: while the router's own lookup of a `dsthost=` name
   gets no answer (a silent resolver), every client packet that reaches the
-  rule sends its own query and waits up to 5 s, at most 64 of a client's
+  rule sends its own query and waits up to 5 s, at most 256 of a client's
   at once (since 2026-12-15: the cap on a client's waiting frames); replies are matched by DNS id alone, so of two lookups in flight
   with the same id one times out (and its packets are dropped). A name
   that does not exist costs one query: the answer is cached. Inherited
@@ -985,8 +987,9 @@ session that fixed it, not by a second reviewer. Fixed:
   iteration with no paused thread and no pending event. The driver's
   poller pauses after every poll that finds frames, so under sustained
   receive no timer started meanwhile fired (the driver's TX-slot waits,
-  DHCP, the notification debounce), and a client qube keeping its event
-  channel pending could stop the poller itself
+  DHCP, the notification debounce), and, by reading the code (not
+  observed), a client qube keeping its event channel pending could stop
+  the poller itself
   (`patches/mirage-xen-9.0.1-sleepers.patch`; the same for the QEMU image,
   with a self-test that fails without it).
 - **important**: the ring library took a client's 32-bit `req_prod` with
@@ -996,9 +999,9 @@ session that fixed it, not by a second reviewer. Fixed:
   code is the same in qubes-mirage-firewall).
 - **important**: netback 2.1.9 waits for each frame's handler, so one
   client packet waiting up to 8 s for ARP held all of that client's
-  traffic, and a close in that time let the netback touch the unmapped
-  rings. Handlers run on their own again, at most 64 waiting per client
-  (`client_busy_drops`).
+  traffic, and, by reading the netback (not observed), a close in that
+  time could let it touch the unmapped rings. Handlers run on their own
+  again, at most 256 waiting per client (`client_busy_drops`).
 - **important**: the log limit named the netback's 2.1.6 source; 2.1.9's
   per-request warnings and errors reached the console unlimited, and
   console writes stall the unikernel.

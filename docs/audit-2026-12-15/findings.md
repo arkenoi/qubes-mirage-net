@@ -12,7 +12,7 @@ a second reviewer. Nothing here has run on Xen or an I226.
 | id | severity | configuration | status |
 |---|---|---|---|
 | clients-1 | important | all | fixed in part: warnings and errors of the netback's sources are limited (netcore/log_limit.ml), README corrected; a client is still not disconnected after repeated ring faults (its own traffic stops) |
-| clients-2 | important | all | fixed: each frame's handler runs on its own, at most 64 of a client's waiting at once, the rest dropped and counted (client_busy_drops; unikernel/clients.ml) |
+| clients-2 | important | all | fixed: each frame's handler runs on its own, at most 256 of a client's waiting at once (above the 64 ARP and 64 TX-descriptor waits, so a LAN scan cannot reach it), the rest dropped and counted (client_busy_drops; unikernel/clients.ml) |
 | clients-3 | important | all | fixed in part, by the clients-2 change (the callback no longer sleeps, so the listener's cancel and the ring checks work as before); the netback patch does not add the suggested check after the callback |
 | clients-4 | important | all | fixed: patches/shared-memory-ring-3.2.1-indices.patch |
 | driver-1 | important | all | fixed: patches/mirage-xen-9.0.1-sleepers.patch, and the same for the QEMU image (patches/mirage-solo5-0.10.0-sleepers.patch) with a self-test that fails without it |
@@ -50,7 +50,7 @@ File: `netcore/log_limit.ml` 9-11, 20-21 (with unikernel/duniverse/mirage-net-xe
 
 ### clients-2 (important, all): 2.1.9 awaits the listen callback, so one client packet waiting for ARP or a dsthost lookup freezes that client's whole upstream for up to about 8 s
 
-Status: fixed: each frame's handler runs on its own, at most 64 of a client's waiting at once, the rest dropped and counted (client_busy_drops; unikernel/clients.ml).
+Status: fixed: each frame's handler runs on its own, at most 256 of a client's waiting at once (above the 64 ARP and 64 TX-descriptor waits, so a LAN scan cannot reach it), the rest dropped and counted (client_busy_drops; unikernel/clients.ml).
 
 File: `unikernel/clients.ml` 172-181 (with unikernel/duniverse/mirage-net-xen/lib/netif.ml:857-881; netcore/uplink.ml:224-237; README.md:69-72, 289-296)
 

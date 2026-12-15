@@ -47,8 +47,11 @@ let max_pending_writes = 256
 let max_large_pending = 4
 
 (* Handlers of one client's frames that may sleep at once, and frames
-   dropped because that many were sleeping (all clients). *)
-let max_sleeping = 64
+   dropped because that many were sleeping (all clients). Above the
+   uplink's 64 ARP waits and the driver's 64 TX-slot waits together, so that
+   only `dsthost=` lookups can reach it: at the cap every frame of the
+   client is dropped, the gateway's too. *)
+let max_sleeping = 256
 let busy_drops = ref 0
 
 class client_iface eth backend ~domid ~(gateway_ip : Ipaddr.V4.t) ~client_ip client_mac =
@@ -175,13 +178,14 @@ let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qube
      frame and answers the client's TX requests, and the router can sleep on
      a frame: up to about 8 s while ARP looks for a next hop that does not
      answer, or waiting for a TX descriptor or a dsthost lookup. One such
-     frame held all of this client's traffic, and a close during the sleep
-     let the netback touch the unmapped rings afterwards (2026-12-15 audit,
-     clients-2 and clients-3). So each handler runs on its own, as with
-     netback 2.1.6 and in qubes-mirage-firewall: one that does not sleep
-     still finishes before the next frame is read, so order is kept. At most
-     [max_sleeping] of this client's handlers sleep at once; frames past that
-     are dropped and counted. *)
+     frame held all of this client's traffic, and by reading the netback (not
+     observed) a close during the sleep could let it touch the unmapped rings
+     afterwards (2026-12-15 audit, clients-2 and clients-3). So each handler
+     runs on its own, as with netback 2.1.6 and in qubes-mirage-firewall: one
+     that does not sleep still finishes before the next frame is read, so
+     order is kept, but one that sleeps can be overtaken by the client's
+     later frames. At most [max_sleeping] of this client's handlers sleep at
+     once; frames past that are dropped and counted. *)
   let sleeping = ref 0 in
   let detach handle =
     if !sleeping >= max_sleeping then incr busy_drops
