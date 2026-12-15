@@ -3,25 +3,30 @@
 build::
 	@grep -q '(libraries igc netcore ' dune.build || sed -i 's/(libraries /(libraries igc netcore /' dune.build
 
-# The netback takes GSO frames from clients only with the first patch, and
-# stops when a client closes while a callback sleeps only with the second
-# (see their headers): applied once, checked on every build. The second's
-# context has lines the first changes, so once the second is applied the
-# first no longer reverses cleanly: the second is checked first, and stands
-# for both. Each is tried dry first, so one that does not fit (after make
-# pull fetched another version) stops the build without touching the tree.
-NETXEN_PATCH = ../patches/mirage-net-xen-2.1.9-client-gso.patch
-NETXEN_CLOSE_PATCH = ../patches/mirage-net-xen-2.1.9-close.patch
+# The netback's patches, in the order they stack (see their headers): GSO
+# frames from clients; a stop when a client closes while a callback sleeps;
+# an answer for every request taken. Applied once, checked on every build. A
+# later patch's context has lines an earlier one changes, so once it is
+# applied the earlier ones no longer reverse cleanly: the list is checked
+# from its end, the last patch that reverses stands for it and all before
+# it, and only the ones after it are applied. Each is tried dry first, so
+# one that does not fit (after make pull fetched another version) stops the
+# build without touching the tree.
+NETXEN_PATCHES = ../patches/mirage-net-xen-2.1.9-client-gso.patch \
+                 ../patches/mirage-net-xen-2.1.9-close.patch \
+                 ../patches/mirage-net-xen-2.1.9-unanswered.patch
 build::
-	@d=duniverse/mirage-net-xen; \
-	if patch -s -f -R --dry-run -p1 -d $$d < $(NETXEN_CLOSE_PATCH) >/dev/null 2>&1; then :; \
-	else \
-	  if patch -s -f -R --dry-run -p1 -d $$d < $(NETXEN_PATCH) >/dev/null 2>&1; then :; \
-	  else echo " ↳ patch mirage-net-xen: $(NETXEN_PATCH)"; \
-	    { patch -s -f --dry-run -p1 -d $$d < $(NETXEN_PATCH) >/dev/null && patch -s -f -p1 -d $$d < $(NETXEN_PATCH); } || exit 1; fi; \
-	  echo " ↳ patch mirage-net-xen: $(NETXEN_CLOSE_PATCH)"; \
-	  { patch -s -f --dry-run -p1 -d $$d < $(NETXEN_CLOSE_PATCH) >/dev/null && patch -s -f -p1 -d $$d < $(NETXEN_CLOSE_PATCH); } || exit 1; \
-	fi
+	@d=duniverse/mirage-net-xen; rev=; for p in $(NETXEN_PATCHES); do rev="$$p $$rev"; done; \
+	k=$(words $(NETXEN_PATCHES)); \
+	for p in $$rev; do \
+	  if patch -s -f -R --dry-run -p1 -d $$d < $$p >/dev/null 2>&1; then break; fi; \
+	  k=$$((k - 1)); \
+	done; \
+	i=0; for p in $(NETXEN_PATCHES); do \
+	  i=$$((i + 1)); [ $$i -le $$k ] && continue; \
+	  echo " ↳ patch mirage-net-xen: $$p"; \
+	  { patch -s -f --dry-run -p1 -d $$d < $$p >/dev/null && patch -s -f -p1 -d $$d < $$p; } || exit 1; \
+	done
 
 # Two fixes from the 2026-12-15 audit (see each patch's header): new sleeps
 # armed on every main-loop iteration, and bounded, wrapping ring indices.

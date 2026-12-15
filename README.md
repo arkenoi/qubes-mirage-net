@@ -113,6 +113,9 @@ build stops if a patch neither applies nor is applied):
 `patches/mirage-net-xen-2.1.9-client-gso.patch` (GSO from clients),
 `patches/mirage-net-xen-2.1.9-close.patch` (the netback stops when a
 client closes while a frame's callback sleeps, and passes a cancel on),
+`patches/mirage-net-xen-2.1.9-unanswered.patch` (every TX request the
+netback takes is answered, so a malformed one no longer costs the client
+a ring slot for good),
 `patches/mirage-xen-9.0.1-sleepers.patch` (new sleeps armed on every
 main-loop iteration) and `patches/shared-memory-ring-3.2.1-indices.patch`
 (ring indices bounded and wrapped); `test-virtio/Makefile.user` applies
@@ -265,7 +268,14 @@ add liteqube's own (core-tor to core-net) if that is missing.
    not map for devices". Any driver failure leaves the qube up in a
    degraded mode, so `status` (`FAILED: ...`) says why.
 6. **Clients**: `add client vif ...`, `Client ... ready`. Then from a client
-   qube: ping, DNS (10.139.1.1 → the LAN's resolver), browsing.
+   qube: ping, DNS (10.139.1.1 → the LAN's resolver), browsing. A Windows
+   HVM client is not expected to work: its PV network driver runs a close
+   cycle before it connects, which the 2.1.9 backend does not answer, so
+   the guest wedges (mirage-net-xen#121 and #129, both open, fix this in
+   the backend; neither is in this tree). A backend that answers a close
+   also leaves the vif's XenStore entry in place, and `unikernel/clients.ml`
+   (as qubes-mirage-firewall) drops a client only when that entry goes, so
+   taking either fix needs a close signal from the backend as well.
 
 Kernel options (`qvm-prefs core-net-u kernelopts -- '...'`, kept
 non-empty; the `--` lets qvm-prefs take a value that starts with `--`):
@@ -440,11 +450,12 @@ time, once the steps above pass.
   guest inject such frames (the netfront's partial checksum included)
   into a connection of the test client's: the host's echo server must
   return them whole, cut at the client's size (counted segments). The
-  netback patch itself has not run: Xen only. Known gap, in 2.1.9 itself:
-  a client whose slot sizes do not add up, or whose grants cannot be
-  copied, gets no answer for some of its slots (the extra_info slot, the
-  fragments after a failed copy), so its own ring fills and its link
-  stalls; nobody else's.
+  netback patch itself has not run on Xen; the native netback suite runs
+  the GSO path's extra slots. A client whose slot sizes do not add up, or
+  whose grants cannot be copied, got no answer for some of its slots in
+  2.1.9 (the extra_info slot, the fragments after a failed copy), so its
+  own ring filled and its link stalled; they are answered now
+  (`patches/mirage-net-xen-2.1.9-unanswered.patch`, R4 below).
 - **Coalescing towards client qubes** (a software GRO), EXPERIMENTAL, off
   by default (`--client-gro=true`; it has never run on Xen). The
   download direction: consecutive TCP segments of one connection, met in
@@ -538,7 +549,10 @@ time, once the steps above pass.
   `liteqube.WifiMonitor` and `liteqube.WifiRequestAP` (above), and
   `liteqube.NetStatus` (one line: link, address, counters including
   `rx_busy_drops`, `arp_drops`, `link_down_drops`, `uplink_write_errors`,
-  `tx_holds`, `client_busy_drops`, `async_errors`, free
+  `tx_holds`, `client_busy_drops`, `client_tx_null` (TX requests from
+  clients that nothing else answered, answered NULL: malformed requests),
+  `client_tx_unreadable` (client packets dropped because a fragment's
+  grant copy failed), `async_errors`, free
   memory, and the notifications: last state sent, calls, failures, refused
   dom0 services, refused `TorSetAP` calls or `torsetap=off`; or
   `FAILED: why`). A service name may come with a `+argument`. Calls from
@@ -704,6 +718,27 @@ time, once the steps above pass.
   32-bit wrap) and its notification check against Xen's macro (the
   frontend's `rsp_event` inside, ahead, just past the wrap): 12 checks;
   unpatched, 8 fail.
+- **netback** (`test-netback.sh`): the vendored netback as patched
+  (mirage-net-xen's library, with the patched ring) built natively, with
+  stand-ins for mirage-xen (grant copy and mapping, event channels) and
+  io-page in `test-netback/`, and the test playing the client's netfront:
+  it writes TX requests into the shared ring and reads the responses.
+  Honest traffic (one-slot, three-slot and GSO packets): delivered whole,
+  each request answered once with its own id, a NULL for each extra slot
+  and no other, every slot back. A request that does not parse (an offset
+  past the page), a grant copy that fails in the middle of a GSO packet, a
+  GSO packet whose sizes do not add up: every request answered, counted,
+  the ring's 256 slots all back, the next packet through; 300 requests
+  that do not parse, then a packet that still goes through. A close while
+  a callback sleeps: nothing written to the rings after the teardown, the
+  listener ends; a cancel of the listener while a callback sleeps: it
+  ends with `Canceled`. 13 checks. Without the R4 patch 7 fail (after the
+  300 bad requests the client has 0 of its 256 slots); with only the GSO
+  patch, as upstream 2.1.9 on these paths, 9 fail (after the close the
+  netback writes the TX ring and handles the next two frames; the cancel
+  is swallowed and the listener runs on). Only the netback's TX side and
+  its close are tested; its RX side (writes to clients), XenStore and the
+  real hypervisor are not.
 - **router-plain** (`test-peer.sh router-plain`): the router suite in the
   default configuration, `--client-gro` off, since the suite above runs
   with it on: the same checks, with GRO's replaced by one that nothing was
@@ -1065,8 +1100,9 @@ session that fixed it, not by a second reviewer. Fixed:
   cancel. The callback sleeps again now, while the NIC's TX ring is short
   of room (R1 below), so the netback checks the device is open before
   each frame and after the callbacks, and passes a cancel on
-  (`patches/mirage-net-xen-2.1.9-close.patch`; by reading the code, Xen
-  only: no test runs the netback).
+  (`patches/mirage-net-xen-2.1.9-close.patch`; found by reading the code,
+  since observed in the native netback suite: without the patch the
+  netback writes the TX ring after the close and the cancel is lost).
 - **important**: the log limit named the netback's 2.1.6 source; 2.1.9's
   per-request warnings and errors reached the console unlimited, and
   console writes stall the unikernel.
@@ -1107,8 +1143,17 @@ its 64 waiters were dropped, the other clients' and the netvm's own
 included, and the review's "as in qubes-mirage-firewall" did not hold (the
 firewall waits for room on its uplink). The netback's callback now waits
 for room in the TX ring (see *Memory*); the router suite reproduces the
-drops without the wait. Open: a request the netback takes without
-answering shrinks that client's ring for good, without a counter (R4).
+drops without the wait. R4, a request the netback takes without answering
+shrinks that client's ring for good, without a counter: every request
+taken is now answered (`patches/mirage-net-xen-2.1.9-unanswered.patch`):
+a fragment whose grant copy fails no longer leaves the rest of its packet
+unanswered, and whatever is still owed at the end of a batch (a request
+that does not parse, the extra slots of a malformed packet) is answered
+NULL, which Linux's netfront and Windows' xenvif skip before they look at
+the id; counted in `client_tx_null` and `client_tx_unreadable`. The native
+netback suite shows each path, with and without the patch. A client that
+keeps sending malformed requests stays connected (Linux's netback would
+disable its vif; with 2.1.9 a close ejects the device for good).
 
 Two more agents (Claude, read-only) reviewed the R1 fix (commit bf3ad35),
 each finding checked by a third that tried to refute it. On the netback
@@ -1143,6 +1188,7 @@ review beyond their tests.
   handler's request id, and each chunk's own length in `send`).
 - `patches/mirage-net-xen-2.1.9-client-gso.patch`,
   `patches/mirage-net-xen-2.1.9-close.patch`,
+  `patches/mirage-net-xen-2.1.9-unanswered.patch`,
   `patches/mirage-xen-9.0.1-sleepers.patch`,
   `patches/mirage-solo5-0.10.0-sleepers.patch`,
   `patches/shared-memory-ring-3.2.1-indices.patch`: changes to

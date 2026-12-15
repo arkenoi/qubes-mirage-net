@@ -13,7 +13,7 @@ a second reviewer. Nothing here has run on Xen or an I226.
 |---|---|---|---|
 | clients-1 | important | all | fixed in part: warnings and errors of the netback's sources are limited (netcore/log_limit.ml), README corrected; a client is still not disconnected after repeated ring faults (its own traffic stops) |
 | clients-2 | important | all | fixed: each frame's handler runs on its own, at most 256 of a client's waiting at once (above the 64 ARP and 64 TX-descriptor waits, so a LAN scan cannot reach it), the rest dropped and counted (client_busy_drops; unikernel/clients.ml) |
-| clients-3 | important | all | fixed: the callback sleeps again since R1's fix (while the NIC's TX ring is short of room), so patches/mirage-net-xen-2.1.9-close.patch checks the device is open before each frame and after the callbacks, and passes Netback_shutdown and Lwt.Canceled on (by reading the code; no test runs the netback) |
+| clients-3 | important | all | fixed: the callback sleeps again since R1's fix (while the NIC's TX ring is short of room), so patches/mirage-net-xen-2.1.9-close.patch checks the device is open before each frame and after the callbacks, and passes Netback_shutdown and Lwt.Canceled on (found by reading the code). Since observed natively (scripts/test-netback.sh, the vendored netback built with stand-ins for mirage-xen): with only the GSO patch the netback writes the TX ring after the close and handles the next frames, and the cancel is swallowed; with the close patch neither happens |
 | clients-4 | important | all | fixed: patches/shared-memory-ring-3.2.1-indices.patch |
 | driver-1 | important | all | fixed: patches/mirage-xen-9.0.1-sleepers.patch, and the same for the QEMU image (patches/mirage-solo5-0.10.0-sleepers.patch) with a self-test that fails without it |
 | driver-2 | minor | all | fixed: link_flaps in liteqube.NetStatus; README names missed and no_desc |
@@ -68,7 +68,7 @@ File: `unikernel/clients.ml` 172-181 (with unikernel/duniverse/mirage-net-xen/li
 
 ### clients-3 (important, all): A callback that sleeps across the client's close lets the listen loop touch the unmapped rings, and it swallows the listener's cancel
 
-Status: fixed: the callback sleeps again since R1's fix (while the NIC's TX ring is short of room), so patches/mirage-net-xen-2.1.9-close.patch checks the device is open before each frame and after the callbacks, and passes Netback_shutdown and Lwt.Canceled on (by reading the code; no test runs the netback).
+Status: fixed: the callback sleeps again since R1's fix (while the NIC's TX ring is short of room), so patches/mirage-net-xen-2.1.9-close.patch checks the device is open before each frame and after the callbacks, and passes Netback_shutdown and Lwt.Canceled on (found by reading the code). Since observed natively (scripts/test-netback.sh, the vendored netback built with stand-ins for mirage-xen): with only the GSO patch the netback writes the TX ring after the close and handles the next frames, and the cancel is swallowed; with the close patch neither happens.
 
 File: `unikernel/duniverse/mirage-net-xen/lib/netif.ml` 429-430, 535-538, 546-548, 578-584, 757, 857-881 (with unikernel/clients.ml:185; netcore/router.ml:247-250)
 
@@ -432,7 +432,7 @@ One more agent (Claude Fable, read-only) reviewed the two fix commits: nothing t
 | R1 | minor | fixed: the netback's callback waits for room in the NIC's TX ring (Nic.wait_room, a reserve of 64 descriptors, up to 100 ms; netcore/client_frames.ml), counted in tx_holds; the router suite's flood with the NIC paused fails without it (280 write errors, 320 of 600 at the host). The finding's "matches qubes-mirage-firewall" does not hold: the firewall's uplink write waits for ring space, and with netback 2.1.8 or later its callbacks are awaited. Room is not handed out in turn (driver-1 of the review of bf3ad35, below, open), and a frame whose wait times out is written below the reserve |
 | R2 | minor | taken: patch header states it; three notification cases in scripts/test_ring.ml (unpatched, two fail) |
 | R3 | nit | taken: README and the code comment |
-| R4 | nit | open: stated in the patch header; no counter |
+| R4 | nit | fixed (a workaround in the netback, patches/mirage-net-xen-2.1.9-unanswered.patch): every TX response goes through one helper that keeps the count of requests taken and not answered; a fragment whose grant copy fails no longer leaves the rest of its packet unanswered; what is still owed at the end of a batch is answered NULL, which Linux's netfront and Windows' xenvif skip before looking at the id; counted (client_tx_null, client_tx_unreadable in NetStatus). Observed natively (scripts/test-netback.sh): without the patch a bad offset, a failed copy and a GSO packet whose sizes do not add up each leave slots unanswered, and 300 bad requests leave the client 0 of 256 slots. A client that keeps sending malformed requests stays connected. The "bad extra_info" path in the finding cannot happen in 2.1.9: Extra.read never fails |
 | R5 | nit | taken: header wording; the test now uses a 256-entry ring, a fresh ring per case, and takes held requests once answered |
 | R6 | nit | taken in part: log_held in liteqube.NetStatus; the hidden per-client Ethernet line (pre-existing) left |
 | R7 | nit | taken as wording: README states the 16 MB worst case; no byte cap |
@@ -484,7 +484,7 @@ Status: taken: README and the code comment.
 
 ### R4 (nit, all): With the room bound, each TX request the netback consumes without answering shrinks that ring for good; after 256 the client's ring is dead with no counter
 
-Status: open: stated in the patch header; no counter.
+Status: fixed (a workaround in the netback, patches/mirage-net-xen-2.1.9-unanswered.patch): every TX response goes through one helper that keeps the count of requests taken and not answered; a fragment whose grant copy fails no longer leaves the rest of its packet unanswered; what is still owed at the end of a batch is answered NULL, which Linux's netfront and Windows' xenvif skip before looking at the id; counted (client_tx_null, client_tx_unreadable in NetStatus). Observed natively (scripts/test-netback.sh): without the patch a bad offset, a failed copy and a GSO packet whose sizes do not add up each leave slots unanswered, and 300 bad requests leave the client 0 of 256 slots. A client that keeps sending malformed requests stays connected. The "bad extra_info" path in the finding cannot happen in 2.1.9: Extra.read never fails.
 
 **Claim.** The room is nr_ents - (req_cons - rsp_prod_pvt). Netback 2.1.9 has paths that consume a request and never write its response, so the difference grows permanently. All of them need a malformed request, so an honest Linux or mirage frontend is not affected, and only the offending client's ring stops (as README says: "stops only its own traffic"). Unpatched, the frontend leaked the same slots on its side. The effect is silent: nothing in NetStatus, and the log is limited to one line in 1024 per source.
 
