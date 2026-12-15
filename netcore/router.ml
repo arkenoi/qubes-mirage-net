@@ -188,16 +188,42 @@ let fill_whole packet ~peer b =
       Log.msg (level_for "marshal") (fun f -> f "Failed to write packet to %a: %a" Ipaddr.V4.pp peer Nat_packet.pp_error e);
       0
 
+(* [packet], TCP, whole into [b] for the NIC to cut (TSO): as fill_whole
+   writes it but for the TCP checksum. The driver sets that field to the
+   pseudo-header sum, which the NIC completes per segment, so a sum over
+   the whole payload (up to 64 KB) would be thrown away. A packet with IP
+   options, or not TCP, goes to fill_whole. *)
+let fill_tso packet ~peer b =
+  match packet with
+  | `IPv4 (ip, `TCP (tcp, payload)) when Cstruct.length ip.Ipv4_packet.options = 0 && Cstruct.length b >= 20 -> (
+      (* the header alone, summed over itself only *)
+      match Tcp.Tcp_packet.Marshal.into_cstruct ~pseudoheader:Cstruct.empty ~payload:Cstruct.empty tcp (Cstruct.shift b 20) with
+      | Error _ -> fill_whole packet ~peer b
+      | Ok thl ->
+          let len = Cstruct.length payload in
+          if 20 + thl + len > Cstruct.length b then 0
+          else begin
+            Cstruct.blit payload 0 b (20 + thl) len;
+            (* off 0, as Nat_packet.into_cstruct writes it unfragmented *)
+            match Ipv4_packet.Marshal.into_cstruct ~payload_len:(thl + len) { ip with Ipv4_packet.off = 0 } b with
+            | Ok () -> 20 + thl + len
+            | Error _ -> fill_whole packet ~peer b
+          end)
+  | _ -> fill_whole packet ~peer b
+
 let rec transmit_uplink ?gso t packet =
   let (`IPv4 (ip, transport)) = packet in
   let dst = ip.Ipv4_packet.dst in
   match (gso, transport) with
-  | Some mss, `TCP _ when mss >= min_gso_mss ->
+  | Some mss, `TCP (tcp, payload) when mss >= min_gso_mss ->
       (* a client's GSO frame (up to 64 KB of TCP): the NIC cuts it into
-         segments of the client's own size *)
+         segments of the client's own size; one that fits a frame goes as
+         it is, with its checksum *)
       t.counters.gso_frames <- t.counters.gso_frames + 1;
+      let whole = 14 + 20 + Gro.tcp_header_size tcp + Cstruct.length payload in
+      let fill = if whole > Igc.Nic.max_tx_frame then fill_tso packet ~peer:dst else fill_whole packet ~peer:dst in
       Lwt.catch
-        (fun () -> Uplink.send_ipv4 ~tso_mss:mss t.uplink ~dst ~size:0xffff (fill_whole packet ~peer:dst))
+        (fun () -> Uplink.send_ipv4 ~tso_mss:mss t.uplink ~dst ~size:0xffff fill)
         (fun ex ->
           Log.msg (level_for "uplink send") (fun f ->
               f "Failed to send a GSO frame to %a on the uplink: %s" Ipaddr.V4.pp dst (Printexc.to_string ex));

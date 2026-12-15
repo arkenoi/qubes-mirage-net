@@ -1432,6 +1432,12 @@ def router_suite(a):
           "order; a link backed up mid-batch or at its end gets the segments as they came, in order; "
           "nothing held for a link without large packets, outside a batch, or past a poll that raises",
           unit.group(0) if unit else "no gro-unit line")
+    fill = re.search(r"TEST tso-fill (ok \(\d+ cases\)|FAIL.*)", text)
+    check(fill is not None and fill.group(1).startswith("ok"),
+          "the router's TSO fill (a self-test in the guest) writes a client's GSO packet as mirage-nat "
+          "does, byte for byte, but for the TCP checksum the NIC completes: without and with TCP "
+          "timestamps; a packet with IP options left to mirage-nat, checksum included",
+          fill.group(0) if fill else "no tso-fill line")
     frames = re.findall(r"TEST gro-frame len=(\d+) segments=(\d+) ip=(\w+) tcp=(\w+)", text)
     newest = debug_lines(a.console)[-1:]
     gf = counter(newest[0], "gro_frames") if newest else None

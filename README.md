@@ -389,7 +389,11 @@ time, once the steps above pass.
   1500-byte ones. The router takes such a frame through the checks, the
   rules and NAT as one packet, and the I226 cuts it into segments of the
   client's own size (`Nic.write_tso`), so they keep its path MTU and its
-  peer's MSS. Like every packet the router forwards, they leave without
+  peer's MSS. The router writes such a packet as mirage-nat does but for
+  the TCP checksum (`Router.fill_tso`): the driver seeds that field and
+  the NIC completes it per segment, so a sum over up to 64 KB would be
+  thrown away; one that fits a frame goes as it is, with its sum. Like
+  every packet the router forwards, they leave without
   DF: mirage-nat rewrites the flags, as in qubes-mirage-firewall. A GSO
   frame that is not TCP, or whose segment size is under 256 bytes (one
   frame would be thousands of segments), goes the plain way, where DF
@@ -583,7 +587,12 @@ time, once the steps above pass.
     segment and the host echoes the payload back whole. A 1000-byte one
     goes out as it is; one at segment size 100 is not sent by TSO
     (`gso_refused`); one at 1461, whose segments would pass 1514 bytes, is
-    refused by the driver (`tso_refused`).
+    refused by the driver (`tso_refused`). A self-test in the guest
+    checks that `fill_tso` writes mirage-nat's bytes but for the TCP
+    checksum (with and without timestamps), and leaves a packet with IP
+    options to mirage-nat. (QEMU ignores the checksum seed, as it ignores
+    the context's header lengths, so the seed itself is checked on the
+    I226 only.)
   - GRO (this suite runs with `--client-gro=true`): the echoes come back
     from QEMU in bursts, which the router coalesces (two runs: 30 and 31
     packets of 230 and 209 segments, the largest 44 and 31 KB; the check

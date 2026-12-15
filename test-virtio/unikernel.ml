@@ -680,6 +680,48 @@ module Main (Client : Mirage_net.S) = struct
      "port/seq/payload/segments/psh/intact" (segments 0: not taken, sent
      by the caller). A case can make the link stop taking large packets
      ("max 1500") mid-batch, as a client whose ring is backed up. *)
+  (* Router.fill_tso writes what fill_whole writes, byte for byte, but for
+     the TCP checksum: DF as fill_whole leaves it, TCP options, and a packet
+     with IP options left to fill_whole (checksum included) *)
+  let tso_fill_unit () =
+    let open Netcore in
+    let src = Ipaddr.V4.of_string_exn "10.137.0.50" and dst = Ipaddr.V4.of_string_exn "192.0.2.1" in
+    let pkt ?ts ?(ip_options = false) len =
+      let payload = Cstruct.create len in
+      for i = 0 to len - 1 do
+        Cstruct.set_uint8 payload i (i mod 251)
+      done;
+      let options = match ts with None -> [] | Some v -> Tcp.Options.[ Noop; Noop; Timestamp (Int32.of_int v, 7l) ] in
+      `IPv4
+        ( { Ipv4_packet.src; dst; id = 0x1234; off = 0x4000; ttl = 64; proto = 6;
+            options = (if ip_options then Cstruct.of_string "\x01\x01\x01\x00" else Cstruct.empty) },
+          `TCP
+            ( { Tcp.Tcp_packet.urg = false; ack = true; psh = true; rst = false; syn = false; fin = false; window = 5000;
+                options; sequence = Tcp.Sequence.of_int 77; ack_number = Tcp.Sequence.of_int 99; src_port = 40000;
+                dst_port = 8003 },
+              payload ) )
+    in
+    let cases =
+      [ ("plain", pkt 30000, true); ("timestamps", pkt ~ts:5 60000, true); ("IP options", pkt ~ip_options:true 3000, false) ]
+    in
+    let failed =
+      List.filter_map
+        (fun (name, p, sum_may_differ) ->
+          let a = Cstruct.create 0xffff and b = Cstruct.create 0xffff in
+          let na = Router.fill_whole p ~peer:dst a and nb = Router.fill_tso p ~peer:dst b in
+          let ihl = if na > 0 then (Cstruct.get_uint8 a 0 land 0xf) * 4 else 0 in
+          let differ = ref 0 in
+          for i = 0 to na - 1 do
+            if Cstruct.get_uint8 a i <> Cstruct.get_uint8 b i && not (sum_may_differ && (i = ihl + 16 || i = ihl + 17))
+            then incr differ
+          done;
+          if na > 0 && na = nb && !differ = 0 then None
+          else Some (Fmt.str "%s: %d and %d bytes, %d differ" name na nb !differ))
+        cases
+    in
+    if failed = [] then Log.info (fun m -> m "TEST tso-fill ok (%d cases)" (List.length cases))
+    else Log.info (fun m -> m "TEST tso-fill FAIL %s" (String.concat " | " failed))
+
   let gro_unit () =
     let open Netcore in
     let src = Ipaddr.V4.of_string_exn "192.0.2.1" and dst = Ipaddr.V4.of_string_exn "10.137.0.50" in
@@ -870,6 +912,7 @@ module Main (Client : Mirage_net.S) = struct
     let r = Router.create ~config ~nat ~uplink ~memory_ok:(fun () -> true) ~gro:(client_gro ()) () in
     let resolver = Router.dns_resolver r in
     gro_unit ();
+    tso_fill_unit ();
     Lwt.async (fun () ->
         let* res = Uplink.listen uplink ~rx_batch:(Router.uplink_batch r) ~ipv4:(Router.uplink_ipv4 r) in
         (match res with Ok () -> () | Error e -> Log.err (fun m -> m "uplink listen: %a" N.pp_error e));
