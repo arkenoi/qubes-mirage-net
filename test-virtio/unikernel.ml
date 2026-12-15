@@ -683,6 +683,25 @@ module Main (Client : Mirage_net.S) = struct
   (* Router.fill_tso writes what fill_whole writes, byte for byte, but for
      the TCP checksum: DF as fill_whole leaves it, TCP options, and a packet
      with IP options left to fill_whole (checksum included) *)
+  (* The main-loop fix (patches/mirage-solo5-0.10.0-sleepers.patch, the
+     same as the Xen image's mirage-xen patch): a sleep started while another
+     thread keeps pausing, as the driver's poller does under sustained
+     receive, fires on time, not when the pausing stops. Unpatched, a 20 ms
+     sleep here takes the whole 400 ms. *)
+  let sleep_unit () =
+    let busy_until = Int64.add (now ()) 400_000_000L in
+    let rec spin () = if now () < busy_until then Lwt.bind (Lwt.pause ()) spin else Lwt.return_unit in
+    let spinner = spin () in
+    let* () = Lwt.pause () in
+    let t0 = now () in
+    let* () = Mirage_sleep.ns 20_000_000L in
+    let waited = Int64.div (Int64.sub (now ()) t0) 1_000_000L in
+    let* () = spinner in
+    if waited < 200L then
+      Log.info (fun m -> m "TEST sleep-unit ok (a 20 ms sleep took %Ld ms while a thread kept pausing)" waited)
+    else Log.info (fun m -> m "TEST sleep-unit FAIL: a 20 ms sleep took %Ld ms while a thread kept pausing" waited);
+    Lwt.return_unit
+
   let tso_fill_unit () =
     let open Netcore in
     let src = Ipaddr.V4.of_string_exn "10.137.0.50" and dst = Ipaddr.V4.of_string_exn "192.0.2.1" in
@@ -913,6 +932,7 @@ module Main (Client : Mirage_net.S) = struct
     let resolver = Router.dns_resolver r in
     gro_unit ();
     tso_fill_unit ();
+    Lwt.async sleep_unit;
     Lwt.async (fun () ->
         let* res = Uplink.listen uplink ~rx_batch:(Router.uplink_batch r) ~ipv4:(Router.uplink_ipv4 r) in
         (match res with Ok () -> () | Error e -> Log.err (fun m -> m "uplink listen: %a" N.pp_error e));

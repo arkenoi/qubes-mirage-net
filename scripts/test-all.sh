@@ -26,8 +26,10 @@ suite raw-none "$Q/test-peer.sh" raw none
 suite raw-split "$Q/test-peer.sh" raw split
 suite raw-jumbo "$Q/test-peer.sh" raw jumbo
 suite router "$Q/test-peer.sh" router
+suite router-plain "$Q/test-peer.sh" router-plain
 suite router-hostile "$Q/test-peer.sh" router-hostile
 suite router-idle "$Q/test-peer.sh" router-idle
+suite ring "$Q/test-ring.sh"
 suite notify "$Q/test-notify.sh"
 suite hvmboot "$Q/../hvmboot/test/run.sh" "$Q/../unikernel/dist/qubes-net.xen"
 suite dom0-script "$Q/../liteqube/test/run.sh"

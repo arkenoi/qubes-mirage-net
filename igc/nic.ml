@@ -4,10 +4,13 @@
    Transcribed from FreeBSD's sys/dev/igc: the reset, semaphore, PHY, link
    and EEE sequences from igc_i225.c, igc_base.c, igc_mac.c and igc_phy.c
    (BSD-3-Clause), the ring setup, the settle time after a reset and the
-   firmware handover from if_igc.c, and the RX checksum verdict from
-   igc_txrx.c (both BSD-2-Clause); the notices are in LICENSE.freebsd-igc.
+   firmware handover from if_igc.c, the RX checksum verdict and the TSO
+   context and data descriptors (write_tso, after igc_tso_setup and
+   igc_isc_txd_encap) from igc_txrx.c (both BSD-2-Clause), and the TSO
+   header preparation after iflib_parse_header from sys/net/iflib.c (its
+   own notice); the notices are in LICENSE.freebsd-igc.
    One RX and one TX queue, advanced descriptors, 2 KB buffers copied in
-   both directions, RX checksum offload only, no interrupts: the device is
+   both directions, RX checksum offload and TSO, no interrupts: the device is
    polled, back-to-back while frames flow and less often the longer there
    has been no traffic (see [listen]).
 
@@ -368,6 +371,7 @@ let link t = t.link
 let on_link_change t f = t.link_hooks <- t.link_hooks @ [ f ]
 let rx_errors t = t.rx_errors
 let rx_busy_drops t = t.rx_busy_drops
+let link_flaps t = t.link_flaps
 let rx_multi t = t.rx_multi
 
 (* The poller's sleeps (their rate is the driver's wake-ups per second when
@@ -806,6 +810,13 @@ let check_link t =
   if l <> t.link then begin
     (* the change just seen may have latched the cause again after the read *)
     wr t.hw (icr t.hw) Regs.icr_lsc;
+    (* up at one speed or duplex and up at another: it went down in between,
+       so the hooks get the down too (2026-12-15 audit, driver-3) *)
+    if flapped && t.link <> None && l <> None then begin
+      t.link_flaps <- t.link_flaps + 1;
+      Log.warn (fun m -> m "the link went down and came back at another speed since the last sample (ICR.LSC)");
+      report None
+    end;
     report l
   end
   else if flapped && l <> None then begin

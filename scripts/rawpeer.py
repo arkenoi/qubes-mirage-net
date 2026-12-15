@@ -1438,17 +1438,30 @@ def router_suite(a):
           "does, byte for byte, but for the TCP checksum the NIC completes: without and with TCP "
           "timestamps; a packet with IP options left to mirage-nat, checksum included",
           fill.group(0) if fill else "no tso-fill line")
+    sl = re.search(r"TEST sleep-unit (ok \(.*?\)|FAIL.*)", text)
+    check(sl is not None and sl.group(1).startswith("ok"),
+          "a sleep started while another thread keeps pausing (as the driver's poller does under "
+          "sustained receive) fires on time, not when the pausing stops (a self-test in the guest, "
+          "on the main-loop fix the Xen image carries too)",
+          sl.group(0) if sl else "no sleep-unit line")
     frames = re.findall(r"TEST gro-frame len=(\d+) segments=(\d+) ip=(\w+) tcp=(\w+)", text)
     newest = debug_lines(a.console)[-1:]
     gf = counter(newest[0], "gro_frames") if newest else None
     gs = counter(newest[0], "gro_segments") if newest else None
-    check(bool(gf) and bool(gs) and gs >= 2 * gf and bool(frames)
-          and max(int(f[1]) for f in frames) >= 4
-          and all(i == "ok" and t == "ok" for _, _, i, t in frames),
-          "GRO: the echoes from the uplink coalesced for the test client, each packet's IP and TCP "
-          "checksums right (the client cuts them again; the echoes above came back whole)",
-          "gro_frames=%s gro_segments=%s, %d packets logged, largest %d B" % (
-              gf, gs, len(frames), max((int(f[0]) for f in frames), default=0)))
+    if a.suite == "router-plain":
+        # the default: --client-gro off, so the echoes above came back as
+        # the uplink sent them
+        check(gf == 0 and gs == 0 and not frames,
+              "without --client-gro nothing is coalesced (the default configuration)",
+              "gro_frames=%s gro_segments=%s, %d packets logged" % (gf, gs, len(frames)))
+    else:
+        check(bool(gf) and bool(gs) and gs >= 2 * gf and bool(frames)
+              and max(int(f[1]) for f in frames) >= 4
+              and all(i == "ok" and t == "ok" for _, _, i, t in frames),
+              "GRO: the echoes from the uplink coalesced for the test client, each packet's IP and TCP "
+              "checksums right (the client cuts them again; the echoes above came back whole)",
+              "gro_frames=%s gro_segments=%s, %d packets logged, largest %d B" % (
+                  gf, gs, len(frames), max((int(f[0]) for f in frames), default=0)))
     # and the replies from the uplink (over 200 segments of the two echoes):
     # TCP checksums the NIC checked, so the router skips its own pass
     by_nic = counter(last[0], "csum_by_nic") if last else None
@@ -1549,7 +1562,7 @@ def router_suite(a):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("suite", choices=["raw", "router", "router-hostile", "router-idle"])
+    ap.add_argument("suite", choices=["raw", "router", "router-plain", "router-hostile", "router-idle"])
     ap.add_argument("--qemu-port", type=int, required=True)
     ap.add_argument("--my-port", type=int, required=True)
     ap.add_argument("--console", required=True)

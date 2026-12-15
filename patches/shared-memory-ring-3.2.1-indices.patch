@@ -1,0 +1,77 @@
+shared-memory-ring 3.2.1: bound and wrap the back end's request indices.
+
+For qubes-mirage-net (EXPERIMENTAL), applied by unikernel/Makefile.user.
+Found by the 2026-12-15 audit (clients-4); the code is the same in
+qubes-mirage-firewall. Ring.Rpc.Back read the frontend's 32-bit req_prod
+and consumed requests while req_cons (an OCaml int, never reduced) differed
+from it, with no bound. A client qube writing a req_prod far ahead made the
+netvm consume up to 2^32 requests in one loop that never yields, holding
+every client and the uplink; and after 2^32 requests on one ring an honest
+frontend's req_prod wrapped to 0 while req_cons went on to 2^32, so the
+loop never ended. Now every distance is taken modulo 2^32, a req_prod more
+than a ring ahead is ignored (that client's ring stops; nobody else's), and
+no more requests are taken than there is room to answer. The notification
+check compares wrapped distances too. scripts/test-ring.sh checks it
+natively (unpatched, every case from the first hostile one fails).
+
+--- a/lib/ring.ml	2026-12-15 13:21:50.262624033 +0200
++++ b/lib/ring.ml	2026-12-15 13:21:50.283201301 +0200
+@@ -218,10 +218,21 @@
+ 
+     let nr_ents t = t.sring.nr_ents
+ 
++    (* Patched for qubes-mirage-net. The indices on the shared page are
++       32-bit and wrap (Xen's RING_IDX); req_cons and rsp_prod_pvt are not
++       reduced, so every distance between the two is taken modulo 2^32. The
++       frontend owns req_prod: one that claims more requests than the ring
++       holds is ignored, as if nothing were queued, and no more requests are
++       taken than there is room to answer (Linux's netback refuses both). *)
++    let index_mask = 0xffff_ffff
++
++    let unconsumed t = (sring_req_prod t.sring - t.req_cons) land index_mask
++
+     let has_unconsumed_requests t =
+-      let req = (sring_req_prod t.sring) - t.req_cons in
++      let req = unconsumed t in
+       let rsp = t.sring.nr_ents - (t.req_cons - t.rsp_prod_pvt) in
+-      if req < rsp then (req > 0) else (rsp > 0)
++      if req > t.sring.nr_ents then false
++      else if req < rsp then (req > 0) else (rsp > 0)
+ 
+     let push_responses t =
+       sring_push_responses t.sring t.rsp_prod_pvt
+@@ -230,7 +241,8 @@
+       let old_idx = sring_rsp_prod t.sring in
+       let new_idx = t.rsp_prod_pvt in
+       push_responses t;
+-      (new_idx - (sring_rsp_event t.sring)) < (new_idx - old_idx)
++      ((new_idx - sring_rsp_event t.sring) land index_mask)
++      < ((new_idx - old_idx) land index_mask)
+ 
+     let check_for_requests t =
+       if has_unconsumed_requests t then
+@@ -269,14 +281,16 @@
+       Printf.sprintf "{ req_prod=%d rsp_prod=%d req_event=%d rsp_event=%d rsp_prod_pvt=%d req_cons=%d }" req_prod rsp_prod req_event rsp_event t.rsp_prod_pvt t.req_cons
+ 
+     let rec ack_requests t fn =
+-      let req_prod = sring_req_prod t.sring in
+-      while t.req_cons != req_prod do
+-        let slot_id = t.req_cons in
+-        let slot = slot t slot_id in
+-        t.req_cons <- t.req_cons + 1;
+-        fn slot;
+-      done;
+-      if check_for_requests t then ack_requests t fn
++      let req = unconsumed t in
++      if req <= t.sring.nr_ents then begin
++        let room = t.sring.nr_ents - (t.req_cons - t.rsp_prod_pvt) in
++        for _ = 1 to min req room do
++          let slot = slot t t.req_cons in
++          t.req_cons <- t.req_cons + 1;
++          fn slot
++        done;
++        if check_for_requests t then ack_requests t fn
++      end
+   end
+ end
+ 

@@ -9,3 +9,13 @@ NETXEN_PATCH = ../patches/mirage-net-xen-2.1.9-client-gso.patch
 build::
 	@if patch -s -f -R --dry-run -p1 -d duniverse/mirage-net-xen < $(NETXEN_PATCH) >/dev/null 2>&1; then :; \
 	else echo " ↳ patch mirage-net-xen: $(NETXEN_PATCH)"; patch -s -f -p1 -d duniverse/mirage-net-xen < $(NETXEN_PATCH); fi
+
+# Two fixes from the 2026-12-15 audit (see each patch's header): new sleeps
+# armed on every main-loop iteration, and bounded, wrapping ring indices.
+XEN_SLEEP_PATCH = ../patches/mirage-xen-9.0.1-sleepers.patch
+RING_PATCH = ../patches/shared-memory-ring-3.2.1-indices.patch
+build::
+	@if patch -s -f -R --dry-run -p1 -d duniverse/mirage-xen < $(XEN_SLEEP_PATCH) >/dev/null 2>&1; then :; \
+	else echo " ↳ patch mirage-xen: $(XEN_SLEEP_PATCH)"; patch -s -f -p1 -d duniverse/mirage-xen < $(XEN_SLEEP_PATCH); fi
+	@if patch -s -f -R --dry-run -p1 -d duniverse/shared-memory-ring < $(RING_PATCH) >/dev/null 2>&1; then :; \
+	else echo " ↳ patch shared-memory-ring: $(RING_PATCH)"; patch -s -f -p1 -d duniverse/shared-memory-ring < $(RING_PATCH); fi

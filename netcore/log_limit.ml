@@ -3,12 +3,24 @@
    parse, an ARP entry that moved, fragments dropped, an ICMP message
    ignored, a write that failed. A client or a LAN host could have them
    log once for every packet it sends. For their sources, info and warning
-   messages are passed on the first time and then one in 1024 (per source);
-   errors and debug messages, and every other source, pass as they are. *)
+   messages are passed on the first time and then one in 1024 (per source).
+   Netback 2.1.9 logs each malformed request a client puts on its rings at
+   warning or error level (its info messages are about connections): for
+   its sources, warnings and errors are limited the same way. Debug
+   messages, and every other source, pass as they are. *)
 
 let packet_sources =
-  [ "ARP"; "ethernet"; "ipv4"; "ipv4-fragments"; "icmpv4"; "udp"; "net-xen backend"; "nat"; "nat-rewrite";
-    "dns_client" ]
+  [ "ARP"; "ethernet"; "ipv4"; "ipv4-fragments"; "icmpv4"; "udp"; "nat"; "nat-rewrite"; "dns_client" ]
+
+let ring_sources = [ "net-xen channel"; "assemble" ]
+
+let limited src level =
+  let name = Logs.Src.name src in
+  match level with
+  | Logs.Info -> List.mem name packet_sources
+  | Logs.Warning -> List.mem name packet_sources || List.mem name ring_sources
+  | Logs.Error -> List.mem name ring_sources
+  | Logs.App | Logs.Debug -> false
 
 let counts : (string, int ref) Hashtbl.t = Hashtbl.create 16
 
@@ -18,7 +30,7 @@ let install () =
   let inner = Logs.reporter () in
   let report src level ~over k msgf =
     match level with
-    | (Logs.Info | Logs.Warning) when List.mem (Logs.Src.name src) packet_sources ->
+    | _ when limited src level ->
         let n =
           match Hashtbl.find_opt counts (Logs.Src.name src) with
           | Some n -> n

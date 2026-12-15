@@ -2,3 +2,10 @@
 # ../netcore (symlinked here) to the executable's libraries.
 build::
 	@grep -q '(libraries igc netcore ' dune.build || sed -i 's/(libraries /(libraries igc netcore /' dune.build
+
+# The main-loop fix the Xen image carries (see the patch's header), so the
+# sleep-unit self-test runs on it.
+SOLO5_SLEEP_PATCH = ../patches/mirage-solo5-0.10.0-sleepers.patch
+build::
+	@if patch -s -f -R --dry-run -p1 -d duniverse/mirage-solo5 < $(SOLO5_SLEEP_PATCH) >/dev/null 2>&1; then :; \
+	else echo " ↳ patch mirage-solo5: $(SOLO5_SLEEP_PATCH)"; patch -s -f -p1 -d duniverse/mirage-solo5 < $(SOLO5_SLEEP_PATCH); fi

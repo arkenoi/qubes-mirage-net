@@ -66,10 +66,11 @@ ICMP, two per connection, about 5 MB when full by estimate); the fragment
 caches (256 KB per link); at most 1024 frames from the uplink in flight, 64
 packets waiting for ARP (so at most 64 lookups of addresses that have not
 answered before), 16 echo replies, and 256 frames waiting on each client's
-ring. Frames from clients have no such cap (netback hands each to its own
-thread, as in qubes-mirage-firewall): each is held only while it waits for
-ARP or a TX descriptor (both capped: beyond the cap it is dropped), or for
-a `dsthost=` lookup, which has no bound (see *Audit*, left open). A qrexec
+ring. Each frame from a client is handled on its own thread (netback 2.1.9
+would wait for it, see `unikernel/clients.ml`), held only while it waits
+for ARP, a TX descriptor or a `dsthost=` lookup, and at most 64 of one
+client's frames wait at once: past that they are dropped
+(`client_busy_drops`). A qrexec
 message is at most 64 KiB (its length is checked before it is read); calls
 come from dom0 only, and the rings of this qube's own calls are 1 and 2
 KiB, inside the one page it shares; a call's vchan that its peer keeps
@@ -87,10 +88,14 @@ netback is mirage-net-xen 2.1.9, with mirage-xen 9.0.1: newer than that
 opam-repository commit, so `unikernel/config.ml` pins both to their
 release tags' commits and `make lock` takes them from there (nothing else
 changes in the lock; the switch is not touched). `unikernel/Makefile.user`
-patches the pulled netback before every build
-(`patches/mirage-net-xen-2.1.9-client-gso.patch`, for GSO from clients;
-once, then checked; the build stops if it neither applies nor is
-applied).
+patches the pulled sources before every build (once, then checked; the
+build stops if a patch neither applies nor is applied):
+`patches/mirage-net-xen-2.1.9-client-gso.patch` (GSO from clients),
+`patches/mirage-xen-9.0.1-sleepers.patch` (new sleeps armed on every
+main-loop iteration) and `patches/shared-memory-ring-3.2.1-indices.patch`
+(ring indices bounded and wrapped); `test-virtio/Makefile.user` applies
+`patches/mirage-solo5-0.10.0-sleepers.patch`, the main-loop fix, to the
+test image. Each patch's header says why.
 
 ```sh
 . scripts/env.sh
@@ -311,8 +316,9 @@ time, once the steps above pass.
   around towards a client. The cost: clients' own ICMP errors (port
   unreachable, ...) are not forwarded, since mirage-nat cannot give them
   the uplink address.
-- **Robustness**: a client that breaks its netback ring loses its own link
-  only; an exception in a background thread is logged and counted, not
+- **Robustness**: a client that breaks its netback rings stops only its own
+  traffic (netback 2.1.9 logs a malformed request and goes on; a ring
+  index out of range is ignored, see the patches); an exception in a background thread is logged and counted, not
   fatal; a client that stops reading its ring has at most 256 frames
   queued, and holds up only those: the uplink's receive slots do not wait
   for a client's ring, and the frames still queued when a client goes are
@@ -324,9 +330,11 @@ time, once the steps above pass.
   own DNS client are accepted only from its resolver's port 53. Messages a
   client or the LAN can trigger per packet are logged at debug level, or
   only the first time and then one in 1024; for the libraries on the packet
-  path (ARP, Ethernet, IPv4 and its fragments, ICMP, UDP, netback, NAT, the
-  DNS client), whose messages cannot be changed here, the first info or
-  warning message of each and then one in 1024. solo5-xen's console writes
+  path (ARP, Ethernet, IPv4 and its fragments, ICMP, UDP, NAT, the DNS
+  client), whose messages cannot be changed here, the first info or
+  warning message of each and then one in 1024, and for the netback,
+  which logs each malformed request a client puts on its rings, the first
+  warning or error and then one in 1024. solo5-xen's console writes
   wait for xenconsoled, so a flood of them would stall the unikernel. The
   NIC's DMA is stopped when the unikernel shuts down, exits or raises; after
   a solo5 abort, a CPU fault or a kill from dom0 the driver never runs
@@ -445,7 +453,7 @@ time, once the steps above pass.
   LAN's ARP chatter does not keep the driver at 1 ms. The cost: a frame
   that comes unprompted after a quiet second waits up to 10 ms, and of a
   burst in that time the frames past the RX ring's 1024 are lost
-  (`no_desc` in `hw=[...]`; 1024 full-size frames last 12 ms at 1 Gbit/s,
+  (`missed` or `no_desc` in `hw=[...]`; 1024 full-size frames last 12 ms at 1 Gbit/s,
   5 ms at 2.5 Gbit/s). The link is sampled once a second, by the clock.
   `liteqube.NetStatus` shows `poll=[sleeps=N woken=N idle_ms=N]`: the
   rate of `sleeps` is the driver's wake-ups per second, `woken` counts the
@@ -628,6 +636,20 @@ time, once the steps above pass.
     64 that wait (at most 424 frames from the sweep until 10 s after it;
     385 here).
   - 2000 random frames from the client.
+  - The main-loop fix (`patches/mirage-solo5-0.10.0-sleepers.patch`, the
+    same as the Xen image's): a self-test in the guest starts a 20 ms
+    sleep while another thread keeps pausing, as the driver's poller does
+    under sustained receive, and wants it to fire on time (unpatched it
+    takes the whole 400 ms of pausing).
+- **ring** (`test-ring.sh`): the vendored shared-memory-ring's back end as
+  patched, built natively, against the `req_prod` a client writes: honest
+  use, one a ring and one ahead, one behind, a full ring with no room to
+  answer, and the 32-bit wrap (8 checks; unpatched, the 6 from the first
+  hostile one fail).
+- **router-plain** (`test-peer.sh router-plain`): the router suite in the
+  default configuration, `--client-gro` off, since the suite above runs
+  with it on: the same checks, with GRO's replaced by one that nothing was
+  coalesced.
 - **notify** (`test-notify.sh`): `netcore/notify.ml` against a fake clock,
   17 scenarios: boot with and without a link or a lease; a 1 s flap and 10 s
   down; a minute of 1 s flaps (nothing sent); 2 minutes of 4 s changes
@@ -911,8 +933,9 @@ above; and the escape test checked for ESC only.
 Left open (documented, judged not worth an untestable change):
 
 - A9 (done, QEMU only): a flap shorter than the once-a-second link sample
-  is seen through ICR's latched link change (`link_flaps` in `hw=[...]`)
-  and reported as a down and an up, so the lease is confirmed at once. The
+  is seen through ICR's latched link change (`link_flaps` in
+  `liteqube.NetStatus`; one that comes back at another speed or duplex
+  too, since 2026-12-15) and reported as a down and an up, so the lease is confirmed at once. The
   bit is cleared by writing it back, not left to the read: whether a read
   clears it with no interrupt asserted is untested on an I226.
 - A10 (done): DHCP DISCOVER retries keep their transaction id, so a server
@@ -922,8 +945,8 @@ Left open (documented, judged not worth an untestable change):
   (inherited; Linux netvms keep established flows too).
 - From the third round: while the router's own lookup of a `dsthost=` name
   gets no answer (a silent resolver), every client packet that reaches the
-  rule sends its own query and waits up to 5 s, with no bound on how many
-  wait; replies are matched by DNS id alone, so of two lookups in flight
+  rule sends its own query and waits up to 5 s, at most 64 of a client's
+  at once (since 2026-12-15: the cap on a client's waiting frames); replies are matched by DNS id alone, so of two lookups in flight
   with the same id one times out (and its packets are dropped). A name
   that does not exist costs one query: the answer is cached. Inherited
   from qubes-mirage-firewall; below 12% free memory all traffic is dropped
@@ -947,6 +970,54 @@ Also known: mirage-nat promotes the request and response keys of a flow
 separately in its LRU, so eviction can leave a flow with only its request
 key; suspend (S3) is untested.
 
+### Second audit (2026-12-15)
+
+Three more reviews by AI agents (Claude Fable, read-only, run separately
+from the session that wrote the code) of the 11 commits since the first
+audit's fixes, before the first boot on Xen: idle polling, offloaded client
+checksums, EEE off, short link flaps, the DHCP xid, the larger RX ring, RX
+checksum offload, the netback upgrade, TSO, client GSO and GRO. 16
+findings, 2 of them duplicates (notes: `docs/audit-2026-12-15/findings.md`):
+7 fixed, 2 in part, 5 open. Each was checked against the code by the
+session that fixed it, not by a second reviewer. Fixed:
+
+- **important**: mirage-xen's main loop armed a new sleep only on an
+  iteration with no paused thread and no pending event. The driver's
+  poller pauses after every poll that finds frames, so under sustained
+  receive no timer started meanwhile fired (the driver's TX-slot waits,
+  DHCP, the notification debounce), and a client qube keeping its event
+  channel pending could stop the poller itself
+  (`patches/mirage-xen-9.0.1-sleepers.patch`; the same for the QEMU image,
+  with a self-test that fails without it).
+- **important**: the ring library took a client's 32-bit `req_prod` with
+  no bound and no wrap: a client could make the netvm loop up to 2^32
+  times without yielding, and after 2^32 requests on one ring an honest
+  client hung it (`patches/shared-memory-ring-3.2.1-indices.patch`; the
+  code is the same in qubes-mirage-firewall).
+- **important**: netback 2.1.9 waits for each frame's handler, so one
+  client packet waiting up to 8 s for ARP held all of that client's
+  traffic, and a close in that time let the netback touch the unmapped
+  rings. Handlers run on their own again, at most 64 waiting per client
+  (`client_busy_drops`).
+- **important**: the log limit named the netback's 2.1.6 source; 2.1.9's
+  per-request warnings and errors reached the console unlimited, and
+  console writes stall the unikernel.
+- **minor**: `link_flaps` was not in `liteqube.NetStatus`; a flap that
+  came back at another speed or duplex was not reported as a down; README
+  named only `no_desc` for ring overflow (also `missed`); the router suite
+  ran only with GRO on (`router-plain` now runs the default); `nic.ml`'s
+  header did not name the TSO code's sources.
+
+In part: a client is still not disconnected after repeated ring faults
+(only its own traffic stops); the netback patch adds no ring check after
+the callback (the callback no longer sleeps). Open: a GSO frame that fits
+one Ethernet frame leaves as one segment even when larger than the
+client's segment size (`--client-gso`); a refused GSO frame puts a 60-byte
+header-only frame on the LAN (`--client-gso`; a hostile client without
+it); no test can fail if the uplink side of the checksum check stops
+checking; the GRO self-test never varies the addresses; offloaded client
+packets are summed in full before the cheap test (cost only).
+
 ## Licensing
 
 - `igc/regs.ml`, `igc/nic.ml`: transcribed from FreeBSD's `sys/dev/igc`:
@@ -966,8 +1037,13 @@ key; suspend (S3) is untested.
   the changes marked; four of them as mirage-qubes 2.1.0 makes them (the
   request id's length check, the V3 trigger's service name, the connect
   handler's request id, and each chunk's own length in `send`).
-- `patches/mirage-net-xen-2.1.9-client-gso.patch`: changes to
-  mirage-net-xen 2.1.9, ISC, under the notices of the files it changes.
+- `patches/mirage-net-xen-2.1.9-client-gso.patch`,
+  `patches/mirage-xen-9.0.1-sleepers.patch`,
+  `patches/mirage-solo5-0.10.0-sleepers.patch`,
+  `patches/shared-memory-ring-3.2.1-indices.patch`: changes to
+  mirage-net-xen 2.1.9, mirage-xen 9.0.1, mirage-solo5 0.10.0 and
+  shared-memory-ring 3.2.1, all ISC, under the notices of the files they
+  change.
 - Everything else is new and has no licence chosen yet.
 - Linux's igc driver and QEMU's igb model (GPL) were read as references
   only. No code was copied from them.

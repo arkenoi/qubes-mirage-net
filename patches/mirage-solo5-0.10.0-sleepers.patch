@@ -1,0 +1,22 @@
+mirage-solo5 0.10.0: arm new sleeps on every main-loop iteration.
+
+For qubes-mirage-net's QEMU tests (EXPERIMENTAL), applied by
+test-virtio/Makefile.user: the same change as
+patches/mirage-xen-9.0.1-sleepers.patch (see there), so that the
+sleep-unit self-test in test-virtio/unikernel.ml runs on the fixed loop.
+
+--- a/lib/main.ml	2026-12-15 13:21:50.258996476 +0200
++++ b/lib/main.ml	2026-12-15 13:21:50.282956221 +0200
+@@ -42,6 +42,12 @@
+ let run t =
+   let rec aux () =
+     Lwt.wakeup_paused ();
++    (* Patched for qubes-mirage-net: move the sleeps started since the last
++       iteration into the timer heap on every iteration. Upstream does it
++       only on the blocking path (no paused thread, no pending event), so a
++       thread that keeps pausing, such as a busy device poller, or an event
++       channel pending on every iteration, kept every new sleep from firing. *)
++    ignore (Time.select_next ());
+     Time.restart_threads Time.time;
+     match Lwt.poll t with
+     | Some () -> ()
