@@ -52,7 +52,9 @@ type counters = {
   mutable bad_checksum : int;
   mutable unparseable : int;
   mutable dns_redirected : int;
-  mutable gso_frames : int; (* client GSO frames sent for the NIC to segment *)
+  mutable gso_frames : int;
+      (* client GSO frames handed to the uplink whole (the NIC cuts those over
+         one frame; what it refuses is the driver's tso_refused) *)
   mutable gso_refused : int; (* client GSO frames sent the plain way instead *)
 }
 

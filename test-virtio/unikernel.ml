@@ -611,18 +611,20 @@ module Main (Client : Mirage_net.S) = struct
     end
 
   (* GSO from a client, which virtio cannot carry: "gso SIZE MSS SPORT DST
-     DPORT SEQ ACK" to the gateway's UDP port 9001 has the guest build the
-     frame a Linux netfront sends with TSO on (one TCP/IPv4 packet of SIZE
-     payload bytes, byte i = i mod 251, DF, ACK and PSH, the checksum left
-     to the backend: the folded pseudo-header sum) and hand it to the router
-     with the segment size MSS, as the netback does. *)
+     DPORT SEQ ACK OPTS" to the gateway's UDP port 9001 has the guest build
+     the frame a Linux netfront sends with TSO on (one TCP/IPv4 packet of
+     SIZE payload bytes, byte i = i mod 251, DF, ACK and PSH, the checksum
+     left to the backend: the folded pseudo-header sum; OPTS 1: timestamps,
+     a 32-byte TCP header, as Linux sends) and hand it to the router with
+     the segment size MSS, as the netback does. *)
   let gso_frame ~src cmd =
     match String.split_on_char ' ' (String.trim cmd) with
-    | [ "gso"; size; mss; sport; dst; dport; seq; ack ] ->
+    | [ "gso"; size; mss; sport; dst; dport; seq; ack; opts ] ->
         let size = int_of_string size and dst = Ipaddr.V4.of_string_exn dst in
-        let p = Cstruct.create (40 + size) in
+        let thl = if opts = "1" then 32 else 20 in
+        let p = Cstruct.create (20 + thl + size) in
         Cstruct.set_uint8 p 0 0x45;
-        Cstruct.BE.set_uint16 p 2 (40 + size);
+        Cstruct.BE.set_uint16 p 2 (20 + thl + size);
         Cstruct.BE.set_uint16 p 4 0x4242;
         Cstruct.BE.set_uint16 p 6 0x4000;
         Cstruct.set_uint8 p 8 64;
@@ -642,13 +644,14 @@ module Main (Client : Mirage_net.S) = struct
         Cstruct.BE.set_uint16 p 22 (int_of_string dport);
         Cstruct.BE.set_uint32 p 24 (Int64.to_int32 (Int64.of_string seq));
         Cstruct.BE.set_uint32 p 28 (Int64.to_int32 (Int64.of_string ack));
-        Cstruct.set_uint8 p 32 0x50;
+        Cstruct.set_uint8 p 32 ((thl / 4) lsl 4);
         Cstruct.set_uint8 p 33 0x18;
         Cstruct.BE.set_uint16 p 34 65535;
+        if thl > 20 then Cstruct.blit_from_string "\x01\x01\x08\x0a\x00\x00\x00\x01\x00\x00\x00\x00" 0 p 40 12;
         for i = 0 to size - 1 do
-          Cstruct.set_uint8 p (40 + i) (i mod 251)
+          Cstruct.set_uint8 p (20 + thl + i) (i mod 251)
         done;
-        Cstruct.BE.set_uint16 p 36 (sum p 12 8 (6 + 20 + size));
+        Cstruct.BE.set_uint16 p 36 (sum p 12 8 (6 + thl + size));
         Some (p, int_of_string mss)
     | _ -> None
 

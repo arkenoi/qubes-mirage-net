@@ -10,6 +10,12 @@ qubes-mirage-net: a backend may take GSO frames from its frontend.
   listen_gso hands the callback that size with each frame; listen is
   listen_gso ignoring it.
 
+Known gap, in 2.1.9 and not changed here: on its error paths (slot sizes
+that do not add up, a grant copy that fails) the backend answers only the
+fragments it got to, not the extra_info slot nor the fragments after a
+failed copy, so a client doing that fills its own ring and stalls its own
+link. With accept_gso, GSO frames are what carry an extra_info slot.
+
 Applied by unikernel/Makefile.user before every build (once: a build of an
 already patched tree checks and skips it). The build stops if it neither
 applies nor is applied, for instance after make pull fetched another

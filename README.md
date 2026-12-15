@@ -358,15 +358,24 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   TCP frames of up to 64 KB with their segment size where it sent
   1500-byte ones. The router takes such a frame through the checks, the
   rules and NAT as one packet, and the I226 cuts it into segments of the
-  client's own size (`Nic.write_tso`), so the client's path MTU and its
-  peer's MSS hold. A GSO frame that is not TCP, or whose segment size is
-  under 256 bytes (one frame would be thousands of segments), goes the
-  plain way, where DF (which Linux sets) drops it. `liteqube.NetStatus`
-  counts `gso_frames` and `gso_refused`. QEMU's test client is virtio, so
-  the router suite has the test guest inject such frames (the netfront's
-  partial checksum included) into a connection of the test client's: the
-  host's echo server must return them whole, cut at the client's size
-  (counted segments). The netback patch itself has not run: Xen only.
+  client's own size (`Nic.write_tso`), so they keep its path MTU and its
+  peer's MSS. Like every packet the router forwards, they leave without
+  DF: mirage-nat rewrites the flags, as in qubes-mirage-firewall. A GSO
+  frame that is not TCP, or whose segment size is under 256 bytes (one
+  frame would be thousands of segments), goes the plain way, where DF
+  (which Linux sets) drops it. `liteqube.NetStatus` counts `gso_frames`
+  and `gso_refused`; in `offload=[...]`, `tso_refused` counts frames the
+  driver would not take (a segment size too large for 1514-byte frames:
+  a client MTU over 1500), and `uplink_write_errors` any failed uplink
+  write. QEMU's test client is virtio, so the router suite has the test
+  guest inject such frames (the netfront's partial checksum included)
+  into a connection of the test client's: the host's echo server must
+  return them whole, cut at the client's size (counted segments). The
+  netback patch itself has not run: Xen only. Known gap, in 2.1.9 itself:
+  a client whose slot sizes do not add up, or whose grants cannot be
+  copied, gets no answer for some of its slots (the extra_info slot, the
+  fragments after a failed copy), so its own ring fills and its link
+  stalls; nobody else's.
 - **Polling** (no interrupts): back-to-back while frames come; after
   traffic (a unicast frame received, any frame sent) every 50 µs for 8
   rounds, as an answer is likely, then every 1 ms; from a second after the
@@ -509,12 +518,15 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
     sends them): forwarded with full checksums (QEMU's user network checks
     them), and counted. The replies from the uplink: their TCP checksums
     checked by the NIC, the router's own check skipped (counted).
-  - GSO from a client: frames of 30000 bytes at segment size 1448 and
-    20000 at 1000, injected by the test guest into connections of the test
+  - GSO from a client: frames of 30000 bytes at segment size 1448, 20000
+    at 1000 and 30000 at 1448 with timestamps (a 32-byte TCP header, as
+    Linux sends), injected by the test guest into connections of the test
     client's, go through NAT whole and leave cut by the NIC at the
-    client's size (21 and 20 segments counted); QEMU's TCP takes every
-    segment and the host echoes the payload back whole. One at segment
-    size 100 is not sent by TSO (`gso_refused`).
+    client's size (21, 20 and 21 segments counted); QEMU's TCP takes every
+    segment and the host echoes the payload back whole. A 1000-byte one
+    goes out as it is; one at segment size 100 is not sent by TSO
+    (`gso_refused`); one at 1461, whose segments would pass 1514 bytes, is
+    refused by the driver (`tso_refused`).
   - Bad UDP, TCP and IP-header checksums dropped, not forwarded with fresh
     ones; a datagram with a spoofed source address dropped (judged at the
     host, which gets the genuine datagram sent just before it, not the

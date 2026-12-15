@@ -344,6 +344,7 @@ type t = {
   tx_eop : int array; (* the packet starting at descriptor i ends at tx_eop.(i) *)
   mutable tso_frames : int;
   mutable tso_segments : int;
+  mutable tso_refused : int; (* frames write_tso would not take *)
   (* the NIC's checksum verdicts on delivered frames: TCP/UDP right, IPv4
      header only checked, an error, nothing checked *)
   mutable csum_good : int;
@@ -389,8 +390,8 @@ let pp_counters ppf c =
 (* What the offloads did: the NIC's checksum verdicts on received TCP/UDP
    ([rx_l4_ok]) and the frames and segments of [write_tso] *)
 let pp_offload ppf t =
-  Fmt.pf ppf "csum_good=%d csum_ip=%d csum_bad=%d csum_none=%d tso_frames=%d tso_segments=%d" t.csum_good t.csum_ip
-    t.csum_bad t.csum_none t.tso_frames t.tso_segments
+  Fmt.pf ppf "csum_good=%d csum_ip=%d csum_bad=%d csum_none=%d tso_frames=%d tso_segments=%d tso_refused=%d"
+    t.csum_good t.csum_ip t.csum_bad t.csum_none t.tso_frames t.tso_segments t.tso_refused
 
 let read_mac hw =
   let lo = rd hw (Regs.ral 0) and hi = rd hw (Regs.rah 0) in
@@ -629,12 +630,17 @@ let prepare_tso_headers b ~iplen ~l4len ~seg =
    [max_tx_frame]. *)
 let rec write_tso t ~mss frame =
   match tso_headers frame with
-  | None -> Lwt.return (Error (`Hw "TSO: not a TCP/IPv4 frame"))
+  | None ->
+      t.tso_refused <- t.tso_refused + 1;
+      Lwt.return (Error (`Hw "TSO: not a TCP/IPv4 frame"))
   | Some (iplen, l4len) ->
       let len = Cstruct.length frame in
       let n_data = (len + buf_size - 1) / buf_size in
       if not t.active then Lwt.return (Error `Disconnected)
-      else if mss <= 0 || 14 + iplen + l4len + mss > max_tx_frame then Lwt.return (Error `Invalid_length)
+      else if mss <= 0 || 14 + iplen + l4len + mss > max_tx_frame then begin
+        t.tso_refused <- t.tso_refused + 1;
+        Lwt.return (Error `Invalid_length)
+      end
       else if t.link = None then Lwt.return (Error (`Hw "link down"))
       else
         let* ok = wait_slots t (1 + n_data) in
@@ -768,10 +774,10 @@ let pp_state ppf t =
   Fmt.pf ppf
     "RDH=%d RDT=%d rx_next=%d TDH=%d TDT=%d tx_clean=%d tx_tail=%d rx_errors=%d rx_multi=%d \
      rx_inflight=%d rx_busy_drops=%d tx_waiters=%d %a link_checks=%d link_flaps=%d csum_good=%d csum_ip=%d \
-     csum_bad=%d csum_none=%d tso_frames=%d tso_segments=%d STATUS=%#x %a"
+     csum_bad=%d csum_none=%d tso_frames=%d tso_segments=%d tso_refused=%d STATUS=%#x %a"
     (rd hw Regs.rdh) (rd hw Regs.rdt) t.rx_next (rd hw Regs.tdh) (rd hw Regs.tdt) t.tx_clean t.tx_tail
     t.rx_errors t.rx_multi t.rx_inflight t.rx_busy_drops t.tx_waiters pp_poller t t.link_checks t.link_flaps
-    t.csum_good t.csum_ip t.csum_bad t.csum_none t.tso_frames t.tso_segments (rd hw Regs.status)
+    t.csum_good t.csum_ip t.csum_bad t.csum_none t.tso_frames t.tso_segments t.tso_refused (rd hw Regs.status)
     pp_counters
     (hw_counters t)
 
@@ -1027,7 +1033,7 @@ let connect ?(qemu_igb = false) ?rx_test ?(idle_poll_ms = default_idle_poll_ms) 
                 rx_inflight = 0; rx_busy_drops = 0; tx_waiters = 0; link_hooks = [];
                 idle_poll_us = idle_poll_ms * 1000; traffic = false; waker = None;
                 sleeps = 0; woken = 0; link_checks = 0; link_flaps = 0;
-                tx_eop = Array.make n_tx 0; tso_frames = 0; tso_segments = 0;
+                tx_eop = Array.make n_tx 0; tso_frames = 0; tso_segments = 0; tso_refused = 0;
                 csum_good = 0; csum_ip = 0; csum_bad = 0; csum_none = 0;
                 hwc = { crcerrs = 0; mpc = 0; rnbc = 0; ruc = 0; roc = 0 } }
             in

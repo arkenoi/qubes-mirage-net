@@ -71,6 +71,7 @@ let gateway t = Option.bind t.stack (fun s -> s.addr.gateway)
 let dns t = match t.stack with Some s -> s.addr.dns | None -> []
 let arp_drops t = t.arp_drops
 let link_down_drops t = t.link_down_drops
+let write_errors t = t.write_errors
 
 let connect ?qemu_igb ?rx_test ?idle_poll_ms () =
   let* nic = N.connect ?qemu_igb ?rx_test ?idle_poll_ms () in

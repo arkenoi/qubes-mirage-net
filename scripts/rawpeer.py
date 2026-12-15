@@ -348,9 +348,11 @@ def counter(line, name):
     return int(m.group(1)) if m else None
 
 def debug_lines(path):
+    # complete lines only: the guest may be halfway through writing the
+    # last one, and a cut line would read as missing counters
     try:
         with open(path, errors="replace") as f:
-            return [line.strip() for line in f if " debug " in line]
+            return [line.strip() for line in f if " debug " in line and line.endswith("\n")]
     except FileNotFoundError:
         return []
 
@@ -1368,7 +1370,7 @@ def router_suite(a):
     #    NIC whole, to be cut at the client's size (TSO), QEMU's TCP (which
     #    checks checksums) must take every segment, and the host's echo
     #    server must send back exactly the payload.
-    GSO_COUNTERS = ("tso_frames", "tso_segments", "gso_frames", "gso_refused")
+    GSO_COUNTERS = ("tso_frames", "tso_segments", "tso_refused", "gso_frames", "gso_refused")
     def fresh_counters():
         n0 = len(debug_lines(a.console))
         end = time.time() + 6
@@ -1376,13 +1378,13 @@ def router_suite(a):
             time.sleep(0.2)
         last = debug_lines(a.console)[-1:]
         return {k: counter(last[0], k) for k in GSO_COUNTERS} if last else None
-    def gso_echo(size, mss):
+    def gso_echo(size, mss, opts=0):
         t = MiniTcp(w, CMAC, gmac, CIP, HOST, random.randint(20000, 60000), 8003, partial=True)
         p = t.connect()
         if p is None or p.ip["payload"][13] & 0x12 != 0x12:
-            return False, None, 0
+            return False, {}, 0
         before = fresh_counters()
-        cmd = "gso %d %d %d %s %d %d %d" % (size, mss, t.sport, HOST, 8003, t.snd_nxt, t.rcv_nxt)
+        cmd = "gso %d %d %d %s %d %d %d %d" % (size, mss, t.sport, HOST, 8003, t.snd_nxt, t.rcv_nxt, opts)
         w.send(eth(gmac, CMAC, 0x0800, ipv4(CIP, GW, 17, udp(CIP, GW, 40001, 9001, cmd.encode()))))
         t.snd_nxt = (t.snd_nxt + size) % (1 << 32)
         end = time.time() + 15
@@ -1396,13 +1398,23 @@ def router_suite(a):
         delta = ({k: after[k] - before[k] for k in GSO_COUNTERS
                   if after[k] is not None and before[k] is not None} if before and after else {})
         return ok, delta, t.peer_win
-    results = [(s, m) + gso_echo(s, m) for s, m in ((30000, 1448), (20000, 1000))]
+    results = [(s, m, o) + gso_echo(s, m, o) for s, m, o in ((30000, 1448, 0), (20000, 1000, 0), (30000, 1448, 1))]
     check(all(ok and d.get("gso_frames") == 1 and d.get("tso_frames") == 1
-              and d.get("tso_segments") == -(-s // m) for s, m, ok, d, _ in results),
-          "GSO from a client: a 30000 B frame at segment size 1448 and a 20000 B one at 1000, "
-          "cut by the NIC at the client's size (TSO) and echoed whole by the host",
-          "; ".join("%d/%d: echo %s, %s, window %s" % (s, m, "ok" if ok else "BAD", d, win)
-                    for s, m, ok, d, win in results))
+              and d.get("tso_segments") == -(-s // m) for s, m, o, ok, d, _ in results),
+          "GSO from a client: 30000 B at segment size 1448, 20000 B at 1000, 30000 B at 1448 with "
+          "timestamps (a 32-byte TCP header, as Linux sends), cut by the NIC at the client's size "
+          "(TSO) and echoed whole by the host",
+          "; ".join("%d/%d%s: echo %s, %s, window %s" % (s, m, "+ts" if o else "", "ok" if ok else "BAD", d, win)
+                    for s, m, o, ok, d, win in results))
+    ok, d, _ = gso_echo(1000, 1448, 1)
+    check(ok and d.get("gso_frames") == 1 and d.get("tso_frames") == 0,
+          "a GSO frame that fits one frame (1000 B at 1448) goes out as it is, not to TSO",
+          "%s, echo %s" % (d, "ok" if ok else "BAD"))
+    ok, d, _ = gso_echo(8000, 1461)
+    check(d.get("gso_frames") == 1 and d.get("tso_refused") == 1 and d.get("tso_frames") == 0 and not ok,
+          "a GSO frame whose segments would pass 1514 bytes (segment size 1461, 40 bytes of headers) is "
+          "refused by the driver and counted (tso_refused)",
+          "%s, echo %s" % (d, "ok" if ok else "none"))
     ok, d, _ = gso_echo(8000, 100)
     check(d.get("gso_refused") == 1 and d.get("tso_frames") == 0 and d.get("gso_frames") == 0,
           "a GSO frame with a segment size under 256 is not sent by TSO: it goes the plain way, "
