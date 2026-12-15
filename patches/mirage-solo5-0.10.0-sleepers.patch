@@ -7,18 +7,22 @@ started since the last iteration into the timer heap only when no thread is
 paused, so a thread that keeps calling Lwt.pause (a busy device poller) kept
 every new sleep from firing until it stopped. mirage-xen has the same loop,
 with a pending event channel as a second trigger:
-patches/mirage-xen-9.0.1-sleepers.patch.
+patches/mirage-xen-9.0.1-sleepers.patch. The code comment below names that
+second trigger too, and the "pending event" of the blocking path, which
+mirage-solo5 does not have; it is kept as first published so that trees
+patched with this file stay recognised by the build.
 
---- a/lib/main.ml
-+++ b/lib/main.ml
-@@ -42,6 +42,11 @@
+--- a/lib/main.ml	2026-12-15 13:21:50.258996476 +0200
++++ b/lib/main.ml	2026-12-15 13:21:50.282956221 +0200
+@@ -42,6 +42,12 @@
  let run t =
    let rec aux () =
      Lwt.wakeup_paused ();
 +    (* Patched for qubes-mirage-net: move the sleeps started since the last
 +       iteration into the timer heap on every iteration. Upstream does it
-+       only when no thread is paused, so a thread that keeps pausing, such
-+       as a busy device poller, kept every new sleep from firing. *)
++       only on the blocking path (no paused thread, no pending event), so a
++       thread that keeps pausing, such as a busy device poller, or an event
++       channel pending on every iteration, kept every new sleep from firing. *)
 +    ignore (Time.select_next ());
      Time.restart_threads Time.time;
      match Lwt.poll t with

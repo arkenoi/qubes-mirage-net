@@ -635,3 +635,19 @@ File: `netcore/verify.ml` 61-74 (transport_ok); README.md 678-681; test-virtio/u
 **Claim.** Moving the one-word offload test first (router-8) accepts exactly the same packets. It does change the csum_offloaded counter: a client packet whose fully correct checksum happens to equal the folded pseudo-header sum (about 1 in 65535 correctly checksummed client TCP/UDP packets) is now counted as offloaded. README and the verify_unit comment say "a full right one taken and not counted".
 
 **Proposed fix.** Either increment `offloaded` only when the full sum also fails (`field = fold init && (sum ~init transport <> 0xffff || true)` costs the pass this change saves), or reword the README and the test comment: a packet whose checksum field equals the pseudo-header sum is counted, whether or not it is also a full checksum.
+
+## Review of the R4 workaround (commits cc157a7, 82b5f53)
+
+An independent review of 9c8e314..82b5f53 on 2026-12-15 (two reviewers: the netback patch, and the test and the words; each finding then checked by a skeptic who tried to refute it, all 8 held). None important. All taken in the commit after 82b5f53.
+
+| Id | Severity | Status |
+|----|----------|--------|
+| netback-1 | minor | taken: a cancel of the listener while a callback slept left the rest of the batch owed and the written responses unpushed (the close patch); a later listen on the device then answered those honest requests NULL (new with cc157a7). rx_poll now answers the rest of the batch ERROR with the requests' own ids, what is still owed NULL, and pushes, while the device is open, before the cancel goes on. Two new checks (the answers after the cancel; a listen after it answers nothing NULL); without it both fail. This unikernel cancels a listener only at a client's teardown. |
+| netback-2 | minor | taken: an exception in a packet's handling before its first fragment (only a failed allocation of its buffer can raise there) left all its requests to the NULL backstop; the fragments not reached are now answered ERROR with their ids, the extra slots' NULL after the first. By reading the code only: no native case raises there. |
+| netback-3, tests-docs-5 | nit | taken: "an error status" (a TX request has none: TX.Request.size cannot fail) and "a read of the ring that raised" (nothing in the TX read can raise in 2.1.9) dropped from the patch header and comments, as "bad extra_info" was. |
+| tests-docs-1 | minor | taken: the close check held the first of three packets, so only rx_poll's per-packet check ever stopped the netback; a new case holds the last packet of a batch with a NULL owed, so the check at the end of the batch must stop answer_owed (moving answer_owed above it fails the case). |
+| tests-docs-2 | minor | taken: 82b5f53 changed the code comment inside the solo5 sleepers patch's hunk, so a test-virtio tree patched with the published version would neither reverse nor apply it and the build would stop. The hunk is restored as published; the corrected wording is in the header. |
+| tests-docs-3 | nit | taken: README's account of the run against upstream 2.1.9 (it does send GSO in the sizes case, which means nothing there) and "the next packet through" for a case with none. |
+| tests-docs-4 | nit | taken: the order of an extra slot's NULL was checked only when a later fragment failed; a new case fails the first fragment (releasing the extras only after a successful copy fails it). |
+
+Mutants (scratch scripts, not in the tree), each against pristine 2.1.9 plus the three netback patches with one part undone: no batch-end NULLs (5 of 18 fail), no continuation after a failed fragment (5), no answer on cancel (2), answer_owed before the end-of-batch check (1), extras released only after a successful copy (1); without the R4 patch 11 fail, with only the GSO patch 14.

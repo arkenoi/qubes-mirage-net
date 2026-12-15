@@ -6,17 +6,20 @@ mirage-net-xen-2.1.9-close.patch.
 The backend took TX requests from a peer and, on some paths, never wrote
 their responses: a request that does not parse (Assemble's "Bad msg", an
 offset past the page), the extra slots of a packet dropped as malformed
-(sizes that do not add up, an error status, a chain cut at the end of a
-batch), a read of the ring that raised, and the rest of a packet after a
-fragment whose grant copy failed (with_page answered that fragment, then
-failed, so assemble_packet stopped and the packet's later fragments and its
-extra slots went unanswered). An unanswered request is a slot the peer
-never gets back, so each one shrinks that peer's ring for good: after 256 it
-sends nothing more (2026-12-15 review, R4). Observed natively
+(sizes that do not add up, a chain cut at the end of a batch), the rest of
+a packet after a fragment whose grant copy failed (with_page answered that
+fragment, then failed, so assemble_packet stopped and the packet's later
+fragments and its extra slots went unanswered), a packet whose handling
+raised before its first fragment, and, after a cancel of the listener
+while a callback slept, the rest of the batch (whose written responses
+also stayed unpushed). An unanswered request is a slot the peer never gets
+back, so each one shrinks that peer's ring for good: after 256 it sends
+nothing more (2026-12-15 review, R4). Observed natively
 (scripts/test-netback.sh, test-netback/): without this patch, a request
 with an offset past the page, a failed grant copy, and a GSO packet whose
-sizes do not add up each leave slots unanswered, and after 300 requests
-that do not parse the client has 0 of its 256 slots and sends nothing more.
+sizes do not add up each leave slots unanswered, after 300 requests that
+do not parse the client has 0 of its 256 slots and sends nothing more, and
+a cancel leaves the rest of its batch unanswered.
 
 Changes:
 - Every TX response goes through Unified_RX_Ops.respond_tx, and every
@@ -31,19 +34,27 @@ Changes:
   request it gives back the ring slot only: the peer keeps the request's id
   and buffer (Linux's netfront has as many ids as ring slots), which only
   an ERROR with the request's own id would free, and the id of a request
-  that does not parse is not read (Linux's netfront never sends one). An
-  honest frontend never gets such a NULL: every request it sends is
-  answered on its own (the native test checks this for one-slot,
-  three-slot and GSO packets).
+  that does not parse is not read (Linux's netfront never sends one). So
+  only malformed requests are left to it: everything the backend could
+  read is answered with its own id. An honest frontend never gets such a
+  NULL (the native test checks one-slot, three-slot and GSO packets, and a
+  listen after a cancel).
 - rx_poll: a fragment that cannot be read no longer ends the packet; its
   other fragments are answered with their own ids and its extra slots
-  released, then the packet is dropped.
+  released, then the packet is dropped. A packet whose handling raises
+  before it reaches all its fragments (a failed allocation of its buffer)
+  has the rest answered ERROR with their ids.
 - rx_poll: a packet's extra slots are answered right after its first
   fragment, as Linux's netback does (a request's response, then a NULL per
   extra slot), not after its last fragment: Windows' xenvif asserts, in
   checked builds only, that each NULL follows its request's response in
   the same batch. The extra slots of a packet dropped as malformed are
   still answered at the end of the batch.
+- rx_poll: a cancel of the listener while a callback sleeps (the close
+  patch passes it on) first answers, while the device is open, the rest of
+  the batch ERROR with the requests' own ids (those packets are dropped)
+  and what is still owed NULL, and pushes the responses. A later listen on
+  the device then owes nothing.
 - Counters, over all peers: Netif.tx_faults () = (requests answered NULL,
   packets dropped because a fragment could not be read), for the netvm's
   status; a warning per batch with NULL answers (the netvm's log limit
@@ -78,7 +89,7 @@ for good, see mirage-net-xen#121).
      }
  
  type transport = {
-@@ -432,10 +443,59 @@
+@@ -432,10 +443,60 @@
      | Front { rx_ring = ring, _ ; _}  -> (* Frontend reads responses on RX *)
        let ack_fn = Ring.Rpc.Front.ack_responses ring in
        Assemble.RX_IO.read_packets ~ack_fn ~with_extras:nf.t.accepts_gso_v4
@@ -86,7 +97,8 @@ for good, see mirage-net-xen#121).
 -      let ack_fn = Ring.Rpc.Back.ack_requests tx_ring in
 +    | Back ({ tx_ring ; _ } as b) -> (* Backend reads requests on TX *)
 +      (* Patched: counted as taken before it is read, so a request that does
-+         not parse, or a read that raises, still counts. *)
++         not parse still counts (and one would if a read ever raised: none
++         can in 2.1.9). *)
 +      let ack_fn read =
 +        Ring.Rpc.Back.ack_requests tx_ring (fun slot ->
 +          b.tx_owed <- b.tx_owed + 1;
@@ -107,19 +119,19 @@ for good, see mirage-net-xen#121).
 +  (* Patched for qubes-mirage-net. A request taken and never answered is a
 +     slot its peer never gets back, so each one shrinks the peer's ring for
 +     good (after 256 it sends nothing more). Requests are left so by a
-+     malformed or failing request only: one that does not parse
-+     (Assemble's "Bad msg"), the extra slots of a packet dropped as
-+     malformed, a read that raised. At the end of each batch, when the
-+     callbacks are done and nothing else is left to answer, whatever is
-+     still owed is answered NULL, the status Linux's netback gives an extra
-+     slot: Linux's netfront and Windows' xenvif skip a NULL response before
-+     they look at its id, so it is safe for a request whose id was never
-+     read. For an extra slot that is the whole answer. For a request it
-+     gives back the ring slot only: the peer keeps the request's id and
-+     buffer (Linux's netfront has as many ids as ring slots), which only an
-+     ERROR with the request's own id would free, and the id of a request
-+     that does not parse is not read. Linux's netfront never sends one.
-+     Counted in [tx_answered_null]. *)
++     malformed request only: one that does not parse (Assemble's "Bad
++     msg"), the extra slots of a packet dropped as malformed (sizes that do
++     not add up, a chain cut at the end of a batch). At the end of each
++     batch, when the callbacks are done and nothing else is left to answer,
++     whatever is still owed is answered NULL, the status Linux's netback
++     gives an extra slot: Linux's netfront and Windows' xenvif skip a NULL
++     response before they look at its id, so it is safe for a request whose
++     id was never read. For an extra slot that is the whole answer. For a
++     request it gives back the ring slot only: the peer keeps the request's
++     id and buffer (Linux's netfront has as many ids as ring slots), which
++     only an ERROR with the request's own id would free, and the id of a
++     request that does not parse is not read. Linux's netfront never sends
++     one. Counted in [tx_answered_null]. *)
 +  let answer_owed nf =
 +    match nf.t.ending with
 +    | Back b when b.tx_owed > 0 ->
@@ -140,7 +152,7 @@ for good, see mirage-net-xen#121).
    external unsafe_fill_bigstring : Io_page.t -> int -> int -> int -> unit
      = "caml_fill_bigstring" [@@noalloc]
  
-@@ -460,11 +520,9 @@
+@@ -460,11 +521,9 @@
            Hashtbl.remove rx_map id;
            Xen_os.Xen.Export.end_access ~release_ref:true gref >|= fun () ->
            return_page nf page)
@@ -154,7 +166,7 @@ for good, see mirage-net-xen#121).
          frags;
        Lwt.return_unit
  
-@@ -492,11 +550,9 @@
+@@ -492,11 +551,9 @@
            Hashtbl.remove rx_map id;
            Xen_os.Xen.Export.end_access ~release_ref:true gref >|= fun () ->
            return_page nf page)
@@ -168,7 +180,7 @@ for good, see mirage-net-xen#121).
        Lwt.return_unit
  
    (* [read] is handed the page the fragment sits in and must take what it needs
-@@ -517,7 +573,7 @@
+@@ -517,7 +574,7 @@
           Xen_os.Xen.Export.end_access ~release_ref:true gref >|= fun () ->
           return_page nf page)
  
@@ -177,7 +189,7 @@ for good, see mirage-net-xen#121).
        (* Only frag.size bytes move, where the mapping cost a whole page plus the
           page table work. It lands at the offset it had in the peer's page, so
           the caller reads it exactly where it would have. *)
-@@ -532,10 +588,9 @@
+@@ -532,10 +589,9 @@
          | Error _ -> ());
        (* Answer either way, so the peer can reuse the block whether or not we
           managed to read it. *)
@@ -189,7 +201,7 @@ for good, see mirage-net-xen#121).
        (match copied with
          | Error (`Msg m) -> Lwt.fail_with m
          | Ok () -> Lwt.return_unit)
-@@ -639,7 +694,7 @@
+@@ -639,7 +695,7 @@
      Log.info (fun f -> f "[Backend] Bound to event channel: %s" event_channel);
      Xen_os.Eventchn.unmask h channel;
      let ending = Back { peer_mac = frontend_mac ; rx_grants = Lwt_dllist.create () ; tx_ring ; rx_ring ;
@@ -198,7 +210,20 @@ for good, see mirage-net-xen#121).
      Lwt.return {
        vif_id = device_id; peer_domid = domid;
        mac; mtu;
-@@ -865,10 +920,43 @@
+@@ -854,7 +910,11 @@
+         (direction nf) (Printexc.to_string ex));
+       Lwt.return_unit
+     | packets ->
+-    packets |> Lwt_list.iter_s (fun packet ->
++    (* Patched for qubes-mirage-net: the packets of the batch after the one
++       being handled, for [answer_rest]. *)
++    let later = ref packets in
++    let handle packet =
++      (match !later with _ :: rest -> later := rest | [] -> ());
+       (* Patched for qubes-mirage-net: the callback may sleep, and the peer
+          may close its device meanwhile, which unmaps the rings; every
+          packet writes a response into them, so check before each. *)
+@@ -865,10 +925,60 @@
            (direction nf) (List.length frags));
          Unified_RX_Ops.discard_fragments nf frags
        | Ok packet ->
@@ -210,7 +235,10 @@ for good, see mirage-net-xen#121).
 +           extra slots are answered right after the first fragment, as
 +           Linux's netback does (a request's response, then a NULL per extra
 +           slot): Windows' xenvif asserts that order in its checked builds.
-+           They used to come after the last fragment. *)
++           They used to come after the last fragment. [todo] holds the
++           fragments not reached yet: if the packet ends early (an exception,
++           a cancel), [answer_unreached] answers them ERROR with their own
++           ids, which the backstop's NULL would not. *)
 +        let unreadable = ref None in
 +        let extras_released = ref false in
 +        let release_extras () =
@@ -220,7 +248,21 @@ for good, see mirage-net-xen#121).
 +            Unified_RX_Ops.release_extra_slots nf packet.Assemble.extra_ids
 +          end
 +        in
++        let todo = ref packet.Assemble.fragments in
++        let answer_unreached () =
++          let unreached = !todo in
++          todo := [];
++          match unreached with
++          | first :: more when unreached == packet.Assemble.fragments ->
++            Unified_RX_Ops.discard_fragments nf [first] >>= fun () ->
++            release_extras () >>= fun () ->
++            Unified_RX_Ops.discard_fragments nf more
++          | _ ->
++            release_extras () >>= fun () ->
++            Unified_RX_Ops.discard_fragments nf unreached
++        in
 +        let with_page frag read =
++          (match !todo with _ :: rest -> todo := rest | [] -> ());
 +          Lwt.catch (fun () -> Unified_RX_Ops.with_page nf frag read)
 +            (function
 +              | (Netback_shutdown | Lwt.Canceled) as ex -> Lwt.fail ex
@@ -245,7 +287,57 @@ for good, see mirage-net-xen#121).
            Stats.rx nf.t.stats (Int64.of_int packet.Assemble.total_size);
            (* Lwt.async here would let the next frame start before this one has
               finished, and would put the callback outside the catch below. The
-@@ -889,6 +977,8 @@
+@@ -876,11 +986,47 @@
+           callback data packet.Assemble.gso_size
+         ) (function
+           (* Patched: a close or the listener's cancel ends the loop. *)
+-          | (Netback_shutdown | Lwt.Canceled) as ex -> Lwt.fail ex
++          | Netback_shutdown as ex -> Lwt.fail ex
++          | Lwt.Canceled as ex ->
++            (if nf.t.closed then Lwt.return_unit else answer_unreached ()) >>= fun () ->
++            Lwt.fail ex
+           | ex ->
+           Log.err (fun f -> f "[%s-RX] Callback FAILED with exception: %s"
+             (direction nf) (Printexc.to_string ex));
+-          Lwt.return_unit))
++          (* Patched: what the packet had not reached yet (an exception before
++             its first fragment, such as a failed allocation). *)
++          answer_unreached ())
++    in
++    (* Patched for qubes-mirage-net: a cancel of the listener (a caller's
++       Lwt.pick, say) while a callback sleeps used to leave the rest of the
++       batch unanswered and the responses written so far unpushed; a later
++       listen on the device then answered those requests NULL. While the
++       device is open, a backend answers the rest of the batch ERROR with the
++       requests' own ids (the packets are dropped), whatever is still owed
++       NULL, and pushes, before the cancel goes on. *)
++    let answer_rest () =
++      match nf.t.ending with
++      | Back _ when not nf.t.closed ->
++        let rest = !later in
++        later := [];
++        rest |> Lwt_list.iter_s (function
++          | Error frags -> Unified_RX_Ops.discard_fragments nf frags
++          | Ok packet ->
++            match packet.Assemble.fragments with
++            | first :: more ->
++              Unified_RX_Ops.discard_fragments nf [first] >>= fun () ->
++              Unified_RX_Ops.release_extra_slots nf packet.Assemble.extra_ids >>= fun () ->
++              Unified_RX_Ops.discard_fragments nf more
++            | [] -> Unified_RX_Ops.release_extra_slots nf packet.Assemble.extra_ids)
++        >|= fun () ->
++        Unified_RX_Ops.answer_owed nf;
++        Unified_RX_Ops.notify_if_needed nf
++      | Back _ | Front _ -> Lwt.return_unit
++    in
++    Lwt.catch (fun () -> Lwt_list.iter_s handle packets)
++      (function
++        | Lwt.Canceled as ex -> answer_rest () >>= fun () -> Lwt.fail ex
++        | ex -> Lwt.fail ex)
+ 
+   let listen_gso nf ~header_size:_ callback =
+     let rec loop after =
+@@ -889,6 +1035,8 @@
           post_receive and notify_if_needed touch the rings with no yield in
           between for a backend. *)
        check_open nf.t;

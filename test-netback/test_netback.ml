@@ -13,7 +13,9 @@
      and each case is counted (Netif.tx_faults);
    - a close, and a cancel of the listener, while a callback sleeps
      (audit clients-3, patches/mirage-net-xen-2.1.9-close.patch): nothing
-     written to the rings after the close, the cancel ends the listener.
+     written to the rings after the close (also at the end of a batch, with
+     a NULL owed), the cancel ends the listener after answering the rest of
+     the batch, and a listen after it answers no honest request NULL.
    Run by scripts/test-netback.sh. *)
 open Lwt.Infix
 module B = Netif.Make (Fake_conf)
@@ -174,6 +176,7 @@ type dev = {
   peer : peer;
   received : (string * int option) list ref;
   listener : (unit, B.error) result Lwt.t;
+  backend : B.t;
 }
 
 let device ?(hold = fun _ -> Lwt.return_unit) n =
@@ -185,7 +188,7 @@ let device ?(hold = fun _ -> Lwt.return_unit) n =
         received := (Cstruct.to_string data, gso) :: !received;
         hold (List.length !received))
   in
-  Lwt.return { peer; received; listener }
+  Lwt.return { peer; received; listener; backend }
 
 let got d = List.rev !(d.received)
 
@@ -279,6 +282,32 @@ let failed_copy () =
   check (free_slots p = nr_ents p) "after it, every slot back" (Printf.sprintf "%d of %d free" (free_slots p) (nr_ents p));
   Lwt.return_unit
 
+(* The first fragment of a GSO packet whose grant copy fails: its extra
+   slot's NULL must still come right after that fragment's (ERROR)
+   response. *)
+let first_fails () =
+  device 9 >>= fun d ->
+  let p = d.peer in
+  let n0, u0 = faults () in
+  let slots, ids = packet ~gso:1448 ~fail:[ 0 ] p (payload 3000 12) [ 1000; 1000; 1000 ] in
+  let s2, ids2 = packet p (payload 400 13) [ 400 ] in
+  push p (slots @ s2);
+  settle () >>= fun () ->
+  Xen_os.Xen.fail_copy := (fun _ -> false);
+  let rs = responses p in
+  let n1, u1 = faults () in
+  let want =
+    List.mapi (fun i id -> { TX.Response.id; status = (if i = 0 then TX.Response.ERROR else TX.Response.OKAY) }) ids
+    @ List.map (fun id -> { TX.Response.id; status = TX.Response.OKAY }) ids2
+  in
+  let want = match want with first :: rest -> first :: { TX.Response.id = 0; status = TX.Response.NULL } :: rest | [] -> [] in
+  check
+    (rs = want && List.map fst (got d) = [ payload 400 13 ] && u1 - u0 = 1 && n1 = n0 && free_slots p = nr_ents p)
+    "the first fragment's grant copy fails: its ERROR, then its extra slot's NULL, then the other fragments, in ring order; the packet dropped and counted"
+    (Printf.sprintf "responses %s; delivered %d; tx_faults +%d,+%d; %d of %d free" (summary rs) (List.length (got d))
+       (n1 - n0) (u1 - u0) (free_slots p) (nr_ents p));
+  Lwt.return_unit
+
 (* A GSO packet whose sizes do not add up is dropped as malformed: ERROR for
    its requests, and before the patch nothing for its extra slot. *)
 let bad_sizes () =
@@ -361,14 +390,44 @@ let close_while_held () =
        (List.length (got d)) (!Xen_os.Xen.unmapped - unmapped0) state);
   Lwt.return_unit
 
+(* The client closes while the callback sleeps on the LAST packet of a batch
+   with a request that does not parse in it: nothing is left to handle, so
+   only the check at the end of the batch stops the NULL owed for that
+   request (and the push) from reaching the unmapped rings. *)
+let close_at_batch_end () =
+  let release, wake = Lwt.wait () in
+  device ~hold:(fun n -> if n = 2 then release else Lwt.return_unit) 8 >>= fun d ->
+  let p = d.peer in
+  let s1, _ = packet p (payload 100 14) [ 100 ] in
+  let bad =
+    Req { TX.Request.gref = 0l; offset = 4097; flags = Flags.empty; id = new_id p; size = 1; extras = [] }
+  in
+  let s2, _ = packet p (payload 100 15) [ 100 ] in
+  push p (s1 @ [ bad ] @ s2);
+  settle () >>= fun () ->
+  Lwt.wakeup !Fake_conf.close ();
+  settle () >>= fun () ->
+  let tx0 = page_bytes p.tx_page and rx0 = page_bytes p.rx_page in
+  Lwt.wakeup wake ();
+  settle () >>= fun () ->
+  let state = match Lwt.state d.listener with Lwt.Return (Ok ()) -> "returned Ok" | Lwt.Return (Error _) -> "returned an error" | Lwt.Fail e -> "failed: " ^ Printexc.to_string e | Lwt.Sleep -> "still running" in
+  check
+    (page_bytes p.tx_page = tx0 && page_bytes p.rx_page = rx0 && List.length (got d) = 2 && state = "returned Ok")
+    "the client closes while the callback sleeps on a batch's last packet: the NULL owed for a bad request in it is not written after the teardown, the listener ends"
+    (Printf.sprintf "TX ring %s, RX ring %s after the close; %d handled; listener %s"
+       (if page_bytes p.tx_page = tx0 then "unchanged" else "WRITTEN")
+       (if page_bytes p.rx_page = rx0 then "unchanged" else "WRITTEN")
+       (List.length (got d)) state);
+  Lwt.return_unit
+
 (* The listener is cancelled (as a caller's Lwt.pick does) while the
    callback sleeps: before the patch the netback swallowed the cancel and
    went on. *)
 let cancel_while_held () =
   device ~hold:(fun n -> if n = 1 then fst (Lwt.task ()) else Lwt.return_unit) 7 >>= fun d ->
   let p = d.peer in
-  let s1, _ = packet p (payload 100 10) [ 100 ] in
-  let s2, _ = packet p (payload 100 11) [ 100 ] in
+  let s1, ids1 = packet p (payload 100 10) [ 100 ] in
+  let s2, ids2 = packet p (payload 100 11) [ 100 ] in
   push p (s1 @ s2);
   settle () >>= fun () ->
   Lwt.cancel d.listener;
@@ -378,6 +437,35 @@ let cancel_while_held () =
     (state = "ended: Canceled" && List.length (got d) = 1)
     "the listener cancelled while a callback sleeps: it ends with Canceled, the next frame not handled"
     (Printf.sprintf "listener %s; %d handled" state (List.length (got d)));
+  (* The rest of the batch answered with its own ids and pushed: the client
+     sees every answer and has every slot back. *)
+  let rs = responses p in
+  let others, nulls = split rs in
+  check
+    (others = List.sort compare [ (List.hd ids1, TX.Response.OKAY); (List.hd ids2, TX.Response.ERROR) ] && nulls = 0
+     && free_slots p = nr_ents p)
+    "after the cancel the client has an answer for each request, with its own id (ERROR for the frame not handled), pushed"
+    (Printf.sprintf "responses %s; %d of %d free" (summary rs) (free_slots p) (nr_ents p));
+  (* Listened to again: nothing is owed from the cancelled listen, so no
+     honest request is answered NULL. *)
+  let n0, u0 = faults () in
+  let again = ref [] in
+  let l2 =
+    B.listen_gso d.backend ~header_size:14 (fun data _ ->
+        again := Cstruct.to_string data :: !again;
+        Lwt.return_unit)
+  in
+  let s3, ids3 = packet p (payload 100 16) [ 100 ] in
+  push p s3;
+  settle () >>= fun () ->
+  let rs = responses p in
+  let n1, u1 = faults () in
+  check
+    (List.map (fun r -> (r.TX.Response.id, r.TX.Response.status)) rs = [ (List.hd ids3, TX.Response.OKAY) ]
+     && !again = [ payload 100 16 ] && n1 = n0 && u1 = u0)
+    "listened to again after the cancel: the next frame delivered and answered OKAY, nothing answered NULL"
+    (Printf.sprintf "responses %s; delivered %d; tx_faults +%d,+%d" (summary rs) (List.length !again) (n1 - n0) (u1 - u0));
+  Lwt.cancel l2;
   Lwt.return_unit
 
 let () =
@@ -394,6 +482,7 @@ let () =
                   k ())
                 fmt)) };
   Lwt_main.run
-    (honest () >>= bad_offset >>= failed_copy >>= bad_sizes >>= many_bad >>= close_while_held >>= cancel_while_held);
+    (honest () >>= bad_offset >>= failed_copy >>= first_fails >>= bad_sizes >>= many_bad >>= close_while_held
+     >>= close_at_batch_end >>= cancel_while_held);
   Printf.printf "SUMMARY %d passed, %d failed\n" !passed !failed;
   exit (if !failed = 0 then 0 else 1)
