@@ -85,7 +85,12 @@ requests only then, so the client's netfront stops its queue (`tx_holds`
 and `tx_hold_timeouts` in `liteqube.NetStatus`; the router suite floods
 with the NIC paused). Without that wait, frames past the TX ring and its
 64 waiters, which every client and the netvm itself share, were dropped
-(R1 of the review below). A qrexec
+(R1 of the review below). Room is not handed out in turn: by reading the
+code and in simulations (not run), one client uploading flat out can take
+most of what the NIC frees while another client's frames, its TCP
+acknowledgements too, wait up to 100 ms each, and a frame whose wait
+times out is written below the reserve (driver-1 in the audit notes,
+open: to be measured on Xen). A qrexec
 message is at most 64 KiB (its length is checked before it is read); calls
 come from dom0 only, and the rings of this qube's own calls are 1 and 2
 KiB, inside the one page it shares; a call's vchan that its peer keeps
@@ -688,7 +693,8 @@ time, once the steps above pass.
     alone is refused unless the NIC found it right, and the NIC's verdict
     counts for TCP and UDP only, never for a fragment; from a client the
     pseudo-header sum alone is taken and counted as offloaded, a full
-    right one taken and not counted, a wrong one refused. It fails with
+    right one taken and not counted (unless, about once in 65535, its
+    checksum equals the pseudo-header sum), a wrong one refused. It fails with
     the NIC's verdict trusted for a fragment or for ICMP, with offloaded
     checksums taken from the uplink, or with the verdict wired on.
 - **ring** (`test-ring.sh`): the vendored shared-memory-ring's back end as
@@ -1103,6 +1109,18 @@ firewall waits for room on its uplink). The netback's callback now waits
 for room in the TX ring (see *Memory*); the router suite reproduces the
 drops without the wait. Open: a request the netback takes without
 answering shrinks that client's ring for good, without a counter (R4).
+
+Two more agents (Claude, read-only) reviewed the R1 fix (commit bf3ad35),
+each finding checked by a third that tried to refute it. On the netback
+side (the close patch, cancellation, the patch rule) they found nothing:
+a model of the netback's loop, run with the real dispatch code, touched
+nothing after a close with the patch and reproduced the old hazard without
+it. On the driver side, one minor finding, open: room is not handed out in
+turn (see *Memory*); it is not a regression against the code before the
+audit, which polled the same way, and a measurement on Xen comes before a
+queue of waiters goes into the netback's path. One nit, taken as wording.
+The fixes for router-3, router-4 and router-7 (commit fcd5332) have had no
+review beyond their tests.
 
 ## Licensing
 

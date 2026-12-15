@@ -429,7 +429,7 @@ One more agent (Claude Fable, read-only) reviewed the two fix commits: nothing t
 
 | id | severity | status |
 |---|---|---|
-| R1 | minor | fixed: the netback's callback waits for room in the NIC's TX ring (Nic.wait_room, a reserve of 64 descriptors, up to 100 ms; netcore/client_frames.ml), counted in tx_holds; the router suite's flood with the NIC paused fails without it (280 write errors, 320 of 600 at the host). The finding's "matches qubes-mirage-firewall" does not hold: the firewall's uplink write waits for ring space, and with netback 2.1.8 or later its callbacks are awaited |
+| R1 | minor | fixed: the netback's callback waits for room in the NIC's TX ring (Nic.wait_room, a reserve of 64 descriptors, up to 100 ms; netcore/client_frames.ml), counted in tx_holds; the router suite's flood with the NIC paused fails without it (280 write errors, 320 of 600 at the host). The finding's "matches qubes-mirage-firewall" does not hold: the firewall's uplink write waits for ring space, and with netback 2.1.8 or later its callbacks are awaited. Room is not handed out in turn (driver-1 of the review of bf3ad35, below, open), and a frame whose wait times out is written below the reserve |
 | R2 | minor | taken: patch header states it; three notification cases in scripts/test_ring.ml (unpatched, two fail) |
 | R3 | nit | taken: README and the code comment |
 | R4 | nit | open: stated in the patch header; no counter |
@@ -439,7 +439,7 @@ One more agent (Claude Fable, read-only) reviewed the two fix commits: nothing t
 
 ### R1 (minor, all): Detached handlers replace upload backpressure with drops and reordering when the NIC TX ring is full (inference, not run)
 
-Status: fixed: the netback's callback waits for room in the NIC's TX ring (Nic.wait_room, a reserve of 64 descriptors, up to 100 ms; netcore/client_frames.ml), counted in tx_holds; the router suite's flood with the NIC paused fails without it (280 write errors, 320 of 600 at the host). The finding's "matches qubes-mirage-firewall" does not hold: the firewall's uplink write waits for ring space, and with netback 2.1.8 or later its callbacks are awaited.
+Status: fixed: the netback's callback waits for room in the NIC's TX ring (Nic.wait_room, a reserve of 64 descriptors, up to 100 ms; netcore/client_frames.ml), counted in tx_holds; the router suite's flood with the NIC paused fails without it (280 write errors, 320 of 600 at the host). The finding's "matches qubes-mirage-firewall" does not hold: the firewall's uplink write waits for ring space, and with netback 2.1.8 or later its callbacks are awaited. Room is not handed out in turn (driver-1 of the review of bf3ad35, below, open), and a frame whose wait times out is written below the reserve.
 
 **Claim.** At afb4c04 the netback waited for each frame's handler, so a client that sent faster than the wire was held back by its own TX ring. Now every handler returns to the netback at once, so a saturating upload fills the 255 usable TX descriptors plus 64 waiters, and every further frame is dropped. Waiters are not FIFO: a later frame that finds a free slot goes ahead of the sleepers, so segments of one TCP flow are reordered. This matches netback 2.1.6 and qubes-mirage-firewall, and README says a waiting frame can be overtaken, but nothing says that upload now loses packets where afb4c04 did not.
 
@@ -580,3 +580,58 @@ Status: taken as wording: README states the 16 MB worst case; no byte cap.
 - The QEMU suites were not rerun (per the rules); I read their logs only. The total of 342 checks was not recounted.
 - Rules.from_client and the dsthost lookup path were not traced (R7's 5 s hold is taken from README).
 - README beyond the lines the two commits changed; the nic.ml header's provenance claims against FreeBSD sources; docs/audit-2026-12-15/findings.md beyond its table and status lines.
+
+## Review of the R1 fix (commit bf3ad35)
+
+Two more agents (Claude, read-only, from the commit), each finding checked by a third that tried to refute it. One looked at the netback side: the close patch against the patched netif.ml, Lwt cancellation, netcore/client_frames.ml, unikernel/clients.ml and the Makefile's patch rule. The other looked at the driver and router side and the tests: Nic.wait_room, router-8, router-5 and the new checks.
+
+The netback side found nothing. Its reviewer built a native Lwt model of rx_poll and listen_gso that drives the real client_frames.ml. With the patch, a close or cancel while a frame waits touches nothing after the close, and a cancel ends the listener. Without the patch, the cancel is swallowed and the TX responses, post_receive and notify run after the close. It ran the patch rule on a pristine, a GSO-only and a fully patched tree, twice each: all ended fully patched, with no .orig or .rej files. Nothing was run on Xen.
+
+| id | severity | status |
+|---|---|---|
+| driver-1 | minor | open: to be measured on Xen (a saturating upload from one client while another pings) before a FIFO of waiters goes into the netback's path |
+| driver-2 | nit | taken as wording in README; no code change |
+
+### driver-1 (minor, all): The room wait does not take clients in turn (inference and simulation, not run)
+
+Status: open. Not a regression against afb4c04, whose awaited handlers polled in wait_slots with the same ordering. At 99a5242, the parent of the fix, other clients' frames were dropped instead. Nothing is dropped or hangs; the cost is latency for co-tenant qubes, up to 100 ms a frame. Whether a real netfront keeps its ring stocked so that the netback starts its next batch without yielding (the strong skew) or yields between batches (a mild skew, the lead changing hands) is what the Xen measurement decides.
+
+File: `igc/nic.ml` 568-589 (wait_room); netcore/client_frames.ml 68-75 (dispatch); test-virtio/unikernel.ml 995-1050 (tx_flood)
+
+**Claim.** The room wait does not take clients in turn. The first client in the timer heap gets nearly every descriptor the NIC frees, and other clients' IPv4 frames wait behind it, sometimes until the 100 ms limit. When the limit is hit, the frame is written below the reserve. The flood test uses one client, so it cannot see this. The design is not new: afb4c04's awaited handler polling in wait_slots had the same ordering. At the parent 99a5242, other clients' frames were dropped instead.
+
+**Evidence.** From reading:
+- mirage-sleep/solo5/mirage_sleep.ml stamps each sleep with the clock at the time it is armed: `let time = Int64.add (time ()) d`.
+- mirage-xen/lib/time.ml restart_threads wakes every expired sleeper in deadline order with a synchronous `Lwt.wakeup thread ()`.
+- Lwt's bind on a fulfilled promise runs `f v` at once (lwt.ml:1877 run_immediately_and_ensure_tail_call).
+- The backend's with_page (netif.ml:506-533, a grant copy) and release_extra_slots return already-resolved promises. So do Client_frames.dispatch and the router path for an existing NAT entry.
+- So the winning client's netback reads its next frame, calls dispatch, finds no room in wait_room and re-arms its 50 us sleep within the same pass. That happens before the other waiters are woken, so the winner keeps the earliest deadline.
+- Across batches: ack_requests sets req_event = req_cons+1 (ring.ml:251), so a client that posts during a held batch notifies. Activations.after (activations.ml) then resolves at once, and the next batch starts with no yield.
+
+Deterministic simulation, cf/s.ml: the real Client_frames, the mirage-xen heap and arm-time stamping, a 50 us timer slop, the wait_room logic, a ring of 255, 2 s runs. Frames sent per client, and waits ended by the limit:
+- 1 Gb/s (12 us per frame), no yield between batches:
+  - 2 clients: 540/166312 (CPU step 200 ns); 397/166465 with 19 waits ended by the limit (step 5 us)
+  - 3 clients: 216/427/166209 with 19 limit expiries for client 0 (step 200 ns); 7460/9651/149751 with no expiries (step 5 us)
+  - 4 clients: 2811/2694/2602/158749
+- 2.5 Gb/s, 3 clients: 2492/6994/407354
+- With a 30 us event gap between batches:
+  - 1 Gb/s, 3 clients: 79376/52304/35178, waits up to 8 ms
+  - 100 Mb/s, 3 clients: 1473/4147/11237, every client hit the 100 ms limit (5/2/4)
+
+The skew (one client takes over 90% when there is no gap) holds in every no-gap run. The limit expiries depend on the model's CPU-cost parameter. A Lwt_unix model (cf/g.ml) did not show the skew; its libev timers are not stamped the same way.
+
+**Failure.** Qube A runs a long upload (a backup) through a 1 Gb/s uplink while qube B browses. A's netback holds the first heap position, and B's IPv4 frames (TCP ACKs, SYNs, DNS to the netvm's resolver) are let through only in the gaps between A's re-arm and B's own check. Each of B's frames can wait milliseconds, or up to 100 ms, one after another in B's ring. B's downloads are throttled because its ACKs are. At 100 Mb/s with three active clients, waits reach the 100 ms limit; tx_hold_timeouts rises and those frames take descriptors from the reserve. Whether a real Linux netfront keeps its ring stocked enough to give the no-yield case is not checked.
+
+**Proposed fix.** Hand out room in arrival order. For example, keep a FIFO of waiting clients in Nic: one poller wakes the head when room is at least tx_reserve, and the rest wait on their own promises. Or have a client yield once after each frame it forwarded while others wait. Add a two-client flood case to the test that checks both clients make progress.
+
+**Verification.** The third agent could not refute it and kept it minor. Its limits: nothing observed on Xen, the sizes depend on the models, it needs the wire and not the netvm's CPU to be the bottleneck (R1's own premise), and each yield between batches hands the lead over.
+
+### driver-2 (nit, all): A fully right client checksum that equals the pseudo-header sum is counted as offloaded
+
+Status: taken as wording (README). The test's comment is about its own packets and stays true.
+
+File: `netcore/verify.ml` 61-74 (transport_ok); README.md 678-681; test-virtio/unikernel.ml 830-836
+
+**Claim.** Moving the one-word offload test first (router-8) accepts exactly the same packets. It does change the csum_offloaded counter: a client packet whose fully correct checksum happens to equal the folded pseudo-header sum (about 1 in 65535 correctly checksummed client TCP/UDP packets) is now counted as offloaded. README and the verify_unit comment say "a full right one taken and not counted".
+
+**Proposed fix.** Either increment `offloaded` only when the full sum also fails (`field = fold init && (sum ~init transport <> 0xffff || true)` costs the pass this change saves), or reword the README and the test comment: a packet whose checksum field equals the pseudo-header sum is counted, whether or not it is also a full checksum.
