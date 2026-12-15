@@ -289,6 +289,12 @@ let link_check_ns = 1_000_000_000L
 let max_rx_inflight = 1024
 let max_tx_waiters = 64
 
+(* Descriptors kept free while client frames wait for room ([wait_room]):
+   more than one write takes (a full TSO frame, 34), so the netvm's own
+   frames (ARP, DHCP, DNS) and a client's frames that waited for ARP first
+   find one while clients send faster than the wire. *)
+let tx_reserve = 64
+
 (* MTU 1500 plus the Ethernet header; the MAC appends the FCS (TX IFCS) and
    strips it on receive (RCTL.SECRC). *)
 let max_tx_frame = 1514
@@ -337,6 +343,8 @@ type t = {
   mutable rx_inflight : int; (* frames handed to the listener, not finished *)
   mutable rx_busy_drops : int; (* frames dropped at the [max_rx_inflight] cap *)
   mutable tx_waiters : int; (* writers waiting for a free TX descriptor *)
+  mutable tx_holds : int; (* waits in [wait_room] *)
+  mutable tx_hold_timeouts : int; (* of them, ended by the time limit, not by room *)
   idle_poll_us : int; (* the poller's sleep after [deep_idle_after] without traffic *)
   mutable traffic : bool; (* a unicast frame delivered or any frame written since the poller last looked *)
   mutable waker : unit Lwt.u option; (* set while the poller is in that long sleep: [wake] ends it *)
@@ -373,6 +381,8 @@ let rx_errors t = t.rx_errors
 let rx_busy_drops t = t.rx_busy_drops
 let link_flaps t = t.link_flaps
 let rx_multi t = t.rx_multi
+let tx_holds t = t.tx_holds
+let tx_hold_timeouts t = t.tx_hold_timeouts
 
 (* The poller's sleeps (their rate is the driver's wake-ups per second when
    idle), the long ones a write ended early, and the long sleep's length. *)
@@ -509,6 +519,11 @@ let tx_reclaim t =
 (* One slot stays empty, so that tail = clean means an empty ring. *)
 let free_slots t = (t.tx_clean - t.tx_tail - 1 + n_tx) mod n_tx
 
+(* Free TX descriptors now (for the tests and the log). *)
+let tx_free t =
+  tx_reclaim t;
+  free_slots t
+
 (* Wait for [need] free TX descriptors: at most [max_tx_waiters] writers
    wait, for up to 100 ms each; none while the link is down, when the MAC
    does not send and a full ring would only fill with stale frames. *)
@@ -531,6 +546,58 @@ let wait_slots t need =
     Lwt.finalize (fun () -> go 0) (fun () ->
         t.tx_waiters <- t.tx_waiters - 1;
         Lwt.return_unit)
+  end
+
+(* Wait until [tx_reserve] descriptors are free, polling every 50 us as
+   [wait_slots] does, for up to [hold_limit_ns] of elapsed time (however
+   coarse the sleeps); resolved at once (no yield) when they are, when
+   the link is down or the driver stopped, and ended when the link goes
+   down. For a caller that can hold back what it forwards: the client
+   netback's callback waits here before it hands on a client's frame, so a
+   client sending faster than the wire is held in its own TX ring (its
+   netfront stops its queue), as netback 2.1.9's wait for each frame's
+   handler held it before the 2026-12-15 audit fixes. Without it, frames
+   past this ring and [max_tx_waiters], which every client and the netvm
+   itself share, were dropped (review of those fixes, R1). Outside
+   [max_tx_waiters]: the netback hands over one frame at a time, so at most
+   one wait per client. Counted in [tx_holds], and in [tx_hold_timeouts]
+   when the time ran out first; the frame then goes on to [write], whose
+   own wait decides. *)
+let hold_limit_ns = 100_000_000L
+
+let wait_room t =
+  let room () =
+    tx_reclaim t;
+    free_slots t >= tx_reserve
+  in
+  if room () || t.link = None || not t.active then Lwt.return_unit
+  else begin
+    t.tx_holds <- t.tx_holds + 1;
+    let deadline = Int64.add (Mirage_mtime.elapsed_ns ()) hold_limit_ns in
+    let rec go () =
+      if room () || t.link = None || not t.active then Lwt.return_unit
+      else if Mirage_mtime.elapsed_ns () >= deadline then begin
+        t.tx_hold_timeouts <- t.tx_hold_timeouts + 1;
+        Lwt.return_unit
+      end
+      else
+        let* () = Hw.sleep_us 50 in
+        go ()
+    in
+    go ()
+  end
+
+(* For the QEMU tests only, never on hardware: [true] stops the NIC
+   sending (TCTL.EN clear), so that the TX ring fills as behind a slow
+   wire; [false] lets it send again, and the tail written again makes
+   QEMU's igb send what was queued (it starts sending only on a tail
+   write). *)
+let test_pause_tx t paused =
+  let tctl = rd t.hw Regs.tctl in
+  if paused then wr t.hw Regs.tctl (tctl land lnot Regs.tctl_en)
+  else begin
+    wr t.hw Regs.tctl (tctl lor Regs.tctl_en);
+    wr t.hw Regs.tdt t.tx_tail
   end
 
 (* End the poller's long sleep, if it is in one; the poller then resumes
@@ -777,10 +844,10 @@ let pp_state ppf t =
   let hw = t.hw in
   Fmt.pf ppf
     "RDH=%d RDT=%d rx_next=%d TDH=%d TDT=%d tx_clean=%d tx_tail=%d rx_errors=%d rx_multi=%d \
-     rx_inflight=%d rx_busy_drops=%d tx_waiters=%d %a link_checks=%d link_flaps=%d csum_good=%d csum_ip=%d \
+     rx_inflight=%d rx_busy_drops=%d tx_waiters=%d tx_holds=%d tx_hold_timeouts=%d %a link_checks=%d link_flaps=%d csum_good=%d csum_ip=%d \
      csum_bad=%d csum_none=%d tso_frames=%d tso_segments=%d tso_refused=%d STATUS=%#x %a"
     (rd hw Regs.rdh) (rd hw Regs.rdt) t.rx_next (rd hw Regs.tdh) (rd hw Regs.tdt) t.tx_clean t.tx_tail
-    t.rx_errors t.rx_multi t.rx_inflight t.rx_busy_drops t.tx_waiters pp_poller t t.link_checks t.link_flaps
+    t.rx_errors t.rx_multi t.rx_inflight t.rx_busy_drops t.tx_waiters t.tx_holds t.tx_hold_timeouts pp_poller t t.link_checks t.link_flaps
     t.csum_good t.csum_ip t.csum_bad t.csum_none t.tso_frames t.tso_segments t.tso_refused (rd hw Regs.status)
     pp_counters
     (hw_counters t)
@@ -1041,7 +1108,7 @@ let connect ?(qemu_igb = false) ?rx_test ?(idle_poll_ms = default_idle_poll_ms) 
                 stats = Mirage_net.Stats.create (); active = true; link = None;
                 rx_test; rx_limit = (if rx_test = Some `Split then 1024 else buf_size);
                 rx_discard = false; rx_errors = 0; rx_multi = 0;
-                rx_inflight = 0; rx_busy_drops = 0; tx_waiters = 0; link_hooks = [];
+                rx_inflight = 0; rx_busy_drops = 0; tx_waiters = 0; tx_holds = 0; tx_hold_timeouts = 0; link_hooks = [];
                 idle_poll_us = idle_poll_ms * 1000; traffic = false; waker = None;
                 sleeps = 0; woken = 0; link_checks = 0; link_flaps = 0;
                 tx_eop = Array.make n_tx 0; tso_frames = 0; tso_segments = 0; tso_refused = 0;

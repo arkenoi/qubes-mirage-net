@@ -73,6 +73,11 @@ let arp_drops t = t.arp_drops
 let link_down_drops t = t.link_down_drops
 let write_errors t = t.write_errors
 
+(* Before a client's frame is forwarded: wait for room in the NIC's TX ring
+   (Nic.wait_room); at once while the uplink has no address, when nothing
+   is forwarded. *)
+let wait_room t = match t.stack with None -> Lwt.return_unit | Some _ -> N.wait_room t.nic
+
 let connect ?qemu_igb ?rx_test ?idle_poll_ms () =
   let* nic = N.connect ?qemu_igb ?rx_test ?idle_poll_ms () in
   let* eth = E.connect nic in

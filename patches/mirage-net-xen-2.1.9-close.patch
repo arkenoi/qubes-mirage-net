@@ -1,0 +1,66 @@
+mirage-net-xen 2.1.9 (https://github.com/mirage/mirage-net-xen, ISC licence:
+the copyright notice in lib/netif.ml applies), patched for qubes-mirage-net,
+on top of mirage-net-xen-2.1.9-client-gso.patch: a listen callback may
+sleep.
+
+The backend checked that the peer had not closed its device only when it
+started reading a batch of requests. Netback 2.1.9 waits for each frame's
+callback, and when the peer closed while one slept (the teardown unmaps the
+rings), the loop went on to write the next frame's response, then read and
+write the rings in post_receive and notify_if_needed: pages no longer
+mapped, whose addresses the grant-map allocator may have given to another
+mapping (2026-12-15 audit, clients-3, by reading the code, not observed).
+And the per-frame catch-all logged and swallowed Lwt.Canceled, so a cancel
+of the listener that landed in a sleeping callback did not end it.
+
+- rx_poll checks before each frame, and listen_gso after rx_poll, that the
+  device is still open; a closed one ends the loop (Netback_shutdown, which
+  listen turns into Ok ()).
+- rx_poll's catch-all passes Netback_shutdown and Lwt.Canceled on.
+
+qubes-mirage-net's callback waits for room in the uplink's TX ring
+(Netcore.Client_frames), so it sleeps whenever a client sends faster than
+the wire.
+
+Applied by unikernel/Makefile.user after the GSO patch, before every build
+(once: a build of an already patched tree checks and skips it).
+
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -854,7 +854,12 @@
+         (direction nf) (Printexc.to_string ex));
+       Lwt.return_unit
+     | packets ->
+-    packets |> Lwt_list.iter_s (function
++    packets |> Lwt_list.iter_s (fun packet ->
++      (* Patched for qubes-mirage-net: the callback may sleep, and the peer
++         may close its device meanwhile, which unmaps the rings; every
++         packet writes a response into them, so check before each. *)
++      check_open nf.t;
++      match packet with
+       | Error frags ->
+         Log.warn (fun f -> f "[%s-RX] Dropping unassembled packet (%d fragments)"
+           (direction nf) (List.length frags));
+@@ -869,7 +874,10 @@
+              finished, and would put the callback outside the catch below. The
+              pages are already back in the pool, so waiting holds nothing. *)
+           callback data packet.Assemble.gso_size
+-        ) (fun ex ->
++        ) (function
++          (* Patched: a close or the listener's cancel ends the loop. *)
++          | (Netback_shutdown | Lwt.Canceled) as ex -> Lwt.fail ex
++          | ex ->
+           Log.err (fun f -> f "[%s-RX] Callback FAILED with exception: %s"
+             (direction nf) (Printexc.to_string ex));
+           Lwt.return_unit))
+@@ -877,6 +885,10 @@
+   let listen_gso nf ~header_size:_ callback =
+     let rec loop after =
+       rx_poll nf callback >>= fun () ->
++      (* Patched: as in rx_poll, after a callback that may have slept;
++         post_receive and notify_if_needed touch the rings with no yield in
++         between for a backend. *)
++      check_open nf.t;
+       Unified_RX_Ops.post_receive nf >>= fun () ->
+       Unified_RX_Ops.notify_if_needed nf;
+       (match nf.t.ending with

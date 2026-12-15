@@ -13,7 +13,7 @@ a second reviewer. Nothing here has run on Xen or an I226.
 |---|---|---|---|
 | clients-1 | important | all | fixed in part: warnings and errors of the netback's sources are limited (netcore/log_limit.ml), README corrected; a client is still not disconnected after repeated ring faults (its own traffic stops) |
 | clients-2 | important | all | fixed: each frame's handler runs on its own, at most 256 of a client's waiting at once (above the 64 ARP and 64 TX-descriptor waits, so a LAN scan cannot reach it), the rest dropped and counted (client_busy_drops; unikernel/clients.ml) |
-| clients-3 | important | all | fixed in part, by the clients-2 change (the callback no longer sleeps, so the listener's cancel and the ring checks work as before); the netback patch does not add the suggested check after the callback |
+| clients-3 | important | all | fixed: the callback sleeps again since R1's fix (while the NIC's TX ring is short of room), so patches/mirage-net-xen-2.1.9-close.patch checks the device is open before each frame and after the callbacks, and passes Netback_shutdown and Lwt.Canceled on (by reading the code; no test runs the netback) |
 | clients-4 | important | all | fixed: patches/shared-memory-ring-3.2.1-indices.patch |
 | driver-1 | important | all | fixed: patches/mirage-xen-9.0.1-sleepers.patch, and the same for the QEMU image (patches/mirage-solo5-0.10.0-sleepers.patch) with a self-test that fails without it |
 | driver-2 | minor | all | fixed: link_flaps in liteqube.NetStatus; README names missed and no_desc |
@@ -23,10 +23,10 @@ a second reviewer. Nothing here has run on Xen or an I226.
 | router-2 | important | all | same as clients-1 |
 | router-3 | minor | client-gso | open (--client-gso only) |
 | router-4 | minor | client-gso | open (--client-gso; a hostile client in plain mode too) |
-| router-5 | minor | all | open |
+| router-5 | minor | all | fixed: test-virtio's verify_unit calls the router's two checks (Router.verify_from_uplink and verify_from_client) with 17 cases; it fails for the fragment guard removed, the verdict trusted for other protocols, sender_offload on the uplink, and the verdict wired on |
 | router-6 | minor | plain | fixed: a router-plain suite runs the router checks with --client-gro off |
 | router-7 | nit | client-gro | open |
-| router-8 | nit | all | open (cost only) |
+| router-8 | nit | all | fixed: with sender_offload the one-word test comes first (netcore/verify.ml), the same packets taken |
 
 ## clients: client links, netback 2.1.9 and mirage-xen 9.0.1
 
@@ -68,7 +68,7 @@ File: `unikernel/clients.ml` 172-181 (with unikernel/duniverse/mirage-net-xen/li
 
 ### clients-3 (important, all): A callback that sleeps across the client's close lets the listen loop touch the unmapped rings, and it swallows the listener's cancel
 
-Status: fixed in part, by the clients-2 change (the callback no longer sleeps, so the listener's cancel and the ring checks work as before); the netback patch does not add the suggested check after the callback.
+Status: fixed: the callback sleeps again since R1's fix (while the NIC's TX ring is short of room), so patches/mirage-net-xen-2.1.9-close.patch checks the device is open before each frame and after the callbacks, and passes Netback_shutdown and Lwt.Canceled on (by reading the code; no test runs the netback).
 
 File: `unikernel/duniverse/mirage-net-xen/lib/netif.ml` 429-430, 535-538, 546-548, 578-584, 757, 857-881 (with unikernel/clients.ml:185; netcore/router.ml:247-250)
 
@@ -322,7 +322,7 @@ File: `netcore/router.ml` 147-154, 231-238; unikernel/duniverse/ethernet/src/eth
 
 ### router-5 (minor, all): No test can fail if the uplink side of Verify stops checking (RX checksum offload skip path has only a positive test)
 
-Status: open.
+Status: fixed: test-virtio's verify_unit calls the router's two checks (Router.verify_from_uplink and verify_from_client) with 17 cases; it fails for the fragment guard removed, the verdict trusted for other protocols, sender_offload on the uplink, and the verdict wired on.
 
 File: `scripts/rawpeer.py, test-virtio/unikernel.ml` netcore/verify.ml:109-115; rawpeer.py router_suite checksum checks
 
@@ -376,7 +376,7 @@ File: `test-virtio/unikernel.ml` 725-727; netcore/gro.ml:187-191
 
 ### router-8 (nit, all): Every offloaded client packet is summed in full before the one-word offload test
 
-Status: open (cost only).
+Status: fixed: with sender_offload the one-word test comes first (netcore/verify.ml), the same packets taken.
 
 File: `netcore/verify.ml` 64-69
 
@@ -429,7 +429,7 @@ One more agent (Claude Fable, read-only) reviewed the two fix commits: nothing t
 
 | id | severity | status |
 |---|---|---|
-| R1 | minor | open: documented in README (Memory) |
+| R1 | minor | fixed: the netback's callback waits for room in the NIC's TX ring (Nic.wait_room, a reserve of 64 descriptors, up to 100 ms; netcore/client_frames.ml), counted in tx_holds; the router suite's flood with the NIC paused fails without it (280 write errors, 320 of 600 at the host). The finding's "matches qubes-mirage-firewall" does not hold: the firewall's uplink write waits for ring space, and with netback 2.1.8 or later its callbacks are awaited |
 | R2 | minor | taken: patch header states it; three notification cases in scripts/test_ring.ml (unpatched, two fail) |
 | R3 | nit | taken: README and the code comment |
 | R4 | nit | open: stated in the patch header; no counter |
@@ -439,7 +439,7 @@ One more agent (Claude Fable, read-only) reviewed the two fix commits: nothing t
 
 ### R1 (minor, all): Detached handlers replace upload backpressure with drops and reordering when the NIC TX ring is full (inference, not run)
 
-Status: open: documented in README (Memory).
+Status: fixed: the netback's callback waits for room in the NIC's TX ring (Nic.wait_room, a reserve of 64 descriptors, up to 100 ms; netcore/client_frames.ml), counted in tx_holds; the router suite's flood with the NIC paused fails without it (280 write errors, 320 of 600 at the host). The finding's "matches qubes-mirage-firewall" does not hold: the firewall's uplink write waits for ring space, and with netback 2.1.8 or later its callbacks are awaited.
 
 **Claim.** At afb4c04 the netback waited for each frame's handler, so a client that sent faster than the wire was held back by its own TX ring. Now every handler returns to the netback at once, so a saturating upload fills the 255 usable TX descriptors plus 64 waiters, and every further frame is dropped. Waiters are not FIFO: a later frame that finds a free slot goes ahead of the sleepers, so segments of one TCP flow are reordered. This matches netback 2.1.6 and qubes-mirage-firewall, and README says a waiting frame can be overtaken, but nothing says that upload now loses packets where afb4c04 did not.
 

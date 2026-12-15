@@ -46,16 +46,6 @@ module Log = (val Logs.src_log src : Logs.LOG)
 let max_pending_writes = 256
 let max_large_pending = 4
 
-(* Handlers of one client's frames that may sleep at once, and frames
-   dropped because that many were sleeping (all clients). Above the
-   uplink's 64 ARP waits and the driver's 64 TX-slot waits together, so that
-   a client that reads its ring reaches it only through `dsthost=` lookups
-   (one that stops reading it can also fill it with ARP replies waiting for
-   its ring): at the cap every frame of the client is dropped, the
-   gateway's too. *)
-let max_sleeping = 256
-let busy_drops = ref 0
-
 class client_iface eth backend ~domid ~(gateway_ip : Ipaddr.V4.t) ~client_ip client_mac =
   let log_header = Fmt.str "dom%d:%a" domid Ipaddr.V4.pp client_ip in
   let eth_size = Ethernet.Packet.sizeof_ethernet in
@@ -176,36 +166,23 @@ let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qube
   Cleanup.on_cleanup cleanup_tasks (fun () -> Lwt.cancel qubesdb_updater);
   let fixed_arp = Netcore.Client_eth.ARP.create ~net:router.Router.clients link in
   let fragment_cache = ref (Fragments.Cache.empty (256 * 1024)) in
-  (* Netback 2.1.9 waits for each frame's handler before it reads the next
+  (* Netback 2.1.9 waits for each frame's callback before it reads the next
      frame and answers the client's TX requests, and the router can sleep on
      a frame: up to about 8 s while ARP looks for a next hop that does not
-     answer, or waiting for a TX descriptor or a dsthost lookup. One such
-     frame held all of this client's traffic, and by reading the netback (not
-     observed) a close during the sleep could let it touch the unmapped rings
-     afterwards (2026-12-15 audit, clients-2 and clients-3). So each handler
-     runs on its own, as with netback 2.1.6 and in qubes-mirage-firewall: one
-     that does not sleep still finishes before the next frame is read, so
-     order is kept, but one that sleeps can be overtaken by the client's
-     later frames. At most [max_sleeping] of this client's handlers sleep at
-     once; frames past that are dropped and counted. *)
-  let sleeping = ref 0 in
-  let detach handle =
-    if !sleeping >= max_sleeping then incr busy_drops
-    else begin
-      let p =
-        Lwt.catch handle (fun e ->
-            Log.msg (Netcore.Fw_utils.level_for "client handler") (fun f ->
-                f "%s: frame handler failed: %s" link#log_header (Printexc.to_string e));
-            Lwt.return_unit)
-      in
-      match Lwt.state p with
-      | Lwt.Sleep ->
-          incr sleeping;
-          Lwt.on_termination p (fun () -> decr sleeping)
-      | Lwt.Return () | Lwt.Fail _ -> ()
-    end;
-    Lwt.return_unit
-  in
+     answer, or for a dsthost lookup. One such frame held all of this
+     client's traffic (2026-12-15 audit, clients-2). So each handler runs on
+     its own, as netback 2.1.6 ran them (qubes-mirage-firewall, built with
+     2.1.8 or later, waits for each): one that does not sleep still finishes
+     before the next frame is read, so order is kept, but one that sleeps
+     can be overtaken by the client's later frames. The callback waits only
+     for room in the NIC's TX ring, so that a client sending faster than
+     the wire is held in its own ring instead of having frames dropped (R1
+     of the review of those fixes); the netback then answers its TX requests
+     only once the frame is handed on. See Netcore.Client_frames. A callback
+     that sleeps across the client's close is safe with
+     patches/mirage-net-xen-2.1.9-close.patch (clients-3). *)
+  let frames = Netcore.Client_frames.create ~log_header:link#log_header in
+  let room () = Netcore.Uplink.wait_room router.Router.uplink in
   let listener =
     Lwt.catch
       (fun () ->
@@ -216,18 +193,25 @@ let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qube
                 Lwt.return_unit
             | Ok (eth, payload) -> (
                 match eth.Ethernet.Packet.ethertype with
-                | `ARP -> detach (fun () -> Router.client_handle_arp ~fixed_arp ~iface:link payload)
-                | `IPv4 -> detach (fun () -> Router.client_handle_ipv4 ?gso fragment_cache ~iface:link ~router resolver payload)
+                | `ARP ->
+                    (* answered on this link, nothing for the uplink *)
+                    Netcore.Client_frames.dispatch frames (fun () ->
+                        Router.client_handle_arp ~fixed_arp ~iface:link payload)
+                | `IPv4 ->
+                    Netcore.Client_frames.dispatch ~room frames (fun () ->
+                        Router.client_handle_ipv4 ?gso fragment_cache ~iface:link ~router resolver payload)
                 | `IPv6 -> Lwt.return_unit (* not routed, as in the firewall *)))
         >|= Netcore.Fw_utils.or_raise "Listen on client interface" Netback.pp_error)
       (function Lwt.Canceled -> Lwt.return_unit | e -> Lwt.fail e)
   in
   Cleanup.on_cleanup cleanup_tasks (fun () -> Lwt.cancel listener);
-  (* The cleanup tasks cancel both when the client goes away. A client
-     controls its netback rings: netback 2.1.9 logs a malformed request and
-     goes on (the log is limited, see Netcore.Log_limit), and ring indices
-     out of range are ignored (patches/shared-memory-ring-3.2.1-indices.patch),
-     so whatever it does stops its own traffic, not everyone's. *)
+  (* The cleanup tasks cancel both when the client goes away (a cancel that
+     lands in the callback's wait for room ends the listener, see
+     patches/mirage-net-xen-2.1.9-close.patch). A client controls its
+     netback rings: netback 2.1.9 logs a malformed request and goes on (the
+     log is limited, see Netcore.Log_limit), and ring indices out of range
+     are ignored (patches/shared-memory-ring-3.2.1-indices.patch), so
+     whatever it does stops its own traffic, not everyone's. *)
   Lwt.async (fun () ->
       Lwt.catch
         (fun () -> Lwt.pick [ qubesdb_updater; listener ])

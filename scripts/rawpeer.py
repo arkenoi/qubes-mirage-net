@@ -1469,6 +1469,63 @@ def router_suite(a):
     check(by_nic is not None and by_nic >= 200 and nic_good is not None and nic_good >= by_nic,
           "packets from the uplink whose checksums the NIC checked: the router's own check skipped (csum_by_nic)",
           "csum_by_nic=%s csum_good=%s" % (by_nic, nic_good))
+    vu = re.search(r"TEST verify-unit (ok \(\d+ cases\)|FAIL.*)", text)
+    check(vu is not None and vu.group(1).startswith("ok"),
+          "the checks the router uses on a packet from the uplink and from a client (a self-test in "
+          "the guest): from the uplink a wrong checksum or the pseudo-header sum alone is refused "
+          "unless the NIC found it right, and the NIC's verdict counts for TCP and UDP only, never for "
+          "a fragment; from a client the pseudo-header sum alone is taken and counted as offloaded, a "
+          "full right one taken and not counted, a wrong one refused",
+          vu.group(0) if vu else "no verify-unit line")
+    cf = tail(a.console, r"TEST client-frames-unit (ok \(\d+ cases\)|FAIL.*)", 5)
+    check(cf is not None and cf.group(1).startswith("ok"),
+          "a client's frames as the netback hands them over (Netcore.Client_frames, a self-test in the "
+          "guest): held while the NIC's TX ring is short of room, then handled in order; a cancel while "
+          "held ends the callback with Canceled, the frame unhandled; a handler asleep on ARP holds "
+          "nothing; at most 256 asleep; a handler that fails stops nothing",
+          cf.group(0) if cf else "no client-frames-unit line")
+
+    # A client sending faster than the wire (review of the 2026-12-15 audit
+    # fixes, R1): the guest pauses the NIC's sending for 50 ms and sends 600
+    # datagrams from the client through the router, a frame at a time as the
+    # netback does; the client must be held once the ring is down to its
+    # reserve, not have frames dropped, and the host must get all of them,
+    # in order
+    fs = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    fs.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+    fs.bind(("127.0.0.1", 0))
+    fs.settimeout(0.5)
+    fport = fs.getsockname()[1]
+    flood = []
+    def flood_rx():
+        end = time.time() + 40
+        while time.time() < end:
+            try:
+                d, _ = fs.recvfrom(2048)
+            except socket.timeout:
+                continue
+            if d.startswith(b"seq "):
+                flood.append(int(d[4:12]))
+    rxt = threading.Thread(target=flood_rx, daemon=True)
+    rxt.start()
+    send_ip(ipv4(CIP, GW, 17, udp(CIP, GW, random.randint(20000, 60000), 9003, b"flood %d 600" % fport)))
+    fl = tail(a.console, r"TEST tx-flood (ok.*|FAIL.*)", 30)
+    end = time.time() + 5
+    while time.time() < end and len(flood) < 600:
+        time.sleep(0.1)
+    check(fl is not None and fl.group(1).startswith("ok"),
+          "a client faster than the wire (the NIC paused 50 ms, 600 datagrams): held in its own ring "
+          "once the TX ring is down to its reserve, nothing dropped, the netvm's own frame sent at once "
+          "meanwhile",
+          fl.group(0) if fl else "no tx-flood line")
+    check(flood == list(range(600)), "all 600 reached the host, in order",
+          "%d received, %s" % (len(flood), "in order" if flood == sorted(flood) else "out of order"))
+    ht = tail(a.console, r"TEST tx-hold-timeout (ok.*|FAIL.*)", 10)
+    check(ht is not None and ht.group(1).startswith("ok"),
+          "the wait for room gives up after 100 ms with the NIC stuck (counted), and the ring empties "
+          "once it sends again",
+          ht.group(0) if ht else "no tx-hold-timeout line")
+
     t2 = MiniTcp(w, CMAC, gmac, CIP, HOST, random.randint(20000, 60000), 8003)
     bad = ipv4(CIP, HOST, 6, tcp(CIP, HOST, t2.sport, 8003, 1, 0, 0x02, bad=True))
     send_ip(bad)

@@ -741,6 +741,344 @@ module Main (Client : Mirage_net.S) = struct
     if failed = [] then Log.info (fun m -> m "TEST tso-fill ok (%d cases)" (List.length cases))
     else Log.info (fun m -> m "TEST tso-fill FAIL %s" (String.concat " | " failed))
 
+  (* ---- client frames and checksum checks (2026-12-15 audit, router-5 and
+     router-8; R1 of the review of its fixes) ---- *)
+
+  (* An IPv4 packet around [transport], from the IP header on, its header
+     checksum right *)
+  let raw_ipv4 ?(id = 0x1234) ?(frag = 0x4000) ~src ~dst ~proto transport =
+    let n = Cstruct.length transport in
+    let p = Cstruct.create (20 + n) in
+    Cstruct.set_uint8 p 0 0x45;
+    Cstruct.BE.set_uint16 p 2 (20 + n);
+    Cstruct.BE.set_uint16 p 4 id;
+    Cstruct.BE.set_uint16 p 6 frag;
+    Cstruct.set_uint8 p 8 64;
+    Cstruct.set_uint8 p 9 proto;
+    Cstruct.BE.set_uint32 p 12 (Ipaddr.V4.to_int32 src);
+    Cstruct.BE.set_uint32 p 16 (Ipaddr.V4.to_int32 dst);
+    Cstruct.BE.set_uint16 p 10 (Tcpip_checksum.ones_complement (Cstruct.sub p 0 20));
+    Cstruct.blit transport 0 p 20 n;
+    p
+
+  (* The folded pseudo-header sum (addresses, protocol, length), worked out
+     here rather than with Netcore.Verify's: what a sender that leaves its
+     checksum to the NIC puts in the field *)
+  let pseudo_fold ~src ~dst ~proto ~len =
+    let w a =
+      let x = Ipaddr.V4.to_int32 a in
+      (Int32.to_int (Int32.shift_right_logical x 16) land 0xffff) + (Int32.to_int x land 0xffff)
+    in
+    let s = w src + w dst + proto + len in
+    let s = (s land 0xffff) + (s lsr 16) in
+    (s land 0xffff) + (s lsr 16)
+
+  (* [seg]'s TCP or UDP checksum at [field]: right, wrong, the pseudo-header
+     sum alone, or 0 (UDP: none) *)
+  let set_l4_checksum ~src ~dst ~proto ~field seg ck =
+    let len = Cstruct.length seg in
+    Cstruct.BE.set_uint16 seg field 0;
+    match ck with
+    | `Zero -> ()
+    | `Pseudo -> Cstruct.BE.set_uint16 seg field (pseudo_fold ~src ~dst ~proto ~len)
+    | (`Right | `Wrong) as ck ->
+        let ph = Cstruct.create 12 in
+        Cstruct.BE.set_uint32 ph 0 (Ipaddr.V4.to_int32 src);
+        Cstruct.BE.set_uint32 ph 4 (Ipaddr.V4.to_int32 dst);
+        Cstruct.set_uint8 ph 9 proto;
+        Cstruct.BE.set_uint16 ph 10 len;
+        let c = Tcpip_checksum.ones_complement_list [ ph; seg ] in
+        let c = if proto = 17 && c = 0 then 0xffff else c in
+        Cstruct.BE.set_uint16 seg field (if ck = `Right then c else c lxor 0x0101)
+
+  let tcp_seg ~src ~dst ck =
+    let seg = Cstruct.create (20 + 64) in
+    Cstruct.BE.set_uint16 seg 0 40000;
+    Cstruct.BE.set_uint16 seg 2 8003;
+    Cstruct.BE.set_uint32 seg 4 77l;
+    Cstruct.BE.set_uint32 seg 8 99l;
+    Cstruct.set_uint8 seg 12 0x50;
+    Cstruct.set_uint8 seg 13 0x18;
+    Cstruct.BE.set_uint16 seg 14 5000;
+    for i = 0 to 63 do
+      Cstruct.set_uint8 seg (20 + i) (i * 7 land 0xff)
+    done;
+    set_l4_checksum ~src ~dst ~proto:6 ~field:16 seg ck;
+    seg
+
+  let udp_seg ?(len = 64) ~src ~dst ck =
+    let seg = Cstruct.create (8 + len) in
+    Cstruct.BE.set_uint16 seg 0 40001;
+    Cstruct.BE.set_uint16 seg 2 8004;
+    Cstruct.BE.set_uint16 seg 4 (8 + len);
+    for i = 0 to len - 1 do
+      Cstruct.set_uint8 seg (8 + i) (i * 13 land 0xff)
+    done;
+    set_l4_checksum ~src ~dst ~proto:17 ~field:6 seg ck;
+    seg
+
+  let icmp_seg ck =
+    let seg = Cstruct.create (8 + 32) in
+    Cstruct.set_uint8 seg 0 8;
+    Cstruct.BE.set_uint16 seg 4 0x4242;
+    Cstruct.BE.set_uint16 seg 6 1;
+    let c = Tcpip_checksum.ones_complement seg in
+    Cstruct.BE.set_uint16 seg 2 (if ck = `Right then c else c lxor 0x0101);
+    seg
+
+  (* What the router takes from a client and from the uplink, through the
+     two checks it uses (Router.verify_from_client and verify_from_uplink).
+     From the uplink: a wrong checksum is refused unless the NIC found it
+     right, and the NIC's verdict counts for TCP and UDP only, never for a
+     fragment (it covers that fragment, not the datagram); a pseudo-header
+     sum alone is a wrong checksum there. From a client, it is one left to
+     us (counted in csum_offloaded), a full right one is not; a wrong one
+     is refused. *)
+  let verify_unit () =
+    let open Netcore in
+    let a = Ipaddr.V4.of_string_exn "192.0.2.1" and b = Ipaddr.V4.of_string_exn "192.0.2.2" in
+    let now = Mirage_mtime.elapsed_ns () in
+    let fresh () = Fragments.Cache.empty (256 * 1024) in
+    let outcome = function
+      | Ok (Some _) -> `Taken
+      | Ok None -> `Waiting
+      | Error `Bad_ip_checksum -> `Bad_ip
+      | Error `Bad_transport_checksum -> `Bad_l4
+      | Error (`Parse _) -> `Parse
+    in
+    let up ~l4_ok p = outcome (snd (Router.verify_from_uplink ~l4_ok (fresh ()) ~now p)) in
+    let cl p =
+      let before = !Verify.offloaded in
+      let o = outcome (snd (Router.verify_from_client (fresh ()) ~now p)) in
+      (o, !Verify.offloaded - before)
+    in
+    let tcp ck = raw_ipv4 ~src:a ~dst:b ~proto:6 (tcp_seg ~src:a ~dst:b ck) in
+    let udp ck = raw_ipv4 ~src:a ~dst:b ~proto:17 (udp_seg ~src:a ~dst:b ck) in
+    let icmp ck = raw_ipv4 ~src:a ~dst:b ~proto:1 (icmp_seg ck) in
+    let bad_ip =
+      let p = tcp `Right in
+      Cstruct.BE.set_uint16 p 10 (Cstruct.BE.get_uint16 p 10 lxor 1);
+      p
+    in
+    (* a UDP datagram with a wrong checksum, in two fragments, each with
+       the NIC's verdict "right" *)
+    let fragments () =
+      let seg = udp_seg ~len:100 ~src:a ~dst:b `Wrong in
+      let f1 = raw_ipv4 ~id:0x4321 ~frag:0x2000 ~src:a ~dst:b ~proto:17 (Cstruct.sub seg 0 48) in
+      let f2 = raw_ipv4 ~id:0x4321 ~frag:6 ~src:a ~dst:b ~proto:17 (Cstruct.shift seg 48) in
+      let c, r1 = Router.verify_from_uplink ~l4_ok:true (fresh ()) ~now f1 in
+      let _, r2 = Router.verify_from_uplink ~l4_ok:true c ~now f2 in
+      (outcome r1, outcome r2)
+    in
+    let cases =
+      [ ("uplink: TCP, right checksum, no NIC verdict: taken", up ~l4_ok:false (tcp `Right) = `Taken);
+        ("uplink: TCP, wrong checksum, no NIC verdict: refused", up ~l4_ok:false (tcp `Wrong) = `Bad_l4);
+        ("uplink: TCP, pseudo-header sum only: refused", up ~l4_ok:false (tcp `Pseudo) = `Bad_l4);
+        ("uplink: UDP, pseudo-header sum only: refused", up ~l4_ok:false (udp `Pseudo) = `Bad_l4);
+        ("uplink: TCP, wrong checksum the NIC found right: taken", up ~l4_ok:true (tcp `Wrong) = `Taken);
+        ("uplink: ICMP, wrong checksum, NIC verdict right: refused", up ~l4_ok:true (icmp `Wrong) = `Bad_l4);
+        ("uplink: UDP in two fragments, wrong checksum, NIC verdict right on both: refused", fragments () = (`Waiting, `Bad_l4));
+        ("uplink: wrong IPv4 header checksum: refused", up ~l4_ok:true bad_ip = `Bad_ip);
+        ("client: TCP, pseudo-header sum only: taken, counted as offloaded", cl (tcp `Pseudo) = (`Taken, 1));
+        ("client: UDP, pseudo-header sum only: taken, counted as offloaded", cl (udp `Pseudo) = (`Taken, 1));
+        ("client: TCP, right checksum: taken, not counted as offloaded", cl (tcp `Right) = (`Taken, 0));
+        ("client: UDP, right checksum: taken, not counted as offloaded", cl (udp `Right) = (`Taken, 0));
+        ("client: TCP, wrong checksum: refused", fst (cl (tcp `Wrong)) = `Bad_l4);
+        ("client: UDP, wrong checksum: refused", fst (cl (udp `Wrong)) = `Bad_l4);
+        ("client: UDP without a checksum: taken", fst (cl (udp `Zero)) = `Taken);
+        ("client: ICMP, wrong checksum: refused", fst (cl (icmp `Wrong)) = `Bad_l4);
+        ("client: ICMP, right checksum: taken", fst (cl (icmp `Right)) = `Taken) ]
+    in
+    let failed = List.filter_map (fun (name, ok) -> if ok then None else Some name) cases in
+    if failed = [] then Log.info (fun m -> m "TEST verify-unit ok (%d cases)" (List.length cases))
+    else Log.info (fun m -> m "TEST verify-unit FAIL %s" (String.concat " | " failed))
+
+  (* Netcore.Client_frames as the netback runs it (a frame at a time, each
+     callback awaited), with a room wait of its own: held without room,
+     handed on in order with it; a cancel while held ends the callback with
+     Lwt.Canceled; a handler asleep (on ARP) holds nothing; the cap; a
+     handler that fails *)
+  let client_frames_unit () =
+    let module F = Netcore.Client_frames in
+    let n = ref 0 and failed = ref [] in
+    let expect name ok =
+      incr n;
+      if not ok then failed := name :: !failed
+    in
+    let t = F.create ~log_header:"client-frames-unit" in
+    let got = ref [] in
+    let record i () =
+      got := i :: !got;
+      Lwt.return_unit
+    in
+    let room_open = ref true and room_changed = Lwt_condition.create () in
+    let rec room () = if !room_open then Lwt.return_unit else Lwt.bind (Lwt_condition.wait room_changed) room in
+    let set_room b =
+      room_open := b;
+      Lwt_condition.broadcast room_changed ()
+    in
+    let feed frames = Lwt_list.iter_s (fun (i, h) -> F.dispatch ~room t (h i)) frames in
+    let is_done p = match Lwt.state p with Lwt.Return () -> true | _ -> false in
+    let p = feed [ (1, record); (2, record); (3, record) ] in
+    expect "with room: handled at once, in order" (is_done p && List.rev !got = [ 1; 2; 3 ]);
+    got := [];
+    set_room false;
+    let p = feed [ (4, record); (5, record) ] in
+    let* () = Lwt.pause () in
+    expect "without room: held, nothing handled" (Lwt.is_sleeping p && !got = []);
+    set_room true;
+    let* () = p in
+    expect "room again: both handled, in order" (List.rev !got = [ 4; 5 ]);
+    got := [];
+    set_room false;
+    let p = feed [ (6, record) ] in
+    Lwt.cancel p;
+    expect "a cancel while held: Lwt.Canceled, not swallowed"
+      (match Lwt.state p with Lwt.Fail Lwt.Canceled -> true | _ -> false);
+    expect "a cancel while held: the frame not handled" (!got = []);
+    set_room true;
+    got := [];
+    let arp, arp_answer = Lwt.wait () in
+    let on_arp i () = Lwt.bind arp (fun () -> record i ()) in
+    let p = feed [ (7, on_arp); (8, record) ] in
+    expect "a handler asleep on ARP: the next frame handled at once"
+      (is_done p && List.rev !got = [ 8 ] && F.sleeping t = 1);
+    Lwt.wakeup arp_answer ();
+    let* () = Lwt.pause () in
+    expect "the one asleep on ARP handled later" (List.rev !got = [ 8; 7 ] && F.sleeping t = 0);
+    let block, release = Lwt.wait () in
+    let drops = !F.busy_drops in
+    let p = feed (List.init (F.max_sleeping + 1) (fun i -> (i, fun _ () -> block))) in
+    expect "the cap: one past it dropped and counted"
+      (is_done p && F.sleeping t = F.max_sleeping && !F.busy_drops = drops + 1);
+    Lwt.wakeup release ();
+    let* () = Lwt.pause () in
+    expect "the cap: all released" (F.sleeping t = 0);
+    got := [];
+    let p = feed [ (9, fun _ () -> failwith "a test failure"); (10, record) ] in
+    expect "a handler that fails: the next frame handled" (is_done p && !got = [ 10 ]);
+    (match List.rev !failed with
+     | [] -> Log.info (fun m -> m "TEST client-frames-unit ok (%d cases)" !n)
+     | l -> Log.info (fun m -> m "TEST client-frames-unit FAIL %s" (String.concat " | " l)));
+    Lwt.return_unit
+
+  (* "flood PORT N" to the gateway's UDP port 9003: N datagrams "seq
+     NNNNNNNN" from the client to the host's PORT (10.0.2.2 on QEMU's user
+     network) through the router, a frame at a time as a netback hands
+     them over, with the NIC's sending paused for the first 50 ms
+     (Nic.test_pause_tx), as behind a wire slower than the client *)
+  let flood_request ~gw payload =
+    let ihl = (Cstruct.get_uint8 payload 0 land 0xf) * 4 in
+    if Cstruct.length payload >= ihl + 8
+       && Cstruct.get_uint8 payload 9 = 17
+       && Ipaddr.V4.compare (Ipaddr.V4.of_int32 (Cstruct.BE.get_uint32 payload 16)) gw = 0
+       && Cstruct.BE.get_uint16 payload (ihl + 2) = 9003
+    then
+      match String.split_on_char ' ' (String.trim (Cstruct.to_string ~off:(ihl + 8) payload)) with
+      | [ "flood"; port; n ] -> ( try Some (int_of_string port, int_of_string n) with _ -> None)
+      | _ -> None
+    else None
+
+  (* a frame nobody takes (an experimental ethertype, broadcast) *)
+  let junk_frame nic b =
+    Cstruct.memset (Cstruct.sub b 0 6) 0xff;
+    Cstruct.blit_from_string (Macaddr.to_octets (N.mac nic)) 0 b 6 6;
+    Cstruct.BE.set_uint16 b 12 0x88b5;
+    60
+
+  (* The flood: with the NIC paused, the client must be held once the ring
+     is down to its reserve (Nic.wait_room), not have frames dropped past
+     the ring and the 64 TX waiters; the netvm's own frame written while it
+     is held must go at once (the reserve); then everything goes, in order
+     (the peer counts what the host got). Without the wait for room, about
+     N - 319 of the datagrams are dropped. *)
+  let tx_flood ~r ~uplink ~iface ~frags ~resolver ~client_ip ~port ~n =
+    let open Netcore in
+    let nic = Uplink.nic uplink in
+    let host = Ipaddr.V4.of_string_exn "10.0.2.2" in
+    let frames = Client_frames.create ~log_header:"flood" in
+    let room () = Uplink.wait_room uplink in
+    let datagram i =
+      let seg = Cstruct.create (8 + 12) in
+      Cstruct.BE.set_uint16 seg 0 45000;
+      Cstruct.BE.set_uint16 seg 2 port;
+      Cstruct.BE.set_uint16 seg 4 20;
+      Cstruct.blit_from_string (Printf.sprintf "seq %08d" i) 0 seg 8 12;
+      (* UDP checksum 0, none: taken, and NAT writes a full one *)
+      raw_ipv4 ~id:(i land 0xffff) ~src:client_ip ~dst:host ~proto:17 seg
+    in
+    let send i =
+      Client_frames.dispatch ~room frames (fun () ->
+          Router.client_handle_ipv4 frags ~iface ~router:r resolver (datagram i))
+    in
+    (* the first with the NIC sending: ARP and NAT ready *)
+    let* () = send 0 in
+    let* () = Mirage_sleep.ns 100_000_000L in
+    let errors0 = Uplink.write_errors uplink and arp0 = Uplink.arp_drops uplink in
+    let holds0 = N.tx_holds nic and timeouts0 = N.tx_hold_timeouts nic in
+    N.test_pause_tx nic true;
+    let own = ref "not tried" in
+    let resumed =
+      let* () = Mirage_sleep.ns 20_000_000L in
+      let w = N.write nic ~size:60 (junk_frame nic) in
+      (own :=
+         match Lwt.state w with
+         | Lwt.Return (Ok ()) -> "sent at once"
+         | Lwt.Return (Error e) -> Fmt.str "%a" N.pp_error e
+         | _ -> "had to wait");
+      let free = N.tx_free nic in
+      let* () = Mirage_sleep.ns 30_000_000L in
+      N.test_pause_tx nic false;
+      Lwt.return free
+    in
+    let t0 = now () in
+    let* () = Lwt_list.iter_s send (List.init (n - 1) (fun i -> i + 1)) in
+    let took = secs t0 in
+    let* free_held = resumed in
+    let* () = Mirage_sleep.ns 300_000_000L in
+    let errors = Uplink.write_errors uplink - errors0 and arp = Uplink.arp_drops uplink - arp0 in
+    let holds = N.tx_holds nic - holds0 and timeouts = N.tx_hold_timeouts nic - timeouts0 in
+    let ok = errors = 0 && arp = 0 && holds >= 1 && timeouts = 0 && !own = "sent at once" in
+    Log.info (fun m ->
+        m
+          "TEST tx-flood %s (%d datagrams, the last handed over after %.2f s; holds=%d hold_timeouts=%d \
+           uplink_write_errors=%d arp_drops=%d; the netvm's own frame while the client was held: %s, %d \
+           descriptors free)"
+          (if ok then "ok" else "FAIL")
+          n took holds timeouts errors arp !own free_held);
+    Lwt.return_unit
+
+  (* The room wait's time limit: with the NIC paused and the ring down to
+     its reserve, Nic.wait_room gives up after 100 ms (counted), and the
+     ring empties once the NIC sends again *)
+  let tx_hold_timeout_unit nic =
+    let holds0 = N.tx_holds nic and timeouts0 = N.tx_hold_timeouts nic in
+    N.test_pause_tx nic true;
+    let rec fill k =
+      if N.tx_free nic >= N.tx_reserve then begin
+        ignore (N.write nic ~size:60 (junk_frame nic));
+        fill (k + 1)
+      end
+      else k
+    in
+    let queued = fill 0 in
+    let t0 = now () in
+    let* () = N.wait_room nic in
+    let waited = Int64.div (Int64.sub (now ()) t0) 1_000_000L in
+    N.test_pause_tx nic false;
+    let* () = Mirage_sleep.ns 50_000_000L in
+    let free = N.tx_free nic in
+    let ok =
+      N.tx_holds nic = holds0 + 1
+      && N.tx_hold_timeouts nic = timeouts0 + 1
+      && waited >= 100L && waited < 1000L && free >= N.tx_reserve
+    in
+    Log.info (fun m ->
+        m "TEST tx-hold-timeout %s (gave up after %Ld ms with the NIC paused and %d frames queued; %d free after)"
+          (if ok then "ok" else "FAIL")
+          waited queued free);
+    Lwt.return_unit
+
   let gro_unit () =
     let open Netcore in
     let src = Ipaddr.V4.of_string_exn "192.0.2.1" and dst = Ipaddr.V4.of_string_exn "10.137.0.50" in
@@ -932,7 +1270,9 @@ module Main (Client : Mirage_net.S) = struct
     let resolver = Router.dns_resolver r in
     gro_unit ();
     tso_fill_unit ();
+    verify_unit ();
     Lwt.async sleep_unit;
+    Lwt.async client_frames_unit;
     Lwt.async (fun () ->
         let* res = Uplink.listen uplink ~rx_batch:(Router.uplink_batch r) ~ipv4:(Router.uplink_ipv4 r) in
         (match res with Ok () -> () | Error e -> Log.err (fun m -> m "uplink listen: %a" N.pp_error e));
@@ -965,6 +1305,29 @@ module Main (Client : Mirage_net.S) = struct
     let* () = Router.add_client r iface in
     let fixed_arp = Client_eth.ARP.create ~net:r.Router.clients iface in
     let frags = ref (Fragments.Cache.empty (256 * 1024)) in
+    (* The client's frames as a netback hands them to unikernel/clients.ml:
+       one at a time, each callback (Netcore.Client_frames.dispatch, with its
+       wait for room in the NIC's TX ring) awaited before the next. solo5's
+       listen starts every callback on its own, so they are chained here, at
+       most 256 waiting, a client's TX ring. *)
+    let frames = Client_frames.create ~log_header:"test-client" in
+    let room () = Uplink.wait_room uplink in
+    let queued = ref 0 and chain = ref Lwt.return_unit in
+    let as_netback callback =
+      if !queued >= 256 then Log.warn (fun m -> m "test client: 256 frames waiting, one dropped")
+      else begin
+        incr queued;
+        chain :=
+          Lwt.bind !chain (fun () ->
+              Lwt.finalize
+                (fun () -> Lwt.catch callback (fun _ -> Lwt.return_unit))
+                (fun () ->
+                  decr queued;
+                  Lwt.return_unit))
+      end;
+      Lwt.return_unit
+    in
+    let client_ip = Ipaddr.V4.of_string_exn (client_ip ()) in
     Lwt.async (fun () ->
         let* res =
           Client.listen client_net ~header_size:14 (fun frame ->
@@ -972,13 +1335,25 @@ module Main (Client : Mirage_net.S) = struct
               | Error _ -> Lwt.return_unit
               | Ok (eth, payload) -> (
                   match eth.Ethernet.Packet.ethertype with
-                  | `ARP -> Router.client_handle_arp ~fixed_arp ~iface payload
+                  | `ARP ->
+                      as_netback (fun () ->
+                          Client_frames.dispatch frames (fun () -> Router.client_handle_arp ~fixed_arp ~iface payload))
                   | `IPv4 -> (
-                      match gso_request ~gw:config.client_gw payload with
-                      | Some (frame, mss) ->
+                      match (flood_request ~gw:config.client_gw payload, gso_request ~gw:config.client_gw payload) with
+                      | Some (port, n), _ ->
+                          Lwt.async (fun () ->
+                              let* () = tx_flood ~r ~uplink ~iface ~frags ~resolver ~client_ip ~port ~n in
+                              tx_hold_timeout_unit (Uplink.nic uplink));
+                          Lwt.return_unit
+                      | None, Some (frame, mss) ->
                           Log.info (fun m -> m "TEST gso frame %d bytes, mss %d" (Cstruct.length frame) mss);
-                          Router.client_handle_ipv4 ~gso:mss frags ~iface ~router:r resolver frame
-                      | None -> Router.client_handle_ipv4 frags ~iface ~router:r resolver payload)
+                          as_netback (fun () ->
+                              Client_frames.dispatch ~room frames (fun () ->
+                                  Router.client_handle_ipv4 ~gso:mss frags ~iface ~router:r resolver frame))
+                      | None, None ->
+                          as_netback (fun () ->
+                              Client_frames.dispatch ~room frames (fun () ->
+                                  Router.client_handle_ipv4 frags ~iface ~router:r resolver payload)))
                   | `IPv6 -> Lwt.return_unit))
         in
         (match res with Ok () -> () | Error e -> Log.err (fun m -> m "client listen: %a" Client.pp_error e));

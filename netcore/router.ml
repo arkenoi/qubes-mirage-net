@@ -472,8 +472,16 @@ let client_handle_arp ~fixed_arp ~(iface : client_link) request =
 (** Handle an IPv4 packet from a client ([cache] is that client's fragment
     reassembly state; [gso], the segment size of a GSO frame, which the
     netback reports). *)
+(* The checks on a packet from a client and on one from the uplink, named
+   so the QEMU self-test (test-virtio's verify_unit) checks what the router
+   uses: a client may leave its TCP and UDP checksums to us (it is the other
+   end of shared memory); from the uplink only the NIC's own verdict
+   ([l4_ok]) stands in for the software check. *)
+let verify_from_client cache ~now packet = Verify.of_ipv4_packet ~sender_offload:true cache ~now packet
+let verify_from_uplink ~l4_ok cache ~now raw = Verify.of_ipv4_packet ~nic_l4_ok:l4_ok cache ~now raw
+
 let client_handle_ipv4 ?gso cache ~(iface : client_link) ~router resolver packet =
-  let cache', r = Verify.of_ipv4_packet ~sender_offload:true !cache ~now:(Mirage_mtime.elapsed_ns ()) packet in
+  let cache', r = verify_from_client !cache ~now:(Mirage_mtime.elapsed_ns ()) packet in
   cache := cache';
   match r with
   | Error e ->
@@ -504,7 +512,7 @@ let is_resolver t ip =
    our own DNS client go to [dns_responses]: from the resolver it asks, port
    53, to a port it holds. *)
 let uplink_ipv4 t ~l4_ok raw =
-  let cache, r = Verify.of_ipv4_packet ~nic_l4_ok:l4_ok t.uplink_frags ~now:(Mirage_mtime.elapsed_ns ()) raw in
+  let cache, r = verify_from_uplink ~l4_ok t.uplink_frags ~now:(Mirage_mtime.elapsed_ns ()) raw in
   t.uplink_frags <- cache;
   match r with
   | Error e ->

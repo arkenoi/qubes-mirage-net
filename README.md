@@ -66,20 +66,26 @@ ICMP, two per connection, about 5 MB when full by estimate); the fragment
 caches (256 KB per link); at most 1024 frames from the uplink in flight, 64
 packets waiting for ARP (so at most 64 lookups of addresses that have not
 answered before), 16 echo replies, and 256 frames waiting on each client's
-ring. Each frame from a client is handled on its own thread (netback 2.1.9
-would wait for it, see `unikernel/clients.ml`), held only while it waits
-for ARP, a TX descriptor, a `dsthost=` lookup or room in the client's own
-ring (an ARP reply to it); a frame that waits can be overtaken by the
-client's later ones, as with netback 2.1.6 and in qubes-mirage-firewall.
-At most 256 of one client's frames wait at once, more than the 64 ARP and
-64 TX-descriptor waits together: past that they are dropped
-(`client_busy_drops`). A frame can be up to 64 KB, so a hostile client
-with a `dsthost=` rule and a silent resolver can hold about 16 MB this
-way, until the memory guard below drops traffic. With nothing holding a
-client back now, an upload faster than the wire fills the NIC's TX ring
-and its 64 waiters, and the frames past them are dropped
-(`uplink_write_errors`), as in qubes-mirage-firewall; netback 2.1.9's wait
-had held the client's ring instead. A qrexec
+ring. Each frame from a client is handled on its own thread
+(`netcore/client_frames.ml`; netback 2.1.9 would wait for it, see
+`unikernel/clients.ml`), held only while it waits for ARP, a TX
+descriptor, a `dsthost=` lookup or room in the client's own ring (an ARP
+reply to it); a frame that waits can be overtaken by the client's later
+ones, as with netback 2.1.6 (qubes-mirage-firewall, built with 2.1.8 or
+later, waits for each). At most 256 of one client's frames wait at once,
+more than the 64 ARP and 64 TX-descriptor waits together: past that they
+are dropped (`client_busy_drops`). A frame can be up to 64 KB, so a
+hostile client with a `dsthost=` rule and a silent resolver can hold about
+16 MB this way, until the memory guard below drops traffic. A client
+sending faster than the wire is held in its own ring: while fewer than 64
+of the NIC's 255 TX descriptors are free (kept for the netvm's own frames
+and for frames that waited for ARP), the netback waits, for up to 100 ms,
+before it hands on the client's next IPv4 frame, and answers its TX
+requests only then, so the client's netfront stops its queue (`tx_holds`
+and `tx_hold_timeouts` in `liteqube.NetStatus`; the router suite floods
+with the NIC paused). Without that wait, frames past the TX ring and its
+64 waiters, which every client and the netvm itself share, were dropped
+(R1 of the review below). A qrexec
 message is at most 64 KiB (its length is checked before it is read); calls
 come from dom0 only, and the rings of this qube's own calls are 1 and 2
 KiB, inside the one page it shares; a call's vchan that its peer keeps
@@ -100,6 +106,8 @@ changes in the lock; the switch is not touched). `unikernel/Makefile.user`
 patches the pulled sources before every build (once, then checked; the
 build stops if a patch neither applies nor is applied):
 `patches/mirage-net-xen-2.1.9-client-gso.patch` (GSO from clients),
+`patches/mirage-net-xen-2.1.9-close.patch` (the netback stops when a
+client closes while a frame's callback sleeps, and passes a cancel on),
 `patches/mirage-xen-9.0.1-sleepers.patch` (new sleeps armed on every
 main-loop iteration) and `patches/shared-memory-ring-3.2.1-indices.patch`
 (ring indices bounded and wrapped); `test-virtio/Makefile.user` applies
@@ -519,7 +527,8 @@ time, once the steps above pass.
 - qrexec: `qubes.WaitForSession`, `qubes.SetDateTime` (ignored),
   `liteqube.WifiMonitor` and `liteqube.WifiRequestAP` (above), and
   `liteqube.NetStatus` (one line: link, address, counters including
-  `rx_busy_drops`, `arp_drops`, `link_down_drops`, `async_errors`, free
+  `rx_busy_drops`, `arp_drops`, `link_down_drops`, `uplink_write_errors`,
+  `tx_holds`, `client_busy_drops`, `async_errors`, free
   memory, and the notifications: last state sent, calls, failures, refused
   dom0 services, refused `TorSetAP` calls or `torsetap=off`; or
   `FAILED: why`). A service name may come with a `+argument`. Calls from
@@ -650,6 +659,28 @@ time, once the steps above pass.
     sleep while another thread keeps pausing, as the driver's poller does
     under sustained receive, and wants it to fire on time (unpatched it
     takes the whole 400 ms of pausing).
+  - The test client's frames go through `Netcore.Client_frames` as a
+    netback hands them over (a frame at a time, each callback awaited).
+    A self-test of it with a room wait of its own: held without room,
+    then handled in order; a cancel while held ends the callback with
+    `Lwt.Canceled`, the frame unhandled; a handler asleep on ARP holds
+    nothing; the cap of 256; a handler that fails (10 cases).
+  - A client faster than the wire: the guest pauses the NIC's sending
+    (TCTL.EN, a test hook) for 50 ms and sends 600 datagrams from the
+    client to the host, a frame at a time: the client is held once the TX
+    ring is down to its reserve, nothing is dropped, the netvm's own frame
+    written meanwhile goes at once, and the host gets all 600 in order.
+    Without the wait for room: 280 uplink write errors, the netvm's own
+    frame refused, 320 of the 600 at the host. Then the wait's time limit:
+    with the NIC paused it gives up after 100 ms, counted.
+  - The router's checksum checks, called as the router calls them (17
+    cases): from the uplink a wrong checksum or the pseudo-header sum
+    alone is refused unless the NIC found it right, and the NIC's verdict
+    counts for TCP and UDP only, never for a fragment; from a client the
+    pseudo-header sum alone is taken and counted as offloaded, a full
+    right one taken and not counted, a wrong one refused. It fails with
+    the NIC's verdict trusted for a fragment or for ICMP, with offloaded
+    checksums taken from the uplink, or with the verdict wired on.
 - **ring** (`test-ring.sh`): the vendored shared-memory-ring's back end as
   patched, built natively on a 256-entry ring, each case on a fresh ring:
   against the `req_prod` a client writes (honest use, one a ring and one
@@ -989,7 +1020,7 @@ audit's fixes, before the first boot on Xen: idle polling, offloaded client
 checksums, EEE off, short link flaps, the DHCP xid, the larger RX ring, RX
 checksum offload, the netback upgrade, TSO, client GSO and GRO. 16
 findings, 2 of them duplicates (notes: `docs/audit-2026-12-15/findings.md`):
-7 fixed, 2 in part, 5 open. Each was checked against the code by the
+10 fixed, 1 in part, 3 open. Each was checked against the code by the
 session that fixed it, not by a second reviewer. Fixed:
 
 - **important**: mirage-xen's main loop armed a new sleep only on an
@@ -1012,6 +1043,14 @@ session that fixed it, not by a second reviewer. Fixed:
   traffic, and, by reading the netback (not observed), a close in that
   time could let it touch the unmapped rings. Handlers run on their own
   again, at most 256 waiting per client (`client_busy_drops`).
+- **important**: and a callback that slept across the client's close let
+  the netback write the next response and touch the rings after the
+  teardown unmapped them, and its catch-all swallowed the listener's
+  cancel. The callback sleeps again now, while the NIC's TX ring is short
+  of room (R1 below), so the netback checks the device is open before
+  each frame and after the callbacks, and passes a cancel on
+  (`patches/mirage-net-xen-2.1.9-close.patch`; by reading the code, Xen
+  only: no test runs the netback).
 - **important**: the log limit named the netback's 2.1.6 source; 2.1.9's
   per-request warnings and errors reached the console unlimited, and
   console writes stall the unikernel.
@@ -1019,27 +1058,35 @@ session that fixed it, not by a second reviewer. Fixed:
   came back at another speed or duplex was not reported as a down; README
   named only `no_desc` for ring overflow (also `missed`); the router suite
   ran only with GRO on (`router-plain` now runs the default); `nic.ml`'s
-  header did not name the TSO code's sources.
+  header did not name the TSO code's sources; no test could fail if the
+  uplink side of the checksum check stopped checking (a self-test now
+  calls the router's two checks, and fails for each of four broken
+  versions).
+- **nit**: offloaded client packets were summed in full before the
+  one-word test, which now comes first (cost only; the same packets are
+  taken).
 
 In part: a client is still not disconnected after repeated ring faults
-(only its own traffic stops); the netback patch adds no ring check after
-the callback (the callback no longer sleeps). Open: a GSO frame that fits
-one Ethernet frame leaves as one segment even when larger than the
-client's segment size (`--client-gso`); a refused GSO frame puts a 60-byte
-header-only frame on the LAN (`--client-gso`; a hostile client without
-it); no test can fail if the uplink side of the checksum check stops
-checking; the GRO self-test never varies the addresses; offloaded client
-packets are summed in full before the cheap test (cost only).
+(only its own traffic stops). Open: a GSO frame that fits one Ethernet
+frame leaves as one segment even when larger than the client's segment
+size (`--client-gso`); a refused GSO frame puts a 60-byte header-only frame
+on the LAN (`--client-gso`; a hostile client without it); the GRO self-test
+never varies the addresses.
 
 A review of these fixes by one more agent (Claude Fable, read-only) found
 nothing that blocks the first boot: 2 minor findings and 5 nits (R1-R7 in
 the notes). Taken: the ring patch's notification change, stated and
 tested (above); the cases a client's waiting frames can reach the cap and
 their 16 MB worst case, stated; `log_held` (messages the log limit held
-back) in `liteqube.NetStatus`. Open: an upload faster than the wire is
-tail-dropped rather than held back (R1, see *Memory*), and a request the
-netback takes without answering shrinks that client's ring for good,
-without a counter (R4).
+back) in `liteqube.NetStatus`. Then R1, the one minor finding about
+behaviour: with every frame's handler on its own, nothing held back a
+client sending faster than the wire, so frames past the NIC's TX ring and
+its 64 waiters were dropped, the other clients' and the netvm's own
+included, and the review's "as in qubes-mirage-firewall" did not hold (the
+firewall waits for room on its uplink). The netback's callback now waits
+for room in the TX ring (see *Memory*); the router suite reproduces the
+drops without the wait. Open: a request the netback takes without
+answering shrinks that client's ring for good, without a counter (R4).
 
 ## Licensing
 
@@ -1061,6 +1108,7 @@ without a counter (R4).
   request id's length check, the V3 trigger's service name, the connect
   handler's request id, and each chunk's own length in `send`).
 - `patches/mirage-net-xen-2.1.9-client-gso.patch`,
+  `patches/mirage-net-xen-2.1.9-close.patch`,
   `patches/mirage-xen-9.0.1-sleepers.patch`,
   `patches/mirage-solo5-0.10.0-sleepers.patch`,
   `patches/shared-memory-ring-3.2.1-indices.patch`: changes to

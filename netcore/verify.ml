@@ -61,12 +61,16 @@ let offloaded = ref 0
 (* [transport] is the whole (reassembled) transport segment. *)
 let transport_ok ~sender_offload (ip : Ipv4_packet.t) transport =
   let len = Cstruct.length transport in
+  (* With [sender_offload], the one-word test first: a client's offloaded
+     segment fails the full sum, so summing it first cost a pass over the
+     whole payload for nothing (2026-12-15 audit, router-8). Either order
+     accepts the same packets. *)
   let ok ~proto ~field =
     let init = pseudo_header ip ~proto ~len in
-    sum ~init transport = 0xffff
-    || sender_offload
-       && Cstruct.BE.get_uint16 transport field = fold init
-       && (incr offloaded; true)
+    (sender_offload
+     && Cstruct.BE.get_uint16 transport field = fold init
+     && (incr offloaded; true))
+    || sum ~init transport = 0xffff
   in
   match ip.proto with
   | 6 -> len >= 20 && ok ~proto:6 ~field:16
