@@ -68,11 +68,18 @@ packets waiting for ARP (so at most 64 lookups of addresses that have not
 answered before), 16 echo replies, and 256 frames waiting on each client's
 ring. Each frame from a client is handled on its own thread (netback 2.1.9
 would wait for it, see `unikernel/clients.ml`), held only while it waits
-for ARP, a TX descriptor or a `dsthost=` lookup (a frame that waits can be
-overtaken by the client's later ones, as with netback 2.1.6 and in
-qubes-mirage-firewall), and at most 256 of one client's frames wait at
-once, more than the 64 ARP and 64 TX-descriptor waits together: past that
-they are dropped (`client_busy_drops`). A qrexec
+for ARP, a TX descriptor, a `dsthost=` lookup or room in the client's own
+ring (an ARP reply to it); a frame that waits can be overtaken by the
+client's later ones, as with netback 2.1.6 and in qubes-mirage-firewall.
+At most 256 of one client's frames wait at once, more than the 64 ARP and
+64 TX-descriptor waits together: past that they are dropped
+(`client_busy_drops`). A frame can be up to 64 KB, so a hostile client
+with a `dsthost=` rule and a silent resolver can hold about 16 MB this
+way, until the memory guard below drops traffic. With nothing holding a
+client back now, an upload faster than the wire fills the NIC's TX ring
+and its 64 waiters, and the frames past them are dropped
+(`uplink_write_errors`), as in qubes-mirage-firewall; netback 2.1.9's wait
+had held the client's ring instead. A qrexec
 message is at most 64 KiB (its length is checked before it is read); calls
 come from dom0 only, and the rings of this qube's own calls are 1 and 2
 KiB, inside the one page it shares; a call's vchan that its peer keeps
@@ -644,10 +651,12 @@ time, once the steps above pass.
     under sustained receive, and wants it to fire on time (unpatched it
     takes the whole 400 ms of pausing).
 - **ring** (`test-ring.sh`): the vendored shared-memory-ring's back end as
-  patched, built natively, against the `req_prod` a client writes: honest
-  use, one a ring and one ahead, one behind, a full ring with no room to
-  answer, and the 32-bit wrap (8 checks; unpatched, the 6 from the first
-  hostile one fail).
+  patched, built natively on a 256-entry ring, each case on a fresh ring:
+  against the `req_prod` a client writes (honest use, one a ring and one
+  ahead, one behind, a full ring with no room to answer and then room, the
+  32-bit wrap) and its notification check against Xen's macro (the
+  frontend's `rsp_event` inside, ahead, just past the wrap): 12 checks;
+  unpatched, 8 fail.
 - **router-plain** (`test-peer.sh router-plain`): the router suite in the
   default configuration, `--client-gro` off, since the suite above runs
   with it on: the same checks, with GRO's replaced by one that nothing was
@@ -995,8 +1004,9 @@ session that fixed it, not by a second reviewer. Fixed:
 - **important**: the ring library took a client's 32-bit `req_prod` with
   no bound and no wrap: a client could make the netvm loop up to 2^32
   times without yielding, and after 2^32 requests on one ring an honest
-  client hung it (`patches/shared-memory-ring-3.2.1-indices.patch`; the
-  code is the same in qubes-mirage-firewall).
+  client hung it; its notification check missed the event due just past
+  the wrap (`patches/shared-memory-ring-3.2.1-indices.patch`; the code is
+  the same in qubes-mirage-firewall).
 - **important**: netback 2.1.9 waits for each frame's handler, so one
   client packet waiting up to 8 s for ARP held all of that client's
   traffic, and, by reading the netback (not observed), a close in that
@@ -1020,6 +1030,16 @@ header-only frame on the LAN (`--client-gso`; a hostile client without
 it); no test can fail if the uplink side of the checksum check stops
 checking; the GRO self-test never varies the addresses; offloaded client
 packets are summed in full before the cheap test (cost only).
+
+A review of these fixes by one more agent (Claude Fable, read-only) found
+nothing that blocks the first boot: 2 minor findings and 5 nits (R1-R7 in
+the notes). Taken: the ring patch's notification change, stated and
+tested (above); the cases a client's waiting frames can reach the cap and
+their 16 MB worst case, stated; `log_held` (messages the log limit held
+back) in `liteqube.NetStatus`. Open: an upload faster than the wire is
+tail-dropped rather than held back (R1, see *Memory*), and a request the
+netback takes without answering shrinks that client's ring for good,
+without a counter (R4).
 
 ## Licensing
 

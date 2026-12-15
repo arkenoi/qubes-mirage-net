@@ -5,14 +5,20 @@ Found by the 2026-12-15 audit (clients-4); the code is the same in
 qubes-mirage-firewall. Ring.Rpc.Back read the frontend's 32-bit req_prod
 and consumed requests while req_cons (an OCaml int, never reduced) differed
 from it, with no bound. A client qube writing a req_prod far ahead made the
-netvm consume up to 2^32 requests in one loop that never yields, holding
-every client and the uplink; and after 2^32 requests on one ring an honest
-frontend's req_prod wrapped to 0 while req_cons went on to 2^32, so the
-loop never ended. Now every distance is taken modulo 2^32, a req_prod more
-than a ring ahead is ignored (that client's ring stops; nobody else's), and
-no more requests are taken than there is room to answer. The notification
-check compares wrapped distances too. scripts/test-ring.sh checks it
-natively (unpatched, every case from the first hostile one fails).
+netvm consume up to 2^32 requests in one loop that never yields (without
+end when it was behind), holding every client and the uplink; and after
+2^32 requests on one ring an honest frontend's req_prod wrapped to 0 while
+req_cons went on to 2^32, so the loop never ended. Now every distance is
+taken modulo 2^32, a req_prod more than a ring ahead is ignored (that
+client's ring stops; nobody else's), and no more requests are taken than
+there is room to answer; a request the netback takes and never answers
+(only a malformed one) keeps its room for good, so a client that sends
+them stops its own ring after 256. The notification check now follows
+Xen's RING_PUSH_RESPONSES_AND_CHECK_NOTIFY from the first response:
+unpatched it notified whenever the frontend's rsp_event was ahead (more
+events than asked for; Linux netfront's TX ring keeps it ahead) and missed
+the notification due just past the wrap. scripts/test-ring.sh checks all
+of it natively on a 256-entry ring (12 checks; unpatched, 8 fail).
 
 --- a/lib/ring.ml	2026-12-15 13:21:50.262624033 +0200
 +++ b/lib/ring.ml	2026-12-15 13:21:50.283201301 +0200

@@ -422,3 +422,161 @@ File: `netcore/verify.ml` 64-69
 - The driver (igc/nic.ml, regs.ml), DHCP, the netback patch's ring handling, hvmboot and the dom0 script, except where the router depends on them; ICR.LSC behaviour on hardware.
 - Whether solo5-xen console writes really block as fw_utils.ml and README state (router-2 relies on that statement).
 - I did not build or run anything; router-3 and router-4 are from reading the code and the logs of the latest run.
+
+## Review of the fixes (commits dcdcc8a and c6a45a7)
+
+One more agent (Claude Fable, read-only) reviewed the two fix commits: nothing that blocks the first boot in the default configuration; 2 minor findings and 5 nits.
+
+| id | severity | status |
+|---|---|---|
+| R1 | minor | open: documented in README (Memory) |
+| R2 | minor | taken: patch header states it; three notification cases in scripts/test_ring.ml (unpatched, two fail) |
+| R3 | nit | taken: README and the code comment |
+| R4 | nit | open: stated in the patch header; no counter |
+| R5 | nit | taken: header wording; the test now uses a 256-entry ring, a fresh ring per case, and takes held requests once answered |
+| R6 | nit | taken in part: log_held in liteqube.NetStatus; the hidden per-client Ethernet line (pre-existing) left |
+| R7 | nit | taken as wording: README states the 16 MB worst case; no byte cap |
+
+### R1 (minor, all): Detached handlers replace upload backpressure with drops and reordering when the NIC TX ring is full (inference, not run)
+
+Status: open: documented in README (Memory).
+
+**Claim.** At afb4c04 the netback waited for each frame's handler, so a client that sent faster than the wire was held back by its own TX ring. Now every handler returns to the netback at once, so a saturating upload fills the 255 usable TX descriptors plus 64 waiters, and every further frame is dropped. Waiters are not FIFO: a later frame that finds a free slot goes ahead of the sleepers, so segments of one TCP flow are reordered. This matches netback 2.1.6 and qubes-mirage-firewall, and README says a waiting frame can be overtaken, but nothing says that upload now loses packets where afb4c04 did not.
+
+**Evidence.** clients.ml:217-218 `| `ARP -> detach (fun () -> ...)` / `| `IPv4 -> detach (fun () -> Router.client_handle_ipv4 ...)`, and detach ends `Lwt.return_unit` (line 205). nic.ml:520-521 `if has_slot () then Lwt.return true / else if t.tx_waiters >= max_tx_waiters || t.link = None then Lwt.return false`; waiters poll with `Hw.sleep_us 50` (line 528). nic.ml:551 `if not ok then Lwt.return (Error (`Hw "TX ring full"))`. nic.ml:270 `let n_tx = 256`, nic.ml:291 `let max_tx_waiters = 64`. One rx_poll hands over up to 256 one-slot frames with no yield in between (netif.ml:857-871 is synchronous now).
+
+**Failure.** iperf3 (upload) from a Linux client qube to a LAN host on a 1 or 2.5 Gbit/s link: the client produces frames faster than the wire, the TX ring fills, and frames past ring + 64 are dropped. TCP recovers through loss and retransmission, not backpressure. A UDP sender loses whatever exceeds the wire rate.
+
+**On Xen.** During a saturating upload: nonzero Retr in iperf3, `uplink_write_errors` rising in liteqube.NetStatus, and the rate-limited log line `uplink write: TX ring full (N so far)`. Not a hang; throughput somewhat below line rate.
+
+**Proposed fix.** Before the boot, add a README line saying upload overload is now tail-dropped (ring + 64) and that `uplink_write_errors` is the counter to watch. Later options: make wait_slots FIFO (a newcomer queues behind existing waiters), or have the callback wait only when the cause is a TX-descriptor wait.
+
+
+### R2 (minor, all): The ring patch changes when the back end notifies from the first packet, not only after 2^32; correct per Xen's macro but never run against a real frontend
+
+Status: taken: patch header states it; three notification cases in scripts/test_ring.ml (unpatched, two fail).
+
+**Claim.** The header says only `The notification check compares wrapped distances too`. Unpatched, when the frontend's rsp_event was ahead of the new rsp_prod, the unmasked difference was negative and the back end always notified. Patched, it follows RING_PUSH_RESPONSES_AND_CHECK_NOTIFY and does not. Linux netfront parks rsp_event ahead on its TX ring (xennet_tx_buf_gc: prod + ((req_prod - prod) >> 1) + 1), so the Xen image will send fewer TX-completion events to Linux clients than any earlier build did. By my reading this is safe: the netback answers every consumed TX request in one rx_poll and pushes once (netif.ml:880-882), so new_idx always reaches rsp_event. But it is a hot-path change for honest clients that no test exercises.
+
+**Evidence.** Variant run in WORK (patched vs reverse-patched ring.ml, rsp_event=10, one response pushed, rsp_prod 0->1): `ring: ... notify=false (Xen macro: false)` and `ring-orig: ... notify=true (Xen macro: false)`. ring.ml:245-246 `((new_idx - sring_rsp_event t.sring) land index_mask) < ((new_idx - old_idx) land index_mask)`. My simulation (WORK/ring/sim.ml, 9 runs of 200000 steps, also starting at 2^32-1000 and 2^33-1000) matched the Xen macro on every push: `ALL OK (0 failures)`.
+
+**Failure.** None found for Linux or a mirage frontend. If a frontend depended on the old over-notification, its TX queue would stop after filling its ring until some other event arrived.
+
+**On Xen.** If it bit (I do not expect it to): a client's upload stalls after about 256 packets and resumes on unrelated traffic, with no counter moving in NetStatus. If a client's TX stalls on the first boot, look here first.
+
+**Proposed fix.** State the change in the patch header (notifications now follow Xen's macro from the first packet; the unpatched code over-notified whenever rsp_event was ahead). Add a notify case to scripts/test_ring.ml. On the first boot run one sustained upload from a Linux client and from the mirage firewall client.
+
+
+### R3 (nit, all): "Only dsthost= lookups can reach" the 256 cap is inexact: ARP replies waiting on the client's own RX ring count too
+
+Status: taken: README and the code comment.
+
+**Claim.** A handler also sleeps while its ARP reply waits for room in the same client's RX ring, up to max_pending_writes = 256, the same number as max_sleeping. A client that posts no RX buffers and sends ARP requests for the gateway reaches the cap with no dsthost rule (or with 64 ARP waits + 64 TX waits + 128 such replies). README line 71 lists only three waits. It harms only that client, which is already not reading its ring.
+
+**Evidence.** clients.ml:51-53 `Above the uplink's 64 ARP waits and the driver's 64 TX-slot waits together, so that only `dsthost=` lookups can reach it`. router.ml:464 `iface#writev `ARP (fun b ->` inside client_handle_arp, awaited. clients.ml:110 `else if pending >= max_pending_writes then begin` (a drop; below it the write waits in netif.ml backend_get_n_grefs, line 186 `else Xen_os.Activations.after t.evtchn after >>= loop`). README.md:71 `for ARP, a TX descriptor or a `dsthost=` lookup`.
+
+**Failure.** A client stops posting RX buffers and sends more than 256 ARP requests: `client_busy_drops` counts all its further frames until its ring moves.
+
+**On Xen.** `client_busy_drops` rising with no dsthost rule configured, which the comment and README say cannot happen.
+
+**Proposed fix.** Reword both: "...or for room in the client's own ring (its ARP replies); a client that reads its ring reaches the cap only through dsthost= lookups".
+
+
+### R4 (nit, all): With the room bound, each TX request the netback consumes without answering shrinks that ring for good; after 256 the client's ring is dead with no counter
+
+Status: open: stated in the patch header; no counter.
+
+**Claim.** The room is nr_ents - (req_cons - rsp_prod_pvt). Netback 2.1.9 has paths that consume a request and never write its response, so the difference grows permanently. All of them need a malformed request, so an honest Linux or mirage frontend is not affected, and only the offending client's ring stops (as README says: "stops only its own traffic"). Unpatched, the frontend leaked the same slots on its side. The effect is silent: nothing in NetStatus, and the log is limited to one line in 1024 per source.
+
+**Evidence.** assemble.ml:160 and 168 `| Error e -> Log.warn (fun f -> f "[%s] Bad msg: %s" C.name e)` (request dropped, no fragment, no response). assemble.ml:145 `Drop bad extra_info`. netif.ml:531 `| Ok () -> read (Io_page.to_cstruct rx_scratch)` runs before the response is written at 535-538, so an exception in the blit skips it; 540 `| Error (`Msg m) -> Lwt.fail_with m` ends Lwt_list.iter_s over the packet's remaining fragments (835-839) and skips release_extra_slots. netif.ml:853 `Failed to read the ring` after ack_requests already advanced req_cons.
+
+**Failure.** A hostile or broken client sends 256 requests with offset > 4096 (or bad grefs in multi-slot packets): room reaches 0, ack_requests takes nothing more, and its TX ring never moves again until the vif reconnects.
+
+**On Xen.** One client's uplink traffic stops for good; other clients are unaffected; at most one `[TX] Bad msg` warning in the log; no NetStatus field changes.
+
+**Proposed fix.** None needed for the boot. Say in the patch header that requests consumed without a response reduce the room permanently; or write an ERROR response for dropped requests in the netback patch; or add a per-client ring-fault counter (the audit's open half of clients-1).
+
+
+### R5 (nit, all): Ring test and patch header wording: what fails unpatched and why, and what the test leaves out
+
+Status: taken: header wording; the test now uses a 256-entry ring, a fresh ring per case, and takes held requests once answered.
+
+**Claim.** (a) The header says a far-ahead req_prod made the netvm `consume up to 2^32 requests`; with req_prod behind req_cons the unpatched loop never ends at all (req_cons is an unreduced int and can never equal a 32-bit value below it). (b) "Unpatched, every case from the first hostile one fails" is true (I ran it: 6 of 8 FAIL), but `a full ring queued` is an honest case that fails unpatched only because the earlier hostile cases left req_cons running away. (c) The test never calls push_responses_and_check_notify (changed by the patch, see R2), never checks that the 3 held-back requests are taken once responses are written, and uses a 32-entry ring, not the netback's 256.
+
+**Evidence.** Unpatched run in WORK: `FAIL req_prod a ring and one ahead: 33 taken (want 0)`, `FAIL req_prod one behind (2^32 - 1 ahead): over 100000 taken in one call`, `FAIL a full ring queued: over 100000 taken in one call`. Patched: 8 PASS, `nr_ents=32`. patches/shared-memory-ring-3.2.1-indices.patch:8 `netvm consume up to 2^32 requests in one loop that never yields`.
+
+**Failure.** None at run time; a reader of the header underestimates the unpatched failure, and the notify change has no regression test.
+
+**On Xen.** None.
+
+**Proposed fix.** Header: "up to 2^32 requests, or without end when req_prod is behind". Test: add a notify case, a case that answers and then takes the 3 held requests, and build fresh state for the honest full-ring case.
+
+
+### R6 (nit, all): Log limit: held () has no caller, and the first-then-1-in-1024 rule also hides the "Connected Ethernet interface" line of every client after the first (pre-existing)
+
+Status: taken in part: log_held in liteqube.NetStatus; the hidden per-client Ethernet line (pre-existing) left.
+
+**Claim.** The commits' change is right: every per-request message of mirage-net-xen 2.1.9 is a warning or error of source "assemble" or "net-xen channel", both now limited, and the netback's connection messages are Info of "net-xen channel", which is not limited. Two side notes. held ()'s arithmetic is right (n - ceil(n/1024)) but nothing calls it, so the number of suppressed messages is visible nowhere. And, not from these commits, "ethernet" is in packet_sources with Info limited, so mirage's `Connected Ethernet interface <mac>` appears for the first client only.
+
+**Evidence.** log_limit.ml:53 `let held () = ...` and grep for `held ()` / `Log_limit.held` in unikernel/*.ml, netcore, test-virtio/unikernel.ml finds only the definition. log_limit.ml:13 `[ "ARP"; "ethernet"; ...` with line 21 `| Logs.Info -> List.mem name packet_sources`. unikernel/duniverse/ethernet/src/ethernet.ml:123 `Log.info (fun f -> f "Connected Ethernet interface %a" ...)`, called once per client by ClientEth.connect (clients.ml:243).
+
+**Failure.** On the first boot with two clients the owner sees `Connected Ethernet interface` once and may think the second client's link did not come up. `[Backend] Connected to frontend` and `Client N:M (IP: ...) ready` are shown for every client.
+
+**On Xen.** One `Connected Ethernet interface` line in the console log however many clients attach.
+
+**Proposed fix.** Print Log_limit.held () in liteqube.NetStatus (for example `log_held=N`), or drop it. Optionally exempt that Info line, or note in README that per-client confirmation is `Client N:M (IP: ...) ready`.
+
+
+### R7 (nit, all): "256 of one client's frames wait" can mean 64 KB each, in the default configuration too (inference)
+
+Status: taken as wording: README states the 16 MB worst case; no byte cap.
+
+**Claim.** The cap counts frames, not bytes. The netback advertises feature-sg whatever --client-gso says, and a TX request's 16-bit size lets a client announce a frame of up to 65535 bytes, for which assemble_packet allocates a buffer of that size. The router checks no length before the rules run, so with a dsthost= rule and a silent resolver a hostile client can hold 256 x 64 KB, about 16 MB, for 5 s at a time, per client. At afb4c04 it was one frame per client. The memory guard (all traffic dropped below 12% free) is the backstop and is shared by everyone.
+
+**Evidence.** netif.ml:827 `let data = Cstruct.create packet.total_size in`. tX.ml:44 `let get_req_size c = Cstruct.LE.get_uint16 c 10`. features.ml `sg = true;` in `supported`, and netif.ml:734 overrides only gso_tcpv4: `{ Features.supported with gso_tcpv4 = accept_gso }`. clients.ml:54 `let max_sleeping = 256`. verify.ml:107 is the only size test (> 0xffff). I did not trace Rules.from_client to confirm that the dsthost lookup holds the packet for its full 5 s.
+
+**Failure.** Several hostile clients with dsthost rules while the resolver does not answer: tens of MB held, possibly reaching the memory guard that drops everyone's traffic.
+
+**On Xen.** `mem_free` falling in NetStatus together with `client_busy_drops` rising; in the worst case all traffic dropped while free memory is under 12%.
+
+**Proposed fix.** State the byte bound in README (256 frames of up to 64 KB), or drop client frames longer than the uplink can carry (MTU + 14 when gso is None) in conf_vif's callback before detach.
+
+### Checked and found correct
+
+- No finding blocks or would mislead the first Xen boot in the default configuration; the seven findings are two minor and five nits.
+- Built image is current: unikernel/dist/qubes-net.xen (mtime 14:05:24) is newer than clients.ml (14:05:15), git status is clean, and the binary contains `cmp $0x201,%rdi` in camlDune__exe__Clients.detach (cap 256), symbol camlRing.unconsumed, two calls to select_next in camlXen_os__Main.aux, and the strings `client_busy_drops` and `came back at another speed`.
+- All four patches reverse-apply cleanly to the vendored trees (so they are applied); both Makefiles include Makefile.user at line 3, before their own `build::` at line 58, so the patches go in before dune runs.
+- Task 1, main loop (both copies, same change): Time.select_next only moves Mirage_sleep.new_sleepers () into the heap and peeks its minimum, so calling it at the top is harmless: O(new sleeps) per iteration, canceled entries dropped at the heap top as before, wake order still by time via restart_threads.
+- Task 1: the blocking path still calls select_next itself, so sleeps started by threads woken in restart_threads are armed before evtchn_block_domain; with a paused thread the timeout is 0 and the next iteration's top call arms them.
+- Task 1: both driver-1 triggers are covered. The pending-event branch ends in `aux ()`, which now starts with select_next + restart_threads; a thread that keeps pausing no longer skips the transfer. I found no other path where a new sleep waits for a transfer (sleeps started in Activations.run, wakeup_paused or restart_threads all reach a select_next before any block).
+- Task 1: Hw.sleep_us is Mirage_sleep.ns (igc/hw.ml:34), so the driver's waits and the poller's sleeps use this path.
+- Task 2, arithmetic: unconsumed is (req_prod - req_cons) land 0xffffffff; the room uses only the two private unreduced counters; slot masks by nr_ents - 1; the C stub stores the low 32 bits and loads a non-negative int. The notify comparison equals Xen's macro (simulation: 0 mismatches).
+- Task 2, honest frontends are never left with unconsumed requests. A frontend keeps req_prod - rsp_cons <= nr_ents and rsp_cons <= rsp_prod_pvt, so unconsumed <= room always. TX ring: every rx_poll answers all it consumed before the next ack_requests (with_page, discard_fragments, release_extra_slots; the callback no longer sleeps). RX ring: req_cons - rsp_prod_pvt is the banked rx_grants, and each write takes n requests and writes n responses (the GSO descriptor included).
+- Task 2: simulation of an honest frontend against the patched Back in TX-like and RX-like use, starting at 0, 2^32-1000 and 2^33-1000: every ack took everything queued, the bank never exceeded nr_ents, final drain complete.
+- Task 2, hostile frontend: 10^6 random req_prod/rsp_prod/rsp_event values took at most 256 requests per call, the bank stayed <= nr_ents, and more_to_do was false after each ack. more_to_do and final_check_for_requests are not used by netif.ml.
+- Task 2 (inference): a second vCPU flipping req_prod between ack_requests's read and check_for_requests's reads cannot sustain the recursion: each round either consumes (bounded by the room, which only responses refill, and none are written inside ack_requests) or needs the flip to land again within nanoseconds.
+- Task 2: a client that keeps its event channel firing costs one bounded rx_poll per event; rx_grants is bounded by the ring (256).
+- Task 2: scripts/test_ring.ml patched gives 8 PASS; against the reverse-patched ring.ml 6 FAIL, as README and the header say.
+- Task 3, Lwt semantics: Lwt.catch catches a synchronous raise from the handler; the state check and on_termination run with no yield between, so the counter cannot miss a completion; `sleeping` is per vif, `busy_drops` global.
+- Task 3: nothing can sleep inside the netback's callback now. detach always returns Lwt.return_unit, the other branches return unit, and rx_poll from check_open to notify_if_needed is synchronous, so the rings cannot be unmapped in the middle of a poll.
+- Task 3: each frame is a fresh buffer (netif.ml:827), not the shared rx_scratch, so a detached handler keeps its own copy.
+- Task 3, fragments: client_handle_ipv4 reads and writes the fragment cache ref before anything can sleep (router.ml:476-477), so overtaking cannot lose or corrupt reassembly state.
+- Task 3, ordering: handlers that do not sleep finish in order; the only reply to the same client in this path is the ARP reply; traffic between clients is dropped by rule (router.ml `traffic between client qubes`), so one client's full ring cannot hold another client's handlers.
+- Task 3, cleanup: the listener's cancel now lands on Lwt_condition.wait inside Activations.after (cancelable); Canceled passes listen_gso's catch and is absorbed at clients.ml:221. A detached handler that writes after the client has gone stops at the `gone` test (clients.ml:109) or at check_open (Netback_shutdown -> Error `Disconnected); it does not touch the rings.
+- Task 3, the number: ARP waits are capped at 64 over all clients (uplink.ml:63, 205) and TX waiters at 64 (nic.ml:291, 521), so 256 is above their sum; see R3 for the one other wait.
+- Task 4: every Log call of mirage-net-xen 2.1.9 a client can trigger per request is Warning or Error of "assemble" (lines 145, 160, 168, 175, 193, 215, 231) or "net-xen channel" (354, 853, 859, 873), all limited now; its Info lines (627, 639, 746, 760) are connection-level and pass; "net-xen xenstore" is not per request. held () returns n - ceil(n/1024) per source.
+- Task 5: t.link starts as None (nic.ml:1041) and init reads ICR (line 258), so the new branch (needs flapped, the old state up, the new state up with a different speed/duplex string) cannot fire at boot or on an ordinary link-up. The two flap branches are exclusive (one increment each), and every `report None` is followed by `report l`.
+- Task 6: the NetStatus format string and its arguments line up (link_flaps after rx_busy_drops; client_busy_drops before async_errors), and both field names are in the image. Nothing in liteqube/, scripts/ or hvmboot/ parses the line by position.
+- Task 6: router-plain is the router suite without `--client-gro=true` (test-peer.sh:38 adds it for `router` only); its check wants gro_frames=0, gro_segments=0 and no gro-frame line, and the log shows it passed. No other branch in rawpeer.py tests for the exact name "router".
+- Task 6: the sleep-unit self-test would fail with its bug present: the spinner keeps one thread paused for 400 ms, so unpatched the blocking path never runs and the 20 ms sleep ends with the spinner (threshold 200 ms); rawpeer fails on FAIL or on a missing line. It covers the paused-thread trigger only, as README and the patch header say.
+- Task 6: README's counts (16 findings, 2 duplicates, 7 fixed, 2 in part, 5 open) match the table in docs/audit-2026-12-15/findings.md; `unpatched, the 6 from the first hostile one fail` matches my run; the limits paragraph, the robustness bullet and the patch list match the code apart from R1, R3 and R7.
+
+### Not checked
+
+- Anything on Xen or a real I226: the mirage-xen patch in a running domain, the netback with a Linux, Windows or mirage frontend, the event-pending trigger of driver-1, check_link's new branch. All conclusions about them are from reading.
+- Whether an older mirage-net-xen frontend (a mirage firewall as client) keeps the ring invariants in every path; I read only 2.1.9's frontend code in the same tree.
+- Linux netfront behaviour is from memory (xennet_tx_buf_gc's rsp_event, SHARED_RING_INIT on connect, whole-packet pushes); no kernel source was read here.
+- Whether a real I226 latches ICR.LSC with all interrupts masked, or shows transient speed bits in STATUS after link-up (README already marks the first as untested).
+- The QEMU suites were not rerun (per the rules); I read their logs only. The total of 342 checks was not recounted.
+- Rules.from_client and the dsthost lookup path were not traced (R7's 5 s hold is taken from README).
+- README beyond the lines the two commits changed; the nic.ml header's provenance claims against FreeBSD sources; docs/audit-2026-12-15/findings.md beyond its table and status lines.

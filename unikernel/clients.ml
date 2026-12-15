@@ -49,8 +49,10 @@ let max_large_pending = 4
 (* Handlers of one client's frames that may sleep at once, and frames
    dropped because that many were sleeping (all clients). Above the
    uplink's 64 ARP waits and the driver's 64 TX-slot waits together, so that
-   only `dsthost=` lookups can reach it: at the cap every frame of the
-   client is dropped, the gateway's too. *)
+   a client that reads its ring reaches it only through `dsthost=` lookups
+   (one that stops reading it can also fill it with ARP replies waiting for
+   its ring): at the cap every frame of the client is dropped, the
+   gateway's too. *)
 let max_sleeping = 256
 let busy_drops = ref 0
 
