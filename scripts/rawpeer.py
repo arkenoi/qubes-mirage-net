@@ -1424,17 +1424,20 @@ def router_suite(a):
     # above came back from the uplink in bursts, coalesced for the client
     with open(a.console, errors="replace") as f:
         text = f.read()
-    unit = re.search(r"TEST gro-unit (ok \(\d+ packets\)|FAIL.*)", text)
+    unit = re.search(r"TEST gro-unit (ok \(\d+ cases\)|FAIL.*)", text)
     check(unit is not None and unit.group(1).startswith("ok"),
-          "Gro's rules (a self-test in the guest): two segments merged; a gap, another ack, PSH, FIN, "
-          "a shorter segment, other TCP options, another connection; a link that takes no large packets "
-          "and a packet outside a batch held for nothing",
+          "Gro's rules (a self-test in the guest, a batch a case): what merges, what each of a gap, "
+          "another ack, window or TTL, other TCP options, a longer or shorter segment, PSH, FIN, RST, "
+          "SYN, URG, no ACK, IP options, a fragment, the 64 KB cap and a ninth connection sends, in "
+          "order; a link backed up mid-batch or at its end gets the segments as they came, in order; "
+          "nothing held for a link without large packets, outside a batch, or past a poll that raises",
           unit.group(0) if unit else "no gro-unit line")
     frames = re.findall(r"TEST gro-frame len=(\d+) segments=(\d+) ip=(\w+) tcp=(\w+)", text)
     newest = debug_lines(a.console)[-1:]
     gf = counter(newest[0], "gro_frames") if newest else None
     gs = counter(newest[0], "gro_segments") if newest else None
     check(bool(gf) and bool(gs) and gs >= 2 * gf and bool(frames)
+          and max(int(f[1]) for f in frames) >= 4
           and all(i == "ok" and t == "ok" for _, _, i, t in frames),
           "GRO: the echoes from the uplink coalesced for the test client, each packet's IP and TCP "
           "checksums right (the client cuts them again; the echoes above came back whole)",

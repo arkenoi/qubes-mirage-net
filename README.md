@@ -247,7 +247,37 @@ non-empty; the `--` lets qvm-prefs take a value that starts with `--`):
 `--nat-table-size=N`, `--net-name=NAME` (dom0 shows `Ethernet` without
 it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
 `--tor-qube=QUBE` (default `core-tor`; empty: none), `--notify=false`,
-`--idle-poll-ms=N` (1 to 1000, default 10; see Polling below).
+`--idle-poll-ms=N` (1 to 1000, default 10; see Polling below),
+`--client-gso=true` and `--client-gro=true` (EXPERIMENTAL, below).
+
+### Trying the offloads (after the plain image works)
+
+Both are off by default and have never run on Xen: turn them on one at a
+time, once the steps above pass.
+
+1. With neither: the log's `TSO TCP flag masks: first ..., middle ...,
+   last ...` line shows the I226's masks over the TCP flags of each TSO
+   segment (bit 0 FIN, bit 3 PSH) as the chip came up: this driver does
+   not set them, nor does FreeBSD's but through its
+   `tso_tcp_flags_mask_*` sysctls (Linux's `igc_regs.h` does not even
+   name them), and QEMU does not model them, so this
+   is their first sighting. FIN and PSH should be masked off in the first and middle
+   masks (as Linux's software GSO does) and kept in the last; if not,
+   note the values (only `--client-gso` uses TSO). `liteqube.NetStatus`
+   (`status`) shows `offload=[...]`.
+2. `--client-gso=true` (a client's netfront reads the backend's features
+   as its link connects, so it applies to links made after core-net
+   restarts with it). In a client, `ethtool -k eth0` should show
+   `tcp-segmentation-offload: on`. An upload (a large
+   `scp`, `iperf3 -c`) should raise `gso_frames` and, in `offload=[...]`,
+   `tso_frames` and `tso_segments`; `gso_refused`, `tso_refused` and
+   `uplink_write_errors` should stay near 0. A client whose uploads stall
+   with it and not without: a netback fault, `logs` first.
+3. `--client-gro=true`. A download (`iperf3 -R`, a large file) should
+   raise `gro_frames` and `gro_segments` (several segments a packet), and
+   in the client `ethtool -S eth0`'s `rx_gso_checksum_fixup` (expected,
+   see GRO below). A stalled or slower download with it: turn it off and
+   send `logs`.
 
 ## What it does
 
@@ -388,7 +418,10 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   not a fragment), each continuing the last with the same acknowledgement,
   window, TTL and TCP options byte for byte, none longer than the first;
   anything else of the connection first sends what is held of it, and
-  nothing is held past its batch (`netcore/gro.ml`). The router reaches
+  nothing is held past its batch (`netcore/gro.ml`). A client whose ring
+  backs up (4 coalesced packets waiting) gets segments as they came until
+  it catches up, so one that stops reading holds about 256 KB of them,
+  not 256 frames of 64 KB. The router reaches
   the client link without yielding, so a batch is done when the driver
   polls again. `liteqube.NetStatus` counts `gro_frames` and
   `gro_segments`. A Linux client counts each such packet in its
@@ -552,14 +585,18 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
     (`gso_refused`); one at 1461, whose segments would pass 1514 bytes, is
     refused by the driver (`tso_refused`).
   - GRO (this suite runs with `--client-gro=true`): the echoes come back
-    from QEMU in bursts, which the router coalesces (about 30 packets of
-    230 segments, up to 44 KB per run); the test client checks each one's
+    from QEMU in bursts, which the router coalesces (two runs: 30 and 31
+    packets of 230 and 209 segments, the largest 44 and 31 KB; the check
+    wants one of 4 segments or more); the test client checks each one's
     IP and TCP checksums, cuts it again, and the echoes arrive whole. A
-    self-test in the guest runs Gro's rules on packets it builds: two
-    merged; a gap, another acknowledgement, PSH, FIN, a shorter segment,
-    other TCP options and a second connection each ending a packet where
-    they should; nothing held for a link without large packets, nor
-    outside a batch; every payload intact.
+    self-test in the guest runs Gro's rules on packets it builds, a batch
+    a case (25): what merges; what each of a gap, another
+    acknowledgement, window or TTL, other TCP options, a longer or
+    shorter segment, PSH, FIN, RST, SYN, URG, no ACK, IP options, a
+    fragment, the 64 KB cap and a ninth connection sends, in order; a
+    link backed up mid-batch or at the batch's end gets the segments as
+    they came, in order; nothing held for a link without large packets,
+    outside a batch, or past a poll that raises; every payload intact.
   - Bad UDP, TCP and IP-header checksums dropped, not forwarded with fresh
     ones; a datagram with a spoofed source address dropped (judged at the
     host, which gets the genuine datagram sent just before it, not the

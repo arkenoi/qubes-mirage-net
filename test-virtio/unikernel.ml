@@ -675,28 +675,33 @@ module Main (Client : Mirage_net.S) = struct
       method write_ipv4 _size fill = self#writev `IPv4 fill
     end
 
-  (* Gro's rules on packets built here, without the router: what it sends,
-     in order, for one batch of segments of two connections; and that it
-     holds nothing for a link that takes no large packets, nor outside a
-     batch. Each sent packet as "port/seq/payload/segments/psh/intact". *)
+  (* Gro's rules on packets built here, without the router: one case a
+     batch, each with the packets Gro sends, in order, as
+     "port/seq/payload/segments/psh/intact" (segments 0: not taken, sent
+     by the caller). A case can make the link stop taking large packets
+     ("max 1500") mid-batch, as a client whose ring is backed up. *)
   let gro_unit () =
     let open Netcore in
     let src = Ipaddr.V4.of_string_exn "192.0.2.1" and dst = Ipaddr.V4.of_string_exn "10.137.0.50" in
-    let pkt ?(port = 40000) ?(ack = 1) ?(psh = false) ?(fin = false) ?ts seq len =
+    let pkt ?(port = 40000) ?(ack = 1) ?(window = 1000) ?(ttl = 63) ?(psh = false) ?(fin = false) ?(rst = false)
+        ?(syn = false) ?(urg = false) ?(has_ack = true) ?(ip_options = false) ?(off = 0x4000) ?ts seq len =
       let payload = Cstruct.create len in
       for i = 0 to len - 1 do
         Cstruct.set_uint8 payload i ((seq + i) mod 251)
       done;
       let options = match ts with None -> [] | Some v -> Tcp.Options.[ Noop; Noop; Timestamp (Int32.of_int v, 7l) ] in
-      `IPv4
-        ( { Ipv4_packet.src; dst; id = 0; off = 0x4000; ttl = 63; proto = 6; options = Cstruct.empty },
-          `TCP
-            ( { Tcp.Tcp_packet.urg = false; ack = true; psh; rst = false; syn = false; fin; window = 1000; options;
-                sequence = Tcp.Sequence.of_int seq; ack_number = Tcp.Sequence.of_int ack; src_port = 8003;
-                dst_port = port },
-              payload ) )
+      let ip_opts = if ip_options then Cstruct.of_string "\x01\x01\x01\x00" else Cstruct.empty in
+      `P
+        (`IPv4
+          ( { Ipv4_packet.src; dst; id = 0; off; ttl; proto = 6; options = ip_opts },
+            `TCP
+              ( { Tcp.Tcp_packet.urg; ack = has_ack; psh; rst; syn; fin; window; options;
+                  sequence = Tcp.Sequence.of_int seq; ack_number = Tcp.Sequence.of_int ack; src_port = 8003;
+                  dst_port = port },
+                payload ) ))
     in
-    let link max =
+    let max = ref 0xffff in
+    let link =
       object
         method my_mac = Macaddr.broadcast
         method other_mac = Macaddr.broadcast
@@ -705,7 +710,7 @@ module Main (Client : Mirage_net.S) = struct
         method get_rules = []
         method log_header = "gro-unit"
         method writev _ _ = Lwt.return_unit
-        method max_ipv4 = max
+        method max_ipv4 = !max
         method write_ipv4 _ _ = Lwt.return_unit
       end
     in
@@ -723,28 +728,69 @@ module Main (Client : Mirage_net.S) = struct
       | _ -> ()
     in
     let send _link p ~segments = note p ~segments in
-    let g = Gro.create () in
-    let offer l p = if not (Gro.offer g ~send l p) then note p ~segments:0 in
-    let big = link 0xffff in
-    Gro.batch g ~send (fun () ->
-        List.iter (offer big)
-          [ pkt 1000 1460; pkt 2460 1460; (* merged *)
-            pkt 4020 1460 (* a gap: sends the two *); pkt ~port:40001 5000 1460 (* another connection *);
-            pkt ~ack:2 5480 1460 (* another ack: sends 4020 *); pkt ~ack:2 ~psh:true 6940 1460 (* ends it *);
-            pkt ~ack:2 8400 1460 (* sends the two, PSH kept *); pkt ~ack:2 ~fin:true 9860 0 (* sends 8400, then itself *);
-            pkt ~port:40001 6460 1000 (* shorter: ends 40001's *); pkt ~ack:2 ~ts:5 9861 500;
-            pkt ~ack:2 ~ts:6 10361 500 (* other options: sends 9861 *) ]);
-    Gro.batch g ~send (fun () -> List.iter (offer (link 1500)) [ pkt 1 100; pkt 101 100 ]);
-    List.iter (offer big) [ pkt 201 100; pkt 301 100 ];
-    let got = List.rev !sent in
-    let want =
-      [ "40000/1000/2920/2/false/true"; "40000/4020/1460/1/false/true"; "40000/5480/2920/2/true/true";
-        "40000/8400/1460/1/false/true"; "40000/9860/0/0/false/true"; "40000/9861/500/1/false/true";
-        "40001/5000/2460/2/false/true"; "40000/10361/500/1/false/true"; "40000/1/100/0/false/true";
-        "40000/101/100/0/false/true"; "40000/201/100/0/false/true"; "40000/301/100/0/false/true" ]
+    let run g steps =
+      List.iter
+        (function `P p -> if not (Gro.offer g ~send link p) then note p ~segments:0 | `Max m -> max := m)
+        steps
     in
-    if got = want then Log.info (fun m -> m "TEST gro-unit ok (%d packets)" (List.length got))
-    else Log.info (fun m -> m "TEST gro-unit FAIL: got [%s]" (String.concat "; " got))
+    let s ?(port = 40000) ?(psh = false) seq len segments = Fmt.str "%d/%d/%d/%d/%b/true" port seq len segments psh in
+    let full = List.init 45 (fun i -> pkt (1000 + (i * 1460)) 1460) in
+    let nine = List.init 9 (fun i -> pkt ~port:(40000 + i) 1000 100) @ [ pkt 1100 100 ] in
+    let cases =
+      [ ("merged", `Batch, [ pkt 1000 1460; pkt 2460 1460 ], [ s 1000 2920 2 ]);
+        ("gap", `Batch, [ pkt 1000 1460; pkt 2560 1460 ], [ s 1000 1460 1; s 2560 1460 1 ]);
+        ("ack", `Batch, [ pkt 1000 1460; pkt ~ack:2 2460 1460 ], [ s 1000 1460 1; s 2460 1460 1 ]);
+        ("window", `Batch, [ pkt 1000 1460; pkt ~window:2000 2460 1460 ], [ s 1000 1460 1; s 2460 1460 1 ]);
+        ("ttl", `Batch, [ pkt 1000 1460; pkt ~ttl:62 2460 1460 ], [ s 1000 1460 1; s 2460 1460 1 ]);
+        ("options", `Batch, [ pkt ~ts:5 1000 500; pkt ~ts:6 1500 500 ], [ s 1000 500 1; s 1500 500 1 ]);
+        ("longer", `Batch, [ pkt 1000 1000; pkt 2000 1460 ], [ s 1000 1000 1; s 2000 1460 1 ]);
+        ("shorter ends", `Batch, [ pkt 1000 1460; pkt 2460 1000; pkt 3460 1460 ], [ s 1000 2460 2; s 3460 1460 1 ]);
+        ( "PSH ends",
+          `Batch,
+          [ pkt 1000 1460; pkt ~psh:true 2460 1460; pkt 3920 1460 ],
+          [ s ~psh:true 1000 2920 2; s 3920 1460 1 ] );
+        ("PSH first", `Batch, [ pkt ~psh:true 1000 1460; pkt 2460 1460 ], [ s ~psh:true 1000 1460 0; s 2460 1460 1 ]);
+        ("FIN", `Batch, [ pkt 1000 1460; pkt ~fin:true 2460 0 ], [ s 1000 1460 1; s 2460 0 0 ]);
+        ("RST", `Batch, [ pkt 1000 1460; pkt ~rst:true 2460 100 ], [ s 1000 1460 1; s 2460 100 0 ]);
+        ("SYN", `Batch, [ pkt 1000 1460; pkt ~syn:true 2460 100 ], [ s 1000 1460 1; s 2460 100 0 ]);
+        ("URG", `Batch, [ pkt 1000 1460; pkt ~urg:true 2460 100 ], [ s 1000 1460 1; s 2460 100 0 ]);
+        ("no ACK", `Batch, [ pkt 1000 1460; pkt ~has_ack:false 2460 100 ], [ s 1000 1460 1; s 2460 100 0 ]);
+        ("IP options", `Batch, [ pkt ~ip_options:true 1000 1460; pkt 2460 1460 ], [ s 1000 1460 0; s 2460 1460 1 ]);
+        ("fragment", `Batch, [ pkt ~off:0x2000 1000 1460; pkt 2460 1460 ], [ s 1000 1460 0; s 2460 1460 1 ]);
+        ("64 KB", `Batch, full, [ s 1000 64240 44; s 65240 1460 1 ]);
+        ( "two connections",
+          `Batch,
+          [ pkt 1000 1460; pkt ~port:40001 5000 1460; pkt 2460 1460; pkt ~port:40001 6460 1460 ],
+          [ s 1000 2920 2; s ~port:40001 5000 2920 2 ] );
+        ( "nine connections",
+          `Batch,
+          nine,
+          List.init 9 (fun i -> s ~port:(40000 + i) 1000 100 1) @ [ s 1100 100 1 ] );
+        ( "backed up mid-batch",
+          `Batch,
+          [ pkt 1000 1460; pkt 2460 1460; `Max 1500; pkt 3920 1460 ],
+          [ s 1000 1460 1; s 2460 1460 1; s 3920 1460 0 ] );
+        ("backed up at the end", `Batch, [ pkt 1000 1460; pkt 2460 1460; `Max 1500 ], [ s 1000 1460 1; s 2460 1460 1 ]);
+        ("no large packets", `Batch, [ `Max 1500; pkt 1 100; pkt 101 100 ], [ s 1 100 0; s 101 100 0 ]);
+        ("outside a batch", `Outside, [ pkt 1000 1460; pkt 2460 1460 ], [ s 1000 1460 0; s 2460 1460 0 ]);
+        ("poll raises", `Raises, [ pkt 1000 1460; pkt 2460 1460 ], [ s 1000 2920 2 ]) ]
+    in
+    let failed =
+      List.filter_map
+        (fun (name, mode, steps, want) ->
+          max := 0xffff;
+          sent := [];
+          let g = Gro.create () in
+          (match mode with
+           | `Batch -> Gro.batch g ~send (fun () -> run g steps)
+           | `Outside -> run g steps
+           | `Raises -> ( try Gro.batch g ~send (fun () -> run g steps; failwith "poll") with Failure _ -> ()));
+          let got = List.rev !sent in
+          if got = want then None else Some (Fmt.str "%s: [%s]" name (String.concat "; " got)))
+        cases
+    in
+    if failed = [] then Log.info (fun m -> m "TEST gro-unit ok (%d cases)" (List.length cases))
+    else Log.info (fun m -> m "TEST gro-unit FAIL %s" (String.concat " | " failed))
 
   (* GSO from a client, which virtio cannot carry: "gso SIZE MSS SPORT DST
      DPORT SEQ ACK OPTS" to the gateway's UDP port 9001 has the guest build
