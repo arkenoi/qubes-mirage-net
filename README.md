@@ -725,20 +725,23 @@ time, once the steps above pass.
   it writes TX requests into the shared ring and reads the responses.
   Honest traffic (one-slot, three-slot and GSO packets): delivered whole,
   each request answered once with its own id, a NULL for each extra slot
-  and no other, every slot back. A request that does not parse (an offset
+  and no other, right after its packet's first response (the order
+  Linux's netback writes and Windows' xenvif asserts in checked builds),
+  every slot back. A request that does not parse (an offset
   past the page), a grant copy that fails in the middle of a GSO packet, a
   GSO packet whose sizes do not add up: every request answered, counted,
   the ring's 256 slots all back, the next packet through; 300 requests
   that do not parse, then a packet that still goes through. A close while
   a callback sleeps: nothing written to the rings after the teardown, the
   listener ends; a cancel of the listener while a callback sleeps: it
-  ends with `Canceled`. 13 checks. Without the R4 patch 7 fail (after the
+  ends with `Canceled`. 14 checks. Without the R4 patch 8 fail (after the
   300 bad requests the client has 0 of its 256 slots); with only the GSO
-  patch, as upstream 2.1.9 on these paths, 9 fail (after the close the
-  netback writes the TX ring and handles the next two frames; the cancel
-  is swallowed and the listener runs on). Only the netback's TX side and
-  its close are tested; its RX side (writes to clients), XenStore and the
-  real hypervisor are not.
+  patch 10 fail (after the close the netback writes the TX ring and
+  handles the next two frames; the cancel is swallowed and the listener
+  runs on). Against unpatched upstream 2.1.9 (= main), adapted to its API
+  and sending no GSO, which it does not offer clients, 8 fail the same
+  way. Only the netback's TX side and its close are tested; its RX side
+  (writes to clients), XenStore and the real hypervisor are not.
 - **router-plain** (`test-peer.sh router-plain`): the router suite in the
   default configuration, `--client-gro` off, since the suite above runs
   with it on: the same checks, with GRO's replaced by one that nothing was
@@ -1150,8 +1153,13 @@ a fragment whose grant copy fails no longer leaves the rest of its packet
 unanswered, and whatever is still owed at the end of a batch (a request
 that does not parse, the extra slots of a malformed packet) is answered
 NULL, which Linux's netfront and Windows' xenvif skip before they look at
-the id; counted in `client_tx_null` and `client_tx_unreadable`. The native
-netback suite shows each path, with and without the patch. A client that
+the id; counted in `client_tx_null` and `client_tx_unreadable`. For an
+extra slot NULL is the whole answer; for a request that does not parse it
+gives back the ring slot but not the frontend's id for it (Linux's
+netfront never sends such a request). A packet's extra slots are now
+answered right after its first fragment, as Linux's netback does, not
+after its last (Windows' xenvif asserts that order in checked builds).
+The native netback suite shows each path, with and without the patch. A client that
 keeps sending malformed requests stays connected (Linux's netback would
 disable its vif; with 2.1.9 a close ejects the device for good).
 

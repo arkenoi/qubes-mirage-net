@@ -16,7 +16,8 @@ there is room to answer; a request the netback takes and never answers
 them stops its own ring after 256. The notification check now follows
 Xen's RING_PUSH_RESPONSES_AND_CHECK_NOTIFY from the first response:
 unpatched it notified whenever the frontend's rsp_event was ahead (more
-events than asked for; Linux netfront's TX ring keeps it ahead) and missed
+events than asked for, for example on every push with no new response
+while the frontend waits) and missed
 the notification due just past the wrap. scripts/test-ring.sh checks all
 of it natively on a 256-entry ring (12 checks; unpatched, 8 fail).
 

@@ -155,6 +155,19 @@ let split rs =
 
 let faults () = Netif.tx_faults ()
 
+(* In ring order, each NULL right after the response to the first request of
+   a packet with an extra slot ([firsts]), as Linux's netback writes them
+   and Windows' xenvif asserts (checked builds). *)
+let nulls_follow firsts rs =
+  let rec go prev = function
+    | [] -> true
+    | r :: rest ->
+        (r.TX.Response.status <> TX.Response.NULL
+         || match prev with Some p -> p.TX.Response.status <> TX.Response.NULL && List.mem p.TX.Response.id firsts | None -> false)
+        && go (Some r) rest
+  in
+  go None rs
+
 (* ---- a backend device and its listener ---- *)
 
 type dev = {
@@ -182,7 +195,7 @@ let honest () =
   device 1 >>= fun d ->
   let p = d.peer in
   let f0 = faults () in
-  let sent = ref [] and want = ref [] and extras = ref 0 in
+  let sent = ref [] and want = ref [] and extras = ref 0 and firsts = ref [] in
   for k = 0 to 29 do
     let kind = k mod 3 in
     let data, sizes, gso =
@@ -192,7 +205,7 @@ let honest () =
       | _ -> (payload 2900 k, [ 1450; 1450 ], Some 1448)
     in
     let slots, ids = packet ?gso p data sizes in
-    if gso <> None then incr extras;
+    if gso <> None then begin incr extras; firsts := List.hd ids :: !firsts end;
     sent := (data, gso) :: !sent;
     want := List.map (fun id -> (id, TX.Response.OKAY)) ids @ !want;
     push p slots
@@ -206,6 +219,8 @@ let honest () =
     (others = List.sort compare !want && nulls = !extras)
     "honest traffic: each request answered once, OKAY, with its own id; a NULL per extra slot and no other"
     (Printf.sprintf "%d answers, %d NULL (%d extra slots)" (List.length others) nulls !extras);
+  check (nulls_follow !firsts rs) "honest traffic: each NULL right after its packet's first response"
+    (summary (List.filteri (fun i _ -> i < 12) rs) ^ " ...");
   check (faults () = f0) "honest traffic counts no fault"
     (let a, b = faults () in Printf.sprintf "tx_faults=(%d,%d)" a b);
   check (free_slots p = nr_ents p) "honest traffic: every slot back" (Printf.sprintf "%d of %d free" (free_slots p) (nr_ents p));
@@ -257,8 +272,9 @@ let failed_copy () =
        @ List.map (fun id -> (id, TX.Response.OKAY)) ids2)
   in
   check
-    (others = want && nulls = 1 && List.map fst (got d) = [ payload 400 4 ] && u1 - u0 = 1 && n1 = n0)
-    "a fragment whose grant copy fails: every fragment of the packet answered with its own id (ERROR for that one), its extra slot NULL, the packet dropped and counted; the next one goes through"
+    (others = want && nulls = 1 && nulls_follow [ List.hd ids ] rs && List.map fst (got d) = [ payload 400 4 ]
+     && u1 - u0 = 1 && n1 = n0)
+    "a fragment whose grant copy fails: every fragment of the packet answered with its own id (ERROR for that one), its extra slot NULL right after the first, the packet dropped and counted; the next one goes through"
     (Printf.sprintf "responses %s; delivered %d; tx_faults +%d,+%d" (summary rs) (List.length (got d)) (n1 - n0) (u1 - u0));
   check (free_slots p = nr_ents p) "after it, every slot back" (Printf.sprintf "%d of %d free" (free_slots p) (nr_ents p));
   Lwt.return_unit

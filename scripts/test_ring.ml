@@ -71,6 +71,6 @@ let () =
    set32 buf 0 (near + 7);
    expect "2 more after the wrap" t 2);
   notify "rsp_event inside (old, new]" ~old_idx:0 ~new_idx:5 ~rsp_event:3;
-  notify "rsp_event ahead of new (Linux netfront's TX)" ~old_idx:0 ~new_idx:1 ~rsp_event:10;
+  notify "rsp_event ahead of new" ~old_idx:0 ~new_idx:1 ~rsp_event:10;
   notify "rsp_event just past the wrap" ~old_idx:((1 lsl 32) - 2) ~new_idx:((1 lsl 32) + 1) ~rsp_event:1;
   if !failed then exit 1
