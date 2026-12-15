@@ -56,6 +56,8 @@ type counters = {
       (* client GSO frames handed to the uplink whole (the NIC cuts those over
          one frame; what it refuses is the driver's tso_refused) *)
   mutable gso_refused : int; (* client GSO frames sent the plain way instead *)
+  mutable gro_frames : int; (* coalesced packets sent to clients (Gro) *)
+  mutable gro_segments : int; (* the uplink segments they held *)
 }
 
 type t = {
@@ -67,9 +69,10 @@ type t = {
   memory_ok : unit -> bool;
   dns_responses : (Udp_packet.t * string) Lwt_mvar.t;
   counters : counters;
+  gro : Gro.t option; (* coalescing toward clients, EXPERIMENTAL *)
 }
 
-let create ~config ~nat ~uplink ~memory_ok =
+let create ?(gro = false) ~config ~nat ~uplink ~memory_ok () =
   {
     config;
     clients = Client_eth.create ~client_gw:config.client_gw;
@@ -78,7 +81,10 @@ let create ~config ~nat ~uplink ~memory_ok =
     uplink_frags = Fragments.Cache.empty (256 * 1024);
     memory_ok;
     dns_responses = Lwt_mvar.create_empty ();
-    counters = { bad_checksum = 0; unparseable = 0; dns_redirected = 0; gso_frames = 0; gso_refused = 0 };
+    counters =
+      { bad_checksum = 0; unparseable = 0; dns_redirected = 0; gso_frames = 0; gso_refused = 0; gro_frames = 0;
+        gro_segments = 0 };
+    gro = (if gro then Some (Gro.create ()) else None);
   }
 
 let counters t = t.counters
@@ -241,11 +247,39 @@ let send_from_client ?gso t packet =
    a client that stops reading its ring holds up its own frames (a bounded
    number: the client link drops beyond it), not the uplink's receive
    slots, which every client shares. *)
+(* A packet Gro built of [segments] uplink segments (or the one it held) *)
+let send_coalesced t (link : client_link) packet ~segments =
+  if segments <= 1 then Lwt.async (fun () -> transmit_ipv4 packet (link :> interface))
+  else begin
+    t.counters.gro_frames <- t.counters.gro_frames + 1;
+    t.counters.gro_segments <- t.counters.gro_segments + segments;
+    let size =
+      match packet with
+      | `IPv4 (_, `TCP (tcp, payload)) -> 20 + Gro.tcp_header_size tcp + Cstruct.length payload
+      | _ -> link#max_ipv4
+    in
+    Lwt.async (fun () ->
+        Lwt.catch
+          (fun () -> link#write_ipv4 size (fill_whole packet ~peer:link#other_ip))
+          (fun ex ->
+            Log.msg (level_for "client write") (fun f ->
+                f "Failed to write a coalesced packet to %a: %s" Ipaddr.V4.pp link#other_ip
+                  (Printexc.to_string ex));
+            Lwt.return_unit))
+  end
+
+(* [poll] hands the router one batch of uplink frames: with Gro, what it
+   holds of them goes when the batch is done. *)
+let uplink_batch t poll =
+  match t.gro with None -> poll () | Some g -> Gro.batch g ~send:(send_coalesced t) poll
+
 let send_from_uplink t packet =
   let (`IPv4 (ip, _)) = packet in
   match Client_eth.lookup t.clients ip.Ipv4_packet.dst with
   | Some client_link when Option.is_none (Client_eth.lookup t.clients ip.Ipv4_packet.src) ->
-      Lwt.async (fun () -> transmit_ipv4 packet (client_link :> interface));
+      (match t.gro with
+       | Some g when Gro.offer g ~send:(send_coalesced t) client_link packet -> ()
+       | _ -> Lwt.async (fun () -> transmit_ipv4 packet (client_link :> interface)));
       Lwt.return_unit
   | _ ->
       Log.debug (fun f -> f "uplink packet not for a client after NAT, dropped: %a" Nat_packet.pp packet);

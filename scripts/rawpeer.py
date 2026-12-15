@@ -1420,6 +1420,26 @@ def router_suite(a):
           "a GSO frame with a segment size under 256 is not sent by TSO: it goes the plain way, "
           "where DF drops it (gso_refused)",
           "%s, echo %s" % (d, "ok" if ok else "none"))
+    # GRO (this suite runs the router with --client-gro=true): the echoes
+    # above came back from the uplink in bursts, coalesced for the client
+    with open(a.console, errors="replace") as f:
+        text = f.read()
+    unit = re.search(r"TEST gro-unit (ok \(\d+ packets\)|FAIL.*)", text)
+    check(unit is not None and unit.group(1).startswith("ok"),
+          "Gro's rules (a self-test in the guest): two segments merged; a gap, another ack, PSH, FIN, "
+          "a shorter segment, other TCP options, another connection; a link that takes no large packets "
+          "and a packet outside a batch held for nothing",
+          unit.group(0) if unit else "no gro-unit line")
+    frames = re.findall(r"TEST gro-frame len=(\d+) segments=(\d+) ip=(\w+) tcp=(\w+)", text)
+    newest = debug_lines(a.console)[-1:]
+    gf = counter(newest[0], "gro_frames") if newest else None
+    gs = counter(newest[0], "gro_segments") if newest else None
+    check(bool(gf) and bool(gs) and gs >= 2 * gf and bool(frames)
+          and all(i == "ok" and t == "ok" for _, _, i, t in frames),
+          "GRO: the echoes from the uplink coalesced for the test client, each packet's IP and TCP "
+          "checksums right (the client cuts them again; the echoes above came back whole)",
+          "gro_frames=%s gro_segments=%s, %d packets logged, largest %d B" % (
+              gf, gs, len(frames), max((int(f[0]) for f in frames), default=0)))
     # and the replies from the uplink (over 200 segments of the two echoes):
     # TCP checksums the NIC checked, so the router skips its own pass
     by_nic = counter(last[0], "csum_by_nic") if last else None

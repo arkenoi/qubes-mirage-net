@@ -376,6 +376,27 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   copied, gets no answer for some of its slots (the extra_info slot, the
   fragments after a failed copy), so its own ring fills and its link
   stalls; nobody else's.
+- **Coalescing towards client qubes** (a software GRO), EXPERIMENTAL, off
+  by default (`--client-gro=true`; it has never run on Xen). The
+  download direction: consecutive TCP segments of one connection, met in
+  one batch of uplink frames (at most 64), go to their client as one
+  packet of up to 64 KB, if its netfront asked for such packets
+  (`feature-gso-tcpv4`, as Linux's does; mirage-net-xen's backend has
+  sent them with the GSO descriptor since 2.1.8): one netback write and
+  one set of ring slots where there were dozens. Only plain data segments
+  merge (ACK, PSH on the last; no SYN, FIN, RST or URG; no IP options;
+  not a fragment), each continuing the last with the same acknowledgement,
+  window, TTL and TCP options byte for byte, none longer than the first;
+  anything else of the connection first sends what is held of it, and
+  nothing is held past its batch (`netcore/gro.ml`). The router reaches
+  the client link without yielding, so a batch is done when the driver
+  polls again. `liteqube.NetStatus` counts `gro_frames` and
+  `gro_segments`. A Linux client counts each such packet in its
+  `rx_gso_checksum_fixup` (`ethtool -S`): the backend marks them
+  data_validated, not csum_blank, so the netfront sets the checksum up
+  again itself. Untested where it matters: the netback's GSO
+  descriptor and a real netfront taking these packets (QEMU's test client
+  is virtio: it checks them and cuts them again itself).
 - **Polling** (no interrupts): back-to-back while frames come; after
   traffic (a unicast frame received, any frame sent) every 50 µs for 8
   rounds, as an answer is likely, then every 1 ms; from a second after the
@@ -393,8 +414,11 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
   rate of `sleeps` is the driver's wake-ups per second, `woken` counts the
   long sleeps a write ended.
 - **Not done**: IPv6 (not routed, as in the firewall), WiFi, jumbo frames,
-  TX checksum offload for single frames, coalescing (GRO) towards client
-  qubes, MSI/interrupts, Wake-on-LAN.
+  TX checksum offload for single frames, MSI/interrupts, Wake-on-LAN.
+  Lost through NAT, as in qubes-mirage-firewall (mirage-tcpip's TCP
+  marshaller writes six flags and no urgent pointer): ECN's ECE and CWR,
+  so no connection through the router negotiates ECN, and TCP urgent
+  data.
 - **Notifications**, as liteqube's core-net sends them with NetworkManager
   (its wired variant sends only `liteqube.TorSetAP+<interface>` at ifup).
   To dom0's `liteqube.SignalWifi`: `ST-0` and `AP-` once the link has been
@@ -527,6 +551,15 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
     goes out as it is; one at segment size 100 is not sent by TSO
     (`gso_refused`); one at 1461, whose segments would pass 1514 bytes, is
     refused by the driver (`tso_refused`).
+  - GRO (this suite runs with `--client-gro=true`): the echoes come back
+    from QEMU in bursts, which the router coalesces (about 30 packets of
+    230 segments, up to 44 KB per run); the test client checks each one's
+    IP and TCP checksums, cuts it again, and the echoes arrive whole. A
+    self-test in the guest runs Gro's rules on packets it builds: two
+    merged; a gap, another acknowledgement, PSH, FIN, a shorter segment,
+    other TCP options and a second connection each ending a packet where
+    they should; nothing held for a link without large packets, nor
+    outside a batch; every payload intact.
   - Bad UDP, TCP and IP-header checksums dropped, not forwarded with fresh
     ones; a datagram with a spoofed source address dropped (judged at the
     host, which gets the genuine datagram sent just before it, not the

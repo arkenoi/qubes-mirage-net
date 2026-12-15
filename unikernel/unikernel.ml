@@ -184,13 +184,13 @@ let status uplink router notifier () =
   let s = Igc.Nic.get_stats_counters nic in
   Fmt.str
     "link=%s uplink=[%a] mac=%a rx_pkts=%lu tx_pkts=%lu rx_errors=%d rx_busy_drops=%d hw=[%a] offload=[%a] poll=[%a] bad_checksum=%d csum_offloaded=%d csum_by_nic=%d \
-     gso_frames=%d gso_refused=%d unparseable=%d dns_redirected=%d arp_drops=%d link_down_drops=%d uplink_write_errors=%d \
+     gso_frames=%d gso_refused=%d gro_frames=%d gro_segments=%d unparseable=%d dns_redirected=%d arp_drops=%d link_down_drops=%d uplink_write_errors=%d \
      async_errors=%d mem_free=%.0f%% %s"
     (Option.value ~default:"down" (Igc.Nic.link nic))
     Fmt.(option ~none:(any "none") Uplink.pp_addr)
     (Uplink.addr uplink) Macaddr.pp (Uplink.mac uplink) s.Mirage_net.rx_pkts s.Mirage_net.tx_pkts
     (Igc.Nic.rx_errors nic) (Igc.Nic.rx_busy_drops nic) Igc.Nic.pp_counters (Igc.Nic.hw_counters nic) Igc.Nic.pp_offload nic Igc.Nic.pp_poller nic
-    c.Router.bad_checksum !Netcore.Verify.offloaded !Netcore.Verify.nic_checked c.gso_frames c.gso_refused c.unparseable c.dns_redirected (Uplink.arp_drops uplink) (Uplink.link_down_drops uplink)
+    c.Router.bad_checksum !Netcore.Verify.offloaded !Netcore.Verify.nic_checked c.gso_frames c.gso_refused c.gro_frames c.gro_segments c.unparseable c.dns_redirected (Uplink.arp_drops uplink) (Uplink.link_down_drops uplink)
     (Uplink.write_errors uplink)
     !async_errors
     (100. *. Memory_pressure.fraction_free ())
@@ -272,10 +272,10 @@ let start () =
           let router =
             Router.create
               ~config:{ Router.client_gw = config.Dao.client_gw; virtual_dns = config.virtual_dns }
-              ~nat ~uplink ~memory_ok:Memory_pressure.ok
+              ~nat ~uplink ~memory_ok:Memory_pressure.ok ~gro:(Clients.client_gro ()) ()
           in
           let uplink_listener =
-            let* r = Uplink.listen uplink ~ipv4:(Router.uplink_ipv4 router) in
+            let* r = Uplink.listen uplink ~rx_batch:(Router.uplink_batch router) ~ipv4:(Router.uplink_ipv4 router) in
             (match r with
              | Ok () -> Log.err (fun f -> f "uplink receive loop stopped")
              | Error e -> Log.err (fun f -> f "uplink receive loop failed: %a" Igc.Nic.pp_error e));

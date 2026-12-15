@@ -842,13 +842,13 @@ let long_sleep t =
    as a round takes from microseconds to [t.idle_poll_us]. *)
 (* [listen], with each frame the NIC's TCP/UDP checksum verdict
    ([rx_l4_ok]). *)
-let listen_csum t fn =
+let listen_csum ?(rx_batch = fun poll -> poll ()) t fn =
   let start = Mirage_mtime.elapsed_ns () in
   let last_link = ref start and last_traffic = ref start in
   let rec loop fast =
     if not t.active then Lwt.return (Ok ())
     else begin
-      let n = rx_poll t 64 fn in
+      let n = rx_batch (fun () -> rx_poll t 64 fn) in
       tx_reclaim t;
       let now = Mirage_mtime.elapsed_ns () in
       if Int64.sub now !last_link >= link_check_ns then begin

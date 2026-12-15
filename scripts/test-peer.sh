@@ -35,6 +35,7 @@ if [ "$SUITE" = raw ]; then
 else
   NET="-netdev user,id=up,hostfwd=tcp:127.0.0.1:$INBOUND-:22 -device igb,netdev=up $PEER -device virtio-net-pci,netdev=peer,$VNET"
   ARGS="--mode=router --logs=*:info,nat-trace:debug"
+  [ "$SUITE" = router ] && ARGS="$ARGS --client-gro=true"
   [ "$SUITE" = router-hostile ] && ARGS="$ARGS --uplink=hostile"
   [ "$SUITE" = router-idle ] && ARGS="$ARGS --idle-poll-ms=1000"
 fi

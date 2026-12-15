@@ -45,6 +45,10 @@ let idle_poll_ms =
   let doc = Arg.info ~doc:"the uplink's poll interval after a second without traffic" [ "idle-poll-ms" ] in
   Mirage_runtime.register_arg Arg.(value & opt int Igc.Nic.default_idle_poll_ms doc)
 
+let client_gro =
+  let doc = Arg.info ~doc:"router mode: coalesce uplink TCP segments for the test client (Gro)" [ "client-gro" ] in
+  Mirage_runtime.register_arg Arg.(value & opt bool false doc)
+
 let client_ip =
   let doc = Arg.info ~doc:"router mode: the test client's address" [ "client-ip" ] in
   Mirage_runtime.register_arg Arg.(value & opt string "10.137.0.50" doc)
@@ -574,8 +578,52 @@ let raw () =
 module Main (Client : Mirage_net.S) = struct
   module CE = Ethernet.Make (Client)
 
+  (* The ones' complement sum of an IPv4 packet's TCP pseudo-header and
+     segment: 0 when the segment's checksum is right *)
+  let tcp_sum p ~ihl =
+    let ph = Cstruct.create 12 in
+    Cstruct.blit p 12 ph 0 8;
+    Cstruct.set_uint8 ph 9 6;
+    Cstruct.BE.set_uint16 ph 10 (Cstruct.length p - ihl);
+    Tcpip_checksum.ones_complement_list [ ph; Cstruct.shift p ihl ]
+
+  (* A coalesced packet from the router: a netback hands it whole to a
+     netfront that asked for such (feature-gso-tcpv4). This link is virtio
+     without offloads, so it is checked here, then cut into 1500-byte
+     packets (as a forwarding client's stack cuts it), PSH on the last. *)
+  let cut_coalesced write p =
+    let ihl = (Cstruct.get_uint8 p 0 land 0xf) * 4 in
+    let thl = (Cstruct.get_uint8 p (ihl + 12) lsr 4) * 4 in
+    let hl = ihl + thl in
+    let total = Cstruct.length p - hl and mss = 1500 - hl in
+    let ip_ok = Cstruct.BE.get_uint16 p 2 = Cstruct.length p && Tcpip_checksum.ones_complement (Cstruct.sub p 0 ihl) = 0 in
+    let tcp_ok = tcp_sum p ~ihl = 0 in
+    let flags = Cstruct.get_uint8 p (ihl + 13) and seq0 = Cstruct.BE.get_uint32 p (ihl + 4) in
+    Log.info (fun m ->
+        m "TEST gro-frame len=%d segments=%d ip=%s tcp=%s flags=%#x" (Cstruct.length p) ((total + mss - 1) / mss)
+          (if ip_ok then "ok" else "BAD") (if tcp_ok then "ok" else "BAD") flags);
+    let rec go off =
+      if off >= total then Lwt.return_unit
+      else begin
+        let len = min mss (total - off) in
+        let s = Cstruct.create (hl + len) in
+        Cstruct.blit p 0 s 0 hl;
+        Cstruct.blit p (hl + off) s hl len;
+        Cstruct.BE.set_uint16 s 2 (hl + len);
+        Cstruct.BE.set_uint16 s 10 0;
+        Cstruct.BE.set_uint16 s 10 (Tcpip_checksum.ones_complement (Cstruct.sub s 0 ihl));
+        Cstruct.BE.set_uint32 s (ihl + 4) (Int32.add seq0 (Int32.of_int off));
+        Cstruct.set_uint8 s (ihl + 13) (if off + len < total then flags land lnot 0x08 else flags);
+        Cstruct.BE.set_uint16 s (ihl + 16) 0;
+        Cstruct.BE.set_uint16 s (ihl + 16) (tcp_sum s ~ihl);
+        let* () = write s in
+        go (off + len)
+      end
+    in
+    go 0
+
   class test_client eth ~client_ip ~client_mac ~gateway_ip rules : Netcore.Fw_utils.client_link =
-    object
+    object (self)
       method my_mac = CE.mac eth
       method other_mac = client_mac
       method my_ip = gateway_ip
@@ -587,12 +635,26 @@ module Main (Client : Mirage_net.S) = struct
         let* r = CE.write eth client_mac proto fill in
         (match r with Ok () -> () | Error e -> Log.warn (fun m -> m "client write: %a" CE.pp_error e));
         Lwt.return_unit
+
+      (* as a netfront with feature-gso-tcpv4 *)
+      method max_ipv4 = 0xffff
+
+      method write_ipv4 size fill =
+        let b = Cstruct.create size in
+        let n = fill b in
+        let copy p d =
+          Cstruct.blit p 0 d 0 (Cstruct.length p);
+          Cstruct.length p
+        in
+        if n <= 0 then Lwt.return_unit
+        else if n <= 1500 then self#writev `IPv4 (copy (Cstruct.sub b 0 n))
+        else cut_coalesced (fun s -> self#writev `IPv4 (copy s)) (Cstruct.sub b 0 n)
     end
 
   (* A second client with no link: it logs what the router hands it, so a
      test can see whether one client's traffic reached another. *)
   class sink_client ~client_ip ~gateway_ip rules : Netcore.Fw_utils.client_link =
-    object
+    object (self)
       method my_mac = Macaddr.of_string_exn "fe:ff:ff:ff:ff:fe"
       method other_mac = Macaddr.of_string_exn "00:16:3e:5e:6c:01"
       method my_ip = gateway_ip
@@ -608,7 +670,81 @@ module Main (Client : Mirage_net.S) = struct
         let dport = if n >= ihl + 4 && (proto = 6 || proto = 17) then Cstruct.BE.get_uint16 b (ihl + 2) else -1 in
         Log.info (fun m -> m "TEST client2-received proto=%d dport=%d len=%d" proto dport n);
         Lwt.return_unit
+
+      method max_ipv4 = 1500
+      method write_ipv4 _size fill = self#writev `IPv4 fill
     end
+
+  (* Gro's rules on packets built here, without the router: what it sends,
+     in order, for one batch of segments of two connections; and that it
+     holds nothing for a link that takes no large packets, nor outside a
+     batch. Each sent packet as "port/seq/payload/segments/psh/intact". *)
+  let gro_unit () =
+    let open Netcore in
+    let src = Ipaddr.V4.of_string_exn "192.0.2.1" and dst = Ipaddr.V4.of_string_exn "10.137.0.50" in
+    let pkt ?(port = 40000) ?(ack = 1) ?(psh = false) ?(fin = false) ?ts seq len =
+      let payload = Cstruct.create len in
+      for i = 0 to len - 1 do
+        Cstruct.set_uint8 payload i ((seq + i) mod 251)
+      done;
+      let options = match ts with None -> [] | Some v -> Tcp.Options.[ Noop; Noop; Timestamp (Int32.of_int v, 7l) ] in
+      `IPv4
+        ( { Ipv4_packet.src; dst; id = 0; off = 0x4000; ttl = 63; proto = 6; options = Cstruct.empty },
+          `TCP
+            ( { Tcp.Tcp_packet.urg = false; ack = true; psh; rst = false; syn = false; fin; window = 1000; options;
+                sequence = Tcp.Sequence.of_int seq; ack_number = Tcp.Sequence.of_int ack; src_port = 8003;
+                dst_port = port },
+              payload ) )
+    in
+    let link max =
+      object
+        method my_mac = Macaddr.broadcast
+        method other_mac = Macaddr.broadcast
+        method my_ip = dst
+        method other_ip = dst
+        method get_rules = []
+        method log_header = "gro-unit"
+        method writev _ _ = Lwt.return_unit
+        method max_ipv4 = max
+        method write_ipv4 _ _ = Lwt.return_unit
+      end
+    in
+    let sent = ref [] in
+    let note p ~segments =
+      match p with
+      | `IPv4 (_, `TCP (tcp, payload)) ->
+          let seq = Tcp.Sequence.to_int tcp.Tcp.Tcp_packet.sequence in
+          let intact = ref true in
+          for i = 0 to Cstruct.length payload - 1 do
+            if Cstruct.get_uint8 payload i <> (seq + i) mod 251 then intact := false
+          done;
+          sent :=
+            Fmt.str "%d/%d/%d/%d/%b/%b" tcp.dst_port seq (Cstruct.length payload) segments tcp.psh !intact :: !sent
+      | _ -> ()
+    in
+    let send _link p ~segments = note p ~segments in
+    let g = Gro.create () in
+    let offer l p = if not (Gro.offer g ~send l p) then note p ~segments:0 in
+    let big = link 0xffff in
+    Gro.batch g ~send (fun () ->
+        List.iter (offer big)
+          [ pkt 1000 1460; pkt 2460 1460; (* merged *)
+            pkt 4020 1460 (* a gap: sends the two *); pkt ~port:40001 5000 1460 (* another connection *);
+            pkt ~ack:2 5480 1460 (* another ack: sends 4020 *); pkt ~ack:2 ~psh:true 6940 1460 (* ends it *);
+            pkt ~ack:2 8400 1460 (* sends the two, PSH kept *); pkt ~ack:2 ~fin:true 9860 0 (* sends 8400, then itself *);
+            pkt ~port:40001 6460 1000 (* shorter: ends 40001's *); pkt ~ack:2 ~ts:5 9861 500;
+            pkt ~ack:2 ~ts:6 10361 500 (* other options: sends 9861 *) ]);
+    Gro.batch g ~send (fun () -> List.iter (offer (link 1500)) [ pkt 1 100; pkt 101 100 ]);
+    List.iter (offer big) [ pkt 201 100; pkt 301 100 ];
+    let got = List.rev !sent in
+    let want =
+      [ "40000/1000/2920/2/false/true"; "40000/4020/1460/1/false/true"; "40000/5480/2920/2/true/true";
+        "40000/8400/1460/1/false/true"; "40000/9860/0/0/false/true"; "40000/9861/500/1/false/true";
+        "40001/5000/2460/2/false/true"; "40000/10361/500/1/false/true"; "40000/1/100/0/false/true";
+        "40000/101/100/0/false/true"; "40000/201/100/0/false/true"; "40000/301/100/0/false/true" ]
+    in
+    if got = want then Log.info (fun m -> m "TEST gro-unit ok (%d packets)" (List.length got))
+    else Log.info (fun m -> m "TEST gro-unit FAIL: got [%s]" (String.concat "; " got))
 
   (* GSO from a client, which virtio cannot carry: "gso SIZE MSS SPORT DST
      DPORT SEQ ACK OPTS" to the gateway's UDP port 9001 has the guest build
@@ -685,10 +821,11 @@ module Main (Client : Mirage_net.S) = struct
         virtual_dns = List.map Ipaddr.V4.of_string_exn [ "10.139.1.1"; "10.139.1.2" ];
       }
     in
-    let r = Router.create ~config ~nat ~uplink ~memory_ok:(fun () -> true) in
+    let r = Router.create ~config ~nat ~uplink ~memory_ok:(fun () -> true) ~gro:(client_gro ()) () in
     let resolver = Router.dns_resolver r in
+    gro_unit ();
     Lwt.async (fun () ->
-        let* res = Uplink.listen uplink ~ipv4:(Router.uplink_ipv4 r) in
+        let* res = Uplink.listen uplink ~rx_batch:(Router.uplink_batch r) ~ipv4:(Router.uplink_ipv4 r) in
         (match res with Ok () -> () | Error e -> Log.err (fun m -> m "uplink listen: %a" N.pp_error e));
         Lwt.return_unit);
     let on_change () =
@@ -741,9 +878,9 @@ module Main (Client : Mirage_net.S) = struct
         let c = Router.counters r in
         let s = N.get_stats_counters (Uplink.nic uplink) in
         Log.info (fun m ->
-            m "debug %a rx %ld tx %ld; router bad_checksum=%d csum_offloaded=%d csum_by_nic=%d gso_frames=%d gso_refused=%d unparseable=%d dns_redirected=%d arp_drops=%d ms=%Ld"
+            m "debug %a rx %ld tx %ld; router bad_checksum=%d csum_offloaded=%d csum_by_nic=%d gso_frames=%d gso_refused=%d gro_frames=%d gro_segments=%d unparseable=%d dns_redirected=%d arp_drops=%d ms=%Ld"
               N.pp_state (Uplink.nic uplink) s.rx_pkts s.tx_pkts c.bad_checksum !Netcore.Verify.offloaded
-              !Netcore.Verify.nic_checked c.gso_frames c.gso_refused c.unparseable c.dns_redirected
+              !Netcore.Verify.nic_checked c.gso_frames c.gso_refused c.gro_frames c.gro_segments c.unparseable c.dns_redirected
               (Uplink.arp_drops uplink) (Int64.div (now ()) 1_000_000L)));
     every 10 (fun () -> mem "periodic");
     Log.info (fun m -> m "TEST router-ready");
