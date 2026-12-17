@@ -31,10 +31,24 @@
 # interrupt_in_probe: the probe sends Ctrl-C to the terminal's process
 # group (the session's, not timeout's), then probe_slow (seconds) keeps it
 # busy while it runs, as a probe still retrying would (real seconds: this
-# fake's own sleep returns at once).
+# fake's own sleep returns at once); probe_hold: it leaves a child that
+# holds its output open, as qrexec-client would, until timeout kills the
+# group; probe_exec: the probe script itself runs here, with getent,
+# timeout and sleep stubbed and no curl on its PATH (a template without
+# curl). qvm-create makes the qube, then sets each --property in order, as
+# qubesadmin's does: interrupt_in_create sends Ctrl-C in between,
+# fail_property_P fails setting P (exit 2, the qube kept). qubesd_down:
+# every qvm-* call fails, as while qubesd restarts. blip_QUBE (a count):
+# that many qvm-check --running QUBE calls say it is not running.
+# copy_fail_on (a name): qvm-copy-to-vm stops after the first file of it,
+# keeping what came before. hup_in_rollback: as interrupt_in_rollback, a
+# hangup. qubesd_down_calls (a count): the next that many qvm-* calls fail.
+# fail_save_clients: writing the state's clients list fails.
+# halt_on_start_QUBE (a qube): it stops as QUBE starts. probe_stubborn:
+# the probe keeps on (probe_slow) though it is killed.
 cmd=$(basename "$0")
 log() { echo "$cmd $*" >> "$SIM/log"; }
-ctrl_c() { kill -INT -- "-$(ps -o pgid= -p $$ | tr -d ' ')"; }
+ctrl_c() { kill -"${1:-INT}" -- "-$(ps -o pgid= -p $$ | tr -d ' ')"; }
 r43() { [ -e "$SIM/r43" ]; }
 nic() { if r43; then echo dom0:00_1c.4-00_00.0; else echo dom0:57_00.0; fi; }
 desc() { if r43; then echo "Network: Intel Corporation $1"; else echo "$2: Intel Corporation $1"; fi; }
@@ -49,11 +63,20 @@ users() {  # DEV [assignments]: the USED BY column
   done < "$f"
   local IFS=,; echo "${out[*]}" | sed 's/,/, /g'
 }
+case "$cmd" in qvm-*|qubes-prefs)
+  if [ -e "$SIM/qubesd_down" ]; then log "$cmd $* FAILED: qubesd down"; echo "fake: qubesd does not answer" >&2; exit 1; fi
+  if [ -s "$SIM/qubesd_down_calls" ]; then
+    b=$(cat "$SIM/qubesd_down_calls")
+    if [ "$b" -gt 0 ]; then echo $((b - 1)) > "$SIM/qubesd_down_calls"; log "$cmd $* FAILED: qubesd down"; echo "fake: qubesd does not answer" >&2; exit 1; fi
+  fi ;;
+esac
 case "$cmd" in
 qvm-check)
   running=0; vm=""
   for a in "$@"; do case "$a" in --running) running=1;; --quiet) ;; *) vm=$a;; esac; done
   [ -e "$SIM/vms/$vm" ] || exit 1
+  if [ $running = 1 ] && [ -s "$SIM/blip_$vm" ]; then
+    b=$(cat "$SIM/blip_$vm"); if [ "$b" -gt 0 ]; then echo $((b - 1)) > "$SIM/blip_$vm"; log "blip $vm"; exit 1; fi; fi
   [ $running = 0 ] || [ -e "$SIM/running/$vm" ] || exit 1
   exit 0 ;;
 qvm-ls)
@@ -63,11 +86,15 @@ qvm-create)
   [ ! -e "$SIM/vms/$vm" ] || { echo "fake: $vm exists" >&2; exit 1; }
   [ ! -e "$SIM/fail_create_$vm" ] || { echo "fake: cannot create $vm" >&2; exit 1; }
   touch "$SIM/vms/$vm"; mkdir -p "$SIM/prefs/$vm"
+  prev=""; for a in "$@"; do [ "$prev" != --class ] || echo "$a" > "$SIM/prefs/$vm/klass"; prev=$a; done
+  [ "$(cat "$SIM/prefs/$vm/klass" 2>/dev/null)" != DispVM ] || echo False > "$SIM/prefs/$vm/auto_cleanup"
+  if [ -e "$SIM/interrupt_in_create" ]; then rm -f "$SIM/interrupt_in_create"; ctrl_c; /usr/bin/sleep 5; fi
   prev=""; for a in "$@"; do
-    [ "$prev" != --class ] || echo "$a" > "$SIM/prefs/$vm/klass"
     if [ "$prev" = --property ] || [ "$prev" = --prop ]; then
-      echo "${a#*=}" > "$SIM/prefs/$vm/${a%%=*}"
-      [ "${a%%=*}" != netvm ] || echo "${a#*=}" > "$SIM/netvm/$vm"
+      p=${a%%=*}
+      if [ -e "$SIM/fail_property_$p" ]; then echo "fake: Error setting property $p (but VM created)" >&2; exit 2; fi
+      echo "${a#*=}" > "$SIM/prefs/$vm/$p"
+      [ "$p" != netvm ] || echo "${a#*=}" > "$SIM/netvm/$vm"
     fi
     prev=$a
   done ;;
@@ -85,9 +112,21 @@ qvm-tags) cat "$SIM/tags_$1" 2>/dev/null || true ;;
 notify-send) log "$*" ;;
 qvm-copy-to-vm)
   log "$*"; vm=$1; shift
-  mkdir -p "$SIM/incoming/$vm"
-  for a in "$@"; do [ ! -e "$SIM/incoming/$vm/$(basename "$a")" ] || { echo "fake: File exists: $(basename "$a")" >&2; exit 1; }; done
-  cp -r -- "$@" "$SIM/incoming/$vm/" ;;
+  in=$SIM/incoming/$vm; mkdir -p "$in"
+  for a in "$@"; do   # in order; a directory that exists is taken, a file that exists stops it all
+    b=$(basename "$a")
+    if [ -d "$a" ]; then
+      mkdir -p "$in/$b"
+      for f in $(cd "$a" && find . -type f | sort); do
+        [ ! -e "$in/$b/$f" ] || { echo "fake: A file named \"$b/${f#./}\" already exists in QubesIncoming dir" >&2; exit 1; }
+        mkdir -p "$(dirname "$in/$b/$f")"; cp -- "$a/$f" "$in/$b/$f"
+        if [ "$(cat "$SIM/copy_fail_on" 2>/dev/null)" = "$b" ]; then rm -f "$SIM/copy_fail_on"; echo "fake: copy cut" >&2; exit 1; fi
+      done
+    else
+      [ ! -e "$in/$b" ] || { echo "fake: A file named \"$b\" already exists in QubesIncoming dir" >&2; exit 1; }
+      cp -- "$a" "$in/$b"
+    fi
+  done ;;
 setsid)
   [ "${1-}" = -w ] || [ ! -e "$SIM/fail_setsid" ] || { echo "fake: setsid failed" >&2; exit 1; }
   exec /usr/bin/setsid "$@" ;;
@@ -124,11 +163,16 @@ qvm-start)
   vm=${@: -1}; log "$*"
   if [ -e "$SIM/running/$vm" ]; then [ "$1" = --skip-if-running ] && exit 0; echo "fake: $vm already running" >&2; exit 1; fi
   [ -e "$SIM/fail_start_$vm" ] && { echo "fake: $vm failed to start" >&2; exit 1; }
+  if [ -e "$SIM/halt_on_start_$vm" ]; then rm -f "$SIM/running/$(cat "$SIM/halt_on_start_$vm")" "$SIM/halt_on_start_$vm"; fi
+  # as Qubes does: a halted netvm starts first
+  nv=$(cat "$SIM/netvm/$vm" 2>/dev/null)
+  if [ -n "$nv" ] && [ ! -e "$SIM/running/$nv" ]; then log "autostart $nv (netvm of $vm)"; touch "$SIM/running/$nv"; fi
   touch "$SIM/running/$vm" ;;
 qvm-shutdown)
   vm=${@: -1}; log "$*"
   force=0; for a in "$@"; do [ "$a" = --force ] && force=1; done
   if [ $force = 1 ] && [ -e "$SIM/interrupt_in_rollback" ]; then rm -f "$SIM/interrupt_in_rollback"; ctrl_c; fi
+  if [ $force = 1 ] && [ -e "$SIM/hup_in_rollback" ]; then rm -f "$SIM/hup_in_rollback"; ctrl_c HUP; fi
   for c in "$SIM"/vms/*; do n=$(basename "$c")
     if [ "$(cat "$SIM/netvm/$n" 2>/dev/null)" = "$vm" ] && [ -e "$SIM/running/$n" ] && [ $force = 0 ]; then
       echo "fake: $n still connected to $vm" >&2; exit 1; fi
@@ -165,6 +209,7 @@ qvm-run)
     vm=${@: -2:1}; log "$*"
     [ -e "$SIM/vms/$vm" ] || exit 1
     [ ! -e "$SIM/fail_start_$vm" ] || exit 1
+    case " $* " in *" --no-autostart "*) [ -e "$SIM/running/$vm" ] || exit 1 ;; esac
     if [ ! -e "$SIM/running/$vm" ]; then
       nv=$(cat "$SIM/netvm/$vm" 2>/dev/null)
       if [ -n "$nv" ] && [ ! -e "$SIM/running/$nv" ]; then log "autostart $nv (netvm of $vm)"; touch "$SIM/running/$nv"; fi
@@ -173,12 +218,21 @@ qvm-run)
     script=$(cat); n=$(ls "$SIM"/probe_in.* 2>/dev/null | wc -l); printf '%s\n' "$script" > "$SIM/probe_in.$n"
     if [ -e "$SIM/interrupt_in_probe" ]; then
       rm -f "$SIM/interrupt_in_probe"; kill -INT -- "-$(ps -o sid= -p $$ | tr -d ' ')"; fi
+    if [ -e "$SIM/probe_hold" ]; then /usr/bin/sleep 30 & fi
     if [ -e "$SIM/probe_slow" ]; then
-      i=0; while [ $i -lt $(($(cat "$SIM/probe_slow") * 10)) ] && [ -e "$SIM/running/$vm" ]; do /usr/bin/sleep 0.1; i=$((i + 1)); done
+      i=0; while [ $i -lt $(($(cat "$SIM/probe_slow") * 10)) ] && { [ -e "$SIM/probe_stubborn" ] || [ -e "$SIM/running/$vm" ]; }; do
+        /usr/bin/sleep 0.1; i=$((i + 1)); done
       [ -e "$SIM/running/$vm" ] || exit 1; fi
     case "$script" in
       */dev/udp/*) echo "flood to 10.138.0.1" ;;
-      *) if [ -e "$SIM/probe_answer" ]; then cat "$SIM/probe_answer"
+      *) if [ -e "$SIM/probe_exec" ]; then
+           pb="$SIM/probe_bin"; mkdir -p "$pb"
+           printf '#!/bin/sh\necho "1.2.3.4       STREAM $2"\n' > "$pb/getent"
+           printf '#!/bin/sh\nexit 0\n' > "$pb/timeout"; cp "$pb/timeout" "$pb/sleep"
+           chmod +x "$pb/getent" "$pb/timeout" "$pb/sleep"
+           ln -sf "$(command -v awk)" "$pb/awk"; ln -sf "$(command -v tail)" "$pb/tail"
+           PATH="$pb" /usr/bin/bash -c "$script"
+         elif [ -e "$SIM/probe_answer" ]; then cat "$SIM/probe_answer"
          else printf '%s\n' "dns 93.184.215.14" "tcp ok after 0 retries" "https 200 0.312s"; fi ;;
     esac
     exit 0
@@ -213,6 +267,8 @@ lspci)
     0000:00:1c.4|00:1c.4) echo "00:1c.4 0604: 8086:7a38 (rev 11)" ;;
   esac ;;
 sudo)
+  if [ -e "$SIM/fail_save_clients" ] && [ "${1-}" = tee ] && [ "${2-}" = "$SIM/lqstate/clients" ]; then
+    cat > /dev/null; echo "fake: tee: $2: Read-only file system" >&2; exit 1; fi
   if [ -e "$SIM/interrupt_on_done" ] && [ "${1-}" = rm ] && [ "${3-}" = "$SIM/lqstate/clients" ]; then
     rm -f "$SIM/interrupt_on_done"; ctrl_c; fi
   "$@" ;;

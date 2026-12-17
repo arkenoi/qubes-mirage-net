@@ -410,14 +410,18 @@ fresh try1 "${GOOD}"
 LQ_MIRAGE_NET_TRIAL=1h trial; r=$?; w=$(field watcher)
 ok '[ $r = 0 ] && on core-net-u && up core-net-u && ! up core-net && marker && alive "$w"' \
    "try: clients on core-net-u, a trial under way, its watcher running"
-ok '! grep -q -- "autostart" "$SIM/log"' "try: autostart left as it was (after a restart, dom0 autostarts core-net)"
+ok '! grep -q -- " autostart '"'"'" "$SIM/log"' "try: autostart left as it was (after a restart, dom0 autostarts core-net)"
 ok 'grep -q "^PASS status: link=1000" "$SIM/out" && grep -q "^PASS probe: www.qubes-os.org resolved" "$SIM/out" &&
     grep -q "^PASS probe: HTTPS GET" "$SIM/out" && grep -q "^PASS console: no error line since core-net-u booted" "$SIM/out" &&
     grep -q "^test: [0-9]* pass, 0 warn, 0 fail" "$SIM/out"' \
    "try: test passes: status, the console since this boot only (an earlier boot's error not counted), the probe"
-ok 'grep -q "^qvm-create --class DispVM --template default-dvm --label red --property netvm=core-net-u --property auto_cleanup=True lq-mirage-net-probe" "$SIM/log" &&
+ok 'awk '"'"'/^qvm-create --class DispVM --template default-dvm --label red --property netvm= --property auto_cleanup=True lq-mirage-net-probe$/ { c = NR }
+         /^qvm-start lq-mirage-net-probe$/ { if (c && !s) s = NR }
+         /^qvm-prefs --set lq-mirage-net-probe netvm .core-net-u.$/ { if (s && !n) n = NR }
+         /^qvm-run --no-autostart .* lq-mirage-net-probe bash -s$/ { if (n && !q) q = NR }
+         END { exit !(c && s && n && q) }'"'"' "$SIM/log" &&
     [ ! -e "$SIM/vms/lq-mirage-net-probe" ] && grep -q "getent ahostsv4" "$SIM/probe_in.0" && grep -q "^h=.www.qubes-os.org.;" "$SIM/probe_in.0"' \
-   "try: the probe is a disposable of default_dispvm connected straight to core-net-u (a Linux netfront), removed after"
+   "try: the probe is a disposable of default_dispvm made with no netvm, started, then connected straight to core-net-u (a Linux netfront), run with no autostart, removed after"
 ok 'rule $SWITCHED "liteqube.WifiRequestAP * core-tor core-net deny notify=no" && ! saved && cmp -s "$S" "$SIM/lqstate/lq-mirage-net.sh"' \
    "try: switched policy written, no rollback list left, the watcher runs from a copy of the script"
 ok 'outbefore "watcher pid" "+ qvm-prefs --quiet --set core-fw netvm"' "try: the watcher runs before the first client is disconnected"
@@ -523,8 +527,14 @@ sed -i 's/^boot_id=.*/boot_id=00000000-0000-0000-0000-000000000000/' "$SIM/lqsta
 rm -f "$SIM/running/core-net-u"; touch "$SIM/running/core-net"   # after a restart: core-net autostarted
 bash "$S" status > "$SIM/out" 2>&1; r1=$?
 bash "$S" keep > "$SIM/out2" 2>&1; r2=$?
-ok '[ $r1 = 0 ] && grep -q "was under way when dom0 last restarted" "$SIM/out" && [ $r2 != 0 ] && grep -q "dom0 restarted during the trial" "$SIM/out2"' \
+ok '[ $r1 = 0 ] && grep -q "was under way when dom0 last restarted" "$SIM/out" && [ $r2 != 0 ] && grep -q "dom0 restarted during the trial" "$SIM/out2" &&
+    ! grep -q "core-net-u is running" "$SIM/out"' \
    "after a restart of dom0 mid-trial: status says to roll back, keep refused"
+touch "$SIM/running/core-net-u"   # an autostarting qube on fw-net started it
+bash "$S" status > "$SIM/out" 2>&1
+ok 'grep -q "warning: core-net-u is running (started as some qube.s netvm), with no watcher and no time limit" "$SIM/out"' \
+   "after such a restart with core-net-u started as a netvm: status says it runs with no watcher and no time limit"
+rm -f "$SIM/running/core-net-u"
 echo y | setsid -w bash "$S" try > "$SIM/out" 2>&1; r=$?
 ok '[ $r != 0 ] && grep -q "was under way when dom0 restarted" "$SIM/out"' "try after such a restart: refused until rollback"
 bash "$S" rollback > "$SIM/out" 2>&1; r=$?
@@ -546,6 +556,9 @@ bash "$S" test > "$SIM/out2" 2>&1; r2=$?
 ok '[ $r1 = 0 ] && grep -q "^SKIP probe: no default disposable template" "$SIM/out" && [ $r2 = 0 ] &&
     grep -q "^SKIP probe: whonix-ws-dvm is a Whonix workstation" "$SIM/out2"' \
    "test with no default disposable template, or a Whonix one: no probe, says why"
+mkdir -p "$SIM/prefs/ws-dvm2"; echo True > "$SIM/prefs/ws-dvm2/template_for_dispvms"; echo whonix-workstation-17 > "$SIM/prefs/ws-dvm2/template"
+LQ_MIRAGE_NET_PROBE=ws-dvm2 bash "$S" test > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && grep -q "^SKIP probe: ws-dvm2 is a Whonix workstation" "$SIM/out"' "a Whonix disposable template with no anon-vm tag (told by its template): no probe"
 touch "$SIM/vms/lq-mirage-net-probe"; echo "" > "$SIM/netvm/lq-mirage-net-probe"; rm -f "$SIM/default_dispvm"
 bash "$S" test > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 1 ] && grep -q "^FAIL probe: lq-mirage-net-probe exists already, not as this script" "$SIM/out" && [ -e "$SIM/vms/lq-mirage-net-probe" ]' \
@@ -601,7 +614,9 @@ fresh unfinished "${GOOD}"
 LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=1h trial
 echo "core-fw vault" > "$SIM/lqstate/clients"; echo "" > "$SIM/netvm/core-fw"; echo "" > "$SIM/netvm/vault"   # try killed -9 mid-switch
 bash "$S" keep > "$SIM/out" 2>&1; r1=$?
+d0=$(field deadline)
 bash "$S" extend 2h > "$SIM/out2" 2>&1; r2=$?
+ok '[ "$(field deadline)" = "$d0" ]' "an extend refused after a switch that did not finish leaves the trial's end as it was"
 bash "$S" status > "$SIM/out3" 2>&1
 ok '[ $r1 != 0 ] && grep -q "switch did not finish" "$SIM/out" && [ $r2 != 0 ] && grep -q "switch did not finish" "$SIM/out2" &&
     grep -q "warning: a switch is under way, or did not finish" "$SIM/out3" && marker && ! everset core-net-u True' \
@@ -658,11 +673,12 @@ ok '[ $r != 0 ] && grep -q "a trial is under way" "$SIM/out" && [ ! -e "$SIM/kdi
 LQ_MIRAGE_NET_TRIAL=2s bash "$S" extend > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && grep -q "(in about 60 min)" "$SIM/out"' "extend with no duration: the trial's own length, not this call's LQ_MIRAGE_NET_TRIAL"
 # the probe's owner, its template, its download
-mkdir -p "$SIM/prefs/lq-mirage-net-probe"; touch "$SIM/vms/lq-mirage-net-probe"
-echo DispVM > "$SIM/prefs/lq-mirage-net-probe/klass"; echo True > "$SIM/prefs/lq-mirage-net-probe/auto_cleanup"   # left half-made, unmarked
+mkdir -p "$SIM/prefs/lq-mirage-net-probe"; touch "$SIM/vms/lq-mirage-net-probe"   # as an interrupted qvm-create leaves it
+echo DispVM > "$SIM/prefs/lq-mirage-net-probe/klass"; echo False > "$SIM/prefs/lq-mirage-net-probe/auto_cleanup"
+echo lq-mirage-net-probe > "$SIM/lqstate/probe-creating"
 bash "$S" test > "$SIM/out" 2>&1; r=$?
-ok '[ $r = 0 ] && grep -q "^PASS probe: www.qubes-os.org resolved" "$SIM/out" && [ ! -e "$SIM/vms/lq-mirage-net-probe" ]' \
-   "a probe disposable left before it was marked (DispVM, auto_cleanup): taken as this script's, removed, the probe runs"
+ok '[ $r = 0 ] && grep -q "^PASS probe: www.qubes-os.org resolved" "$SIM/out" && [ ! -e "$SIM/vms/lq-mirage-net-probe" ] && [ ! -e "$SIM/lqstate/probe-creating" ]' \
+   "a probe disposable left unmarked by an interrupted qvm-create (no auto_cleanup), named by probe-creating: taken as this script's, removed, the probe runs"
 LQ_MIRAGE_NET_PROBE=work bash "$S" test > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && grep -q "^SKIP probe: work is not a disposable template" "$SIM/out"' "LQ_MIRAGE_NET_PROBE naming a qube that is not a disposable template: no probe, says so"
 LQ_MIRAGE_NET_PROBE_URL=https://example.org/big.iso bash "$S" test > "$SIM/out" 2>&1; r=$?
@@ -679,6 +695,149 @@ bash "$S" report buildqube > "$SIM/out3" 2>&1; r3=$?
 ok '[ $r1 = 0 ] && [ $r2 = 0 ] && grep -q "(1 director(ies))" "$SIM/out2" && ls -d "$SIM"/incoming/buildqube/*-manual-* > /dev/null 2>&1 &&
     [ $r3 = 0 ] && grep -q "nothing new to send" "$SIM/out3"' \
    "report again: only what it has not sent (the qube refuses a name it has), then nothing"
+
+# second review round: qubesd outages, a watcher that fails three times, the probe's start, report's partial sends
+fresh qubesd "${GOOD}"
+LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=1h trial; w=$(field watcher)
+touch "$SIM/qubesd_down"; /usr/bin/sleep 12; rm -f "$SIM/qubesd_down"; /usr/bin/sleep 2
+ok 'marker && on core-net-u && up core-net-u && alive "$w" && ! grep -q "rolling back" "$SIM/lqstate/watch.log" && ! grep -q "^notify-send" "$SIM/log"' \
+   "qubesd not answering for 12 s mid-trial: not taken for core-net-u stopping (no rollback, no notice)"
+echo 2 > "$SIM/blip_core-net-u"   # two polls see it stopped; when the watcher holds the lock it runs again
+ok 'waitfor "[ \"\$(cat \"$SIM/blip_core-net-u\")\" = 0 ]" 20' "(the watcher polled through the blip)"
+/usr/bin/sleep 3
+ok 'marker && on core-net-u && up core-net-u && alive "$w" && ! grep -q "rolling back" "$SIM/lqstate/watch.log"' \
+   "core-net-u seen stopped by two polls but running again when the watcher has the lock: no rollback"
+bash "$S" rollback > /dev/null 2>&1
+
+fresh rbfail3 "${GOOD}"
+LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=3s LQ_MIRAGE_NET_RETRY=6 trial; w=$(field watcher)
+touch "$SIM/fail_start_core-net"
+ok 'waitfor "grep -q \"rollback FAILED (attempt 1 of 3)\" \"$SIM/log\"" 20' "(the watcher's first attempt failed)"
+/usr/bin/sleep 1
+bash "$S" collect > "$SIM/out" 2>&1; r=$?
+bash "$S" status > "$SIM/out2" 2>&1
+ok '[ $r = 0 ] && ! grep -q "waiting for another" "$SIM/out"' "between the watcher's attempts the lock is free: another command runs at once"
+ok 'grep -q "warning: the trial.s watcher began a rollback, which is under way or failed" "$SIM/out2" && ! grep -q "unless:" "$SIM/out2"' \
+   "status after a failed attempt: says the watcher's rollback failed (watch.log), offers no keep or extend"
+ok 'waitfor "! alive $w" 40 && [ "$(grep -c "rollback FAILED (attempt [123] of 3)" "$SIM/log")" = 3 ] && ! grep -q "back on core-net" "$SIM/log" && marker' \
+   "three failed attempts: three FAILED notices, never 'back on', then the watcher gives up and the trial stays"
+bash "$S" status > "$SIM/out2" 2>&1
+ok 'grep -q "warning: the trial.s watcher began a rollback" "$SIM/out2" && grep -q "the watcher is not running" "$SIM/out2"' \
+   "status after the third: the failed rollback, and no watcher"
+rm -f "$SIM/fail_start_core-net"; bash "$S" rollback > /dev/null 2>&1
+ok '! marker && on core-net && up core-net' "then rollback by hand: back on core-net"
+
+fresh rbretry "${GOOD}"
+LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=3s LQ_MIRAGE_NET_RETRY=8 trial; w=$(field watcher)
+touch "$SIM/fail_save_clients"   # the first attempt can save no list: it moves no qube
+ok 'waitfor "grep -q \"rollback could not start (attempt 1 of 3; no qube was moved)\" \"$SIM/log\"" 20' \
+   "a watcher rollback that could change nothing (its list not saved): the desktop is told no qube was moved"
+ok 'on core-net-u && up core-net-u && [ -e "$SIM/policy.d/$SWITCHED" ] && ! saved' "(and none was: clients, core-net-u and the switched policy as they were)"
+rm -f "$SIM/fail_save_clients"
+bash "$S" extend 1h > "$SIM/out" 2>&1; r=$?
+/usr/bin/sleep 10
+ok '[ $r = 0 ] && marker && on core-net-u && alive "$w" && grep -q "no longer due (extended" "$SIM/lqstate/watch.log" && ! grep -q "attempt 2 of 3" "$SIM/lqstate/watch.log"' \
+   "extend between the watcher's attempts: the next attempt is not made, the watcher watches again"
+bash "$S" rollback > /dev/null 2>&1
+
+fresh qubesd2 "${GOOD}"
+switch; echo 2 > "$SIM/qubesd_down_calls"   # rollback's first two qubesd calls fail, then it answers
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 3 ] && grep -q "could not list the qubes using core-net-u (does qubesd answer?): no qube moved" "$SIM/out" && on core-net-u && up core-net-u &&
+    [ -e "$SIM/policy.d/$SWITCHED" ]' \
+   "rollback while qvm-ls fails (qubesd restarting): stops, no qube moved (not read as no clients)"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-net' "then rollback again: back on core-net"
+switch; touch "$SIM/fail_save_clients"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 3 ] && grep -q "could not save the list of qubes to move" "$SIM/out" && on core-net-u && up core-net-u' \
+   "rollback that cannot save its list: no qube moved (a second rollback could not find them)"
+rm -f "$SIM/fail_save_clients"
+touch "$SIM/hup_in_rollback"
+setsid -w bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && [ ! -e "$SIM/hup_in_rollback" ] && on core-net && up core-net && ! up core-net-u' "rollback given a hangup half-way: goes on to the end"
+
+fresh copywatch "${GOOD}"
+LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=1h trial; w=$(field watcher); kill "$w"; waitfor "! alive $w" 5
+bash "$SIM/lqstate/lq-mirage-net.sh" extend 2h > "$SIM/out" 2>&1; r=$?
+w2=$(field watcher)
+ok '[ $r = 0 ] && [ "$w2" != "$w" ] && alive "$w2" && ! grep -q "same file" "$SIM/out"' "extend run from the watcher's copy (as its messages say): a new watcher starts"
+kill "$w2"; waitfor "! alive $w2" 5; touch "$SIM/fail_setsid"; d0=$(field deadline)
+bash "$S" extend 3h > "$SIM/out" 2>&1; r=$?   # not 2h: its end could fall on the same second
+ok '[ $r != 0 ] && grep -q "no watcher could be started; the trial.s end is as it was" "$SIM/out" && [ "$(field deadline)" = "$d0" ]' \
+   "extend whose new watcher cannot start: refused, the trial's end as it was"
+rm -f "$SIM/fail_setsid"; bash "$S" rollback > /dev/null 2>&1
+
+fresh probestart "${GOOD}"
+LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=1h trial
+echo core-net-u > "$SIM/halt_on_start_lq-mirage-net-probe"   # core-net-u stops just before the probe starts
+bash "$S" test > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 1 ] && grep -q "^FAIL probe: lq-mirage-net-probe could not be connected to core-net-u" "$SIM/out" && ! up core-net-u &&
+    [ ! -e "$SIM/vms/lq-mirage-net-probe" ]' \
+   "core-net-u stops just before the probe starts: the probe does not start it again (a FAIL, not a hidden crash)"
+touch "$SIM/running/core-net-u"
+touch "$SIM/fail_property_auto_cleanup"
+bash "$S" test > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 1 ] && grep -q "^FAIL probe: could not create" "$SIM/out" && [ ! -e "$SIM/vms/lq-mirage-net-probe" ] && [ ! -e "$SIM/lqstate/probe-creating" ]' \
+   "qvm-create that made the probe but failed a property: the half-made probe removed"
+rm -f "$SIM/fail_property_auto_cleanup"; touch "$SIM/interrupt_in_create"
+setsid -w bash "$S" test > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 130 ] && [ ! -e "$SIM/vms/lq-mirage-net-probe" ]' "Ctrl-C in qvm-create (the qube made, its properties not yet): the half-made probe removed"
+bash "$S" test > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && grep -q "^PASS probe: www.qubes-os.org resolved" "$SIM/out"' "(the next test's probe runs)"
+touch "$SIM/probe_hold"; echo 30 > "$SIM/probe_slow"
+t0=$(date +%s); LQ_MIRAGE_NET_PROBE_TIME=3 bash "$S" test > "$SIM/out" 2>&1; r=$?; t1=$(date +%s)
+ok '[ $r = 1 ] && grep -q "^FAIL probe: no answer" "$SIM/out" && [ $((t1 - t0)) -lt 15 ]' \
+   "a probe that stays wedged (a child holding its output, as qrexec-client): test ends at the probe's limit"
+rm -f "$SIM/probe_hold" "$SIM/probe_slow"
+touch "$SIM/probe_exec"   # the probe script itself runs, in a "qube" without curl
+LQ_MIRAGE_NET_PROBE_URL=https://example.org/big.iso bash "$S" test > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && grep -q "^PASS probe: www.qubes-os.org resolved (1.2.3.4)" "$SIM/out" &&
+    grep -q "^SKIP probe: no curl in this qube" "$SIM/out" && ! grep -q "^WARN probe: no result" "$SIM/out"' \
+   "a probe template without curl (the probe script run): says so (not a time limit)"
+rm -f "$SIM/probe_exec"
+bash "$S" rollback > /dev/null 2>&1
+
+fresh faults "${GOOD}"
+F="(XEN) [VT-D]DMAR:[DMA Read] Request device [0000:57:00.0] fault addr"
+printf '%s\n' " Xen 4.19.3" "$F 1000" "$F 2000" "(XEN) [VT-D]d0:PCIe: map 0000:57:00.0" > "$SIM/xl_dmesg"
+LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=1h trial
+ok '[ "$(cat "$SIM/lqstate/faults-at-start")" = "$(printf "%s\n" "$F 1000" "$F 2000")" ] && grep -q "^PASS iommu: no new DMA fault line" "$SIM/out"' \
+   "try saves the NIC's fault lines there at its start (not the map line), and test counts none of them"
+printf '%s\n' "A Read] Request device [0000:57:00.0] fault addr 1000" "$F 2000" > "$SIM/xl_dmesg"   # the ring wrapped mid-line
+LQ_MIRAGE_NET_PROBE=none bash "$S" test > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && grep -q "^PASS iommu: no new DMA fault line" "$SIM/out"' "xl dmesg starting mid-line (the ring wrapped): that fragment is not a new fault"
+printf '%s\n' " Xen 4.19.3" "$F 1000" "$F 2000" "$F 2000" > "$SIM/xl_dmesg"
+LQ_MIRAGE_NET_PROBE=none bash "$S" test > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 1 ] && grep -q "^FAIL iommu: 1 DMA fault line(s)" "$SIM/out"' "a new fault the same as one there at the start, still in the ring: counted"
+bash "$S" rollback > /dev/null 2>&1
+
+fresh report2 "${GOOD}"
+LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=1h trial
+bash "$S" collect > /dev/null 2>&1; /usr/bin/sleep 1; bash "$S" collect > /dev/null 2>&1
+second=$(ls -1d "$SIM"/lqstate/reports/*/ | sed 's:/$::' | tail -n 1); second=${second##*/}
+echo "$second" > "$SIM/copy_fail_on"
+bash "$S" report buildqube > "$SIM/out" 2>&1; r1=$?
+ok '[ $r1 != 0 ] && grep -q "$second did not reach buildqube" "$SIM/out" && [ "$(wc -l < "$SIM/lqstate/reports-sent-buildqube")" -ge 1 ] &&
+    ! grep -qx "$second" "$SIM/lqstate/reports-sent-buildqube"' \
+   "report cut part-way: what arrived is listed, the one cut is not, and the message says what to remove"
+rm -rf "$SIM/incoming/buildqube/$second"
+bash "$S" report buildqube > "$SIM/out" 2>&1; r2=$?
+ok '[ $r2 = 0 ] && [ -d "$SIM/incoming/buildqube/$second" ] && grep -qx "$second" "$SIM/lqstate/reports-sent-buildqube"' \
+   "then (the part removed) report again: sends the rest, not again what had arrived"
+bash "$S" report otherqube > "$SIM/out" 2>&1; r3=$?
+ok '[ $r3 = 0 ] && [ -d "$SIM/incoming/otherqube/$second" ]' "report to another qube: everything, its own list"
+bash "$S" rollback > /dev/null 2>&1
+
+fresh lockleak "${GOOD}"
+LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=1h trial
+touch "$SIM/probe_stubborn" "$SIM/interrupt_in_probe"; echo 10 > "$SIM/probe_slow"
+setsid -w bash "$S" test > "$SIM/out" 2>&1; r=$?
+bash "$S" collect > "$SIM/out2" 2>&1; r2=$?
+ok '[ $r = 130 ] && [ $r2 = 0 ] && ! grep -q "waiting for another" "$SIM/out2"' \
+   "Ctrl-C during a probe that goes on: test's lock goes with it (what is left of the probe does not hold it)"
+rm -f "$SIM/probe_stubborn" "$SIM/probe_slow"; /usr/bin/sleep 10
+bash "$S" rollback > /dev/null 2>&1
 
 echo "SUMMARY ${passes} passed, ${fails} failed"
 exit $((fails > 0))
