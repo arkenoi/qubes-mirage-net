@@ -158,7 +158,7 @@ chmod +x lq-mirage-net.sh
                                     # clients move only once core-net-u reports a link
                                     # and an address (90 s, LQ_MIRAGE_NET_WAIT), else rollback
                                     # (switch DEV: the NIC as qvm-pci list names it)
-./lq-mirage-net.sh status           # liteqube.NetStatus; never starts core-net-u
+./lq-mirage-net.sh status           # liteqube.NetStatus (10 s at most); never starts core-net-u
 ./lq-mirage-net.sh logs
 ./lq-mirage-net.sh rollback         # back to core-net
 ```
@@ -200,6 +200,12 @@ How it differs from `switch`:
   start. It runs in a session of its own, from a copy of the script in
   `/var/lib/qubes/lq-mirage-net/`, logging to `watch.log` there, so
   Ctrl-C, a closed terminal or a new copy of the script do not stop it.
+  It rolls back with sudo and no terminal: if sudo asks for a password
+  there, it does not start (`try` shows its log, and does not switch).
+  Qubes sets up dom0's user with sudo that asks for none. If it ends
+  before its trial does (a signal other than KILL, an error), it tells
+  the desktop that nothing will roll back by itself; a kill -9 tells
+  no one.
   It counts `/proc/uptime` seconds, because dom0's clock is set from
   core-tor, which is behind this network. It acts only for its own trial
   (a token), and waits for any command under way. `test` is one: it
@@ -286,10 +292,24 @@ R4.3 the R4.2 form is taken for the path form. It shuts core-net down, so
 WiFi (if core-net holds it) is unused while core-net-u runs. The clients
 have no network from the first disconnect until they are connected to
 core-net-u: core-net's shutdown (`qvm-shutdown --wait`, up to its 60 s
-timeout), core-net-u's start, then up to `LQ_MIRAGE_NET_WAIT` plus about
-13 s for a link and an address. On a failure, Ctrl-C or a closed terminal
-it rolls back, which adds core-net-u's shutdown (again up to 60 s) and
-core-net's boot. It assigns the NIC with `no-strict-reset=true`, as
+timeout), core-net-u's start (cut after `LQ_MIRAGE_NET_START_TIME`, 180
+s: `qvm-start` has no limit of its own), then up to `LQ_MIRAGE_NET_WAIT`
+plus about 13 s for a link and an address. On a failure, Ctrl-C or a
+closed terminal it rolls back, which adds core-net-u's shutdown (again up
+to 60 s; killed if it does not shut down, since it holds the NIC) and
+core-net's boot. Only the `qvm-start` client is cut: qubesd may go on
+starting core-net-u. The rollback shuts it down if it is up by then; if
+it comes up only later (Qubes shows a qube as halted until its domain is
+created), core-net's start fails on the NIC, and the rollback then kills
+core-net-u and starts core-net once more. If the switch stopped while
+core-net was going down (a Ctrl-C then, or `qvm-shutdown` giving up), the
+rollback first waits for core-net to halt (`qvm-shutdown --timeout`
+`LQ_MIRAGE_NET_HALT_TIME`, 60 s, then killed), and starts it only then:
+Qubes counts a qube that is going down as running, so `qvm-start
+--skip-if-running` would leave it to halt under its clients. It does not
+stop a core-net that serves a running qube (one started on it during
+`switch`'s prompt makes qubesd refuse the shutdown, so core-net never went
+down; or core-net was put back by hand after a rollback that died). It assigns the NIC with `no-strict-reset=true`, as
 liteqube does for core-net (`LQ_NET_NO_STRICT_RESET=False` to require a
 reset). Last, it turns core-net's autostart off and then core-net-u's on
 (in between, neither autostarts); if either fails, it rolls back too. A
@@ -966,7 +986,7 @@ time, once the steps above pass.
   probe, a WARN for a download with no result, and the kill test; the
   evidence saved before each rollback (a failed switch's NetStatus
   included), the last 10 kept, and `report` sending only what it has not
-  sent. From the two reviews of the trial: `keep` and `extend` refusing a
+  sent. From the reviews of the trial: `keep` and `extend` refusing a
   switch that did not finish (`status` warns; the refused `extend` leaves
   the trial's end as it was); the watcher telling the desktop that its
   rollback failed, then trying again and succeeding, or failing three
@@ -988,12 +1008,33 @@ time, once the steps above pass.
   lines saved at the trial's start, a first line cut by the ring's wrap,
   a repeated new fault counted; `report` cut part-way, and a list per
   qube; Ctrl-C during a probe that goes on not leaving the lock held.
-  Each of 63 changes that breaks one of those properties (among them
+  From the third review: Ctrl-C, or `qvm-shutdown` giving up, while
+  core-net goes down (the rollback waits for the halt, or kills it after
+  `LQ_MIRAGE_NET_HALT_TIME`, before it starts it; a rollback run again
+  does not stop it again; a qubesd that stops answering then is not taken
+  for "halted"); a refused shutdown of core-net (stopped cleanly, not
+  killed), or one refused because a qube started on core-net meanwhile,
+  a core-net put back by hand, or a mark from an earlier boot (core-net
+  not stopped under its qubes); a `qvm-start` of core-net-u that hangs
+  (cut at `LQ_MIRAGE_NET_START_TIME`, or at once on Ctrl-C, its leftover
+  not holding the lock) or that qubesd finishes later (killed, then
+  core-net started again); a core-net-u that will not shut down killed
+  before core-net starts; `status` bounded, reading no key; `check`
+  running `xl info` with sudo; `try` refusing when sudo would ask the
+  watcher for a password (no notice), and a watcher whose sudo fails
+  later saying after its third attempt that no more will come; and a
+  watcher ended by a signal telling the desktop, but not one that ends
+  with its trial.
+  Of 93 changes that each break one of those properties, the 82 written
+  before the third review each failed at least one check when written; on
+  the final script only 26 have been run again (all fail a check: the run
+  was stopped for lack of memory), and the 11 for the third review's
+  findings not at all. The changes include
   autostart moved by `try`, the watcher started after the first
   disconnect, a watcher ignoring its token, the marker left by `rollback`
   or `keep`, evidence saved after the qube stops, the whole console log
   read, no boot check, no lock, and at least one for each of the reviews'
-  fixes) fails at least one check. What the fakes cannot show: how
+  fixes. What the fakes cannot show: how
   qubesd, qrexec and PCI passthrough behave, how long things take (qubesd
   restarting, a qube starting), and the real tools beyond their argument
   parsing, list formats and the behaviour modelled from their source (as
@@ -1395,6 +1436,37 @@ name is checked too), that libxl refuses to start a second qube that has
 the NIC assigned, how long qubesd is away while it restarts, and whether
 `logs` shows the boot shim's lines at all (Xen 4.19 logs a guest's
 port-0xe9 output at a level its default leaves out).
+
+Before a first try on a real dom0, five more defects were fixed (Ctrl-C,
+or `qvm-shutdown` giving up, while core-net went down left it to halt
+under its clients after a rollback that said "back on core-net"; core-net-u's
+`qvm-start` had no time limit and held the lock; `status` could hang on
+NetStatus; `check` ran `xl info` without sudo, so it showed nothing; a
+watcher whose sudo asked for a password died silently), and a third round
+of three agents, each finding checked by a refuter, read those fixes: of
+17 findings (two of them found twice) 16 held, none important once
+checked, 8 minor and 8 nits.
+Fixed: rollback could force-stop a core-net serving qubes (a shutdown
+refused because a qube was started on it during the prompt, or a
+core-net put back by hand after a rollback that died);
+`LQ_MIRAGE_NET_HALT_TIME` did not reach `qvm-shutdown --timeout`; a
+`qvm-start` that qubesd finished after the client was cut could take the
+NIC from core-net (now killed and core-net started again); the watcher's
+last failed attempt did not say to run `rollback`; `status` hid
+`qvm-run`'s own error. Most of the rest were checks that a wrong fix
+would have passed (the harness's fake sudo, unlike real sudo, refused
+`-n` in the terminal that had just given its password; a core-net-u kill
+after core-net's start passed), now checks and mutants. Left as they
+are: a watcher killed with SIGKILL tells no one (no trap runs; the
+header says so), a watcher keeps ignoring TERM after a rollback attempt
+that failed, qubesd's `qvm-kill` waits with no limit of its own, and a
+qube that is connected to core-net while core-net is already going down
+makes the rollback take core-net for one that never went down: it does
+not wait for the halt, and may say "back on core-net" while core-net
+halts, as before these fixes (`lq rollback` again then starts it).
+One did not hold (a full disk failing the watcher's last log line). The
+third round's fixes have had no review beyond their checks and the
+changes that break them.
 
 ## Licensing
 

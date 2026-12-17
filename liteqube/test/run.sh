@@ -631,7 +631,7 @@ ok 'waitfor "grep -q \"notify-send lq-mirage-net The trial of core-net-u was not
    "the watcher's rollback fails (core-net does not start): the desktop is told it FAILED"
 rm -f "$SIM/fail_start_core-net"
 ok 'waitfor "! marker && on core-net && up core-net" 20 && grep -q "attempt 2 of 3" "$SIM/lqstate/watch.log" &&
-    grep -q "notify-send lq-mirage-net The trial of core-net-u was not kept in time: back on core-net" "$SIM/log" && waitfor "! alive $w" 10' \
+    waitfor "grep -q \"notify-send lq-mirage-net The trial of core-net-u was not kept in time: back on core-net\" \"$SIM/log\"" 10 && waitfor "! alive $w" 10' \
    "then its second attempt puts the clients back, and says so"
 ok '[ -x "$SIM/lqstate/lq-mirage-net.sh" ] && grep -q "rollback ended (1)" "$SIM/lqstate/watch.log"' \
    "the watcher's log has the failed attempt's status; the copy its messages name can be run"
@@ -640,7 +640,7 @@ fresh stopped "${GOOD}"
 LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=1h trial; w=$(field watcher)
 rm -f "$SIM/running/core-net-u"   # it stops (a crash) during the trial
 ok 'waitfor "! marker && on core-net && up core-net" 30 && grep -q "ended: core-net-u stopped: rolling back" "$SIM/lqstate/watch.log" &&
-    grep -q "notify-send lq-mirage-net The trial of core-net-u ended: core-net-u stopped: back on core-net" "$SIM/log" && [ -n "$(reports stopped)" ]' \
+    waitfor "grep -q \"notify-send lq-mirage-net The trial of core-net-u ended: core-net-u stopped: back on core-net\" \"$SIM/log\"" 10 && [ -n "$(reports stopped)" ]' \
    "core-net-u stops during a trial: the watcher rolls back without waiting for the time to be up"
 
 fresh rbint "${GOOD}"
@@ -838,6 +838,161 @@ ok '[ $r = 130 ] && [ $r2 = 0 ] && ! grep -q "waiting for another" "$SIM/out2"' 
    "Ctrl-C during a probe that goes on: test's lock goes with it (what is left of the probe does not hold it)"
 rm -f "$SIM/probe_stubborn" "$SIM/probe_slow"; /usr/bin/sleep 10
 bash "$S" rollback > /dev/null 2>&1
+
+# third round: core-net still going down when a switch rolls back, a qvm-start
+# that hangs, status and check, sudo for the watcher
+fresh halting 'link=down uplink=[none] mac=x' "${GOOD}"
+echo 3 > "$SIM/halt_slowly_core-net"; touch "$SIM/interrupt_in_shutdown"   # Ctrl-C while core-net goes down (3 s)
+switch; r=$?; /usr/bin/sleep 4
+ok '[ $r != 0 ] && grep -q "interrupted" "$SIM/out" && grep -q "back on core-net" "$SIM/out" && on core-net && up core-net && ! up core-net-u &&
+    [ ! -e "$SIM/halting/core-net" ] && [ ! -e "$SIM/lqstate/old-stopping" ] && ! grep -q "^qvm-kill core-net$" "$SIM/log"' \
+   "Ctrl-C while switch shuts core-net down: the rollback waits for it to halt, then starts it (not left going down under its clients)"
+fresh halting2 'link=down uplink=[none] mac=x' "${GOOD}"
+echo 3 > "$SIM/halt_slowly_core-net"; touch "$SIM/interrupt_in_shutdown" "$SIM/refuse_halting"
+switch; r=$?; /usr/bin/sleep 4
+ok '[ $r != 0 ] && on core-net && up core-net && ! up core-net-u && ! grep -q "^qvm-kill core-net$" "$SIM/log"' \
+   "the same, qvm-shutdown refusing a qube already going down: the rollback polls until it halts (not killed), then starts it"
+fresh halting3 'link=down uplink=[none] mac=x' "${GOOD}"
+echo 3 > "$SIM/halt_slowly_core-net"; touch "$SIM/shutdown_gives_up"
+switch; r=$?; /usr/bin/sleep 4
+ok '[ $r = 1 ] && grep -q "switch failed" "$SIM/out" && on core-net && up core-net && ! up core-net-u' \
+   "qvm-shutdown of core-net fails while it is still going down: rolled back, core-net started once it has halted"
+fresh halting4 'link=down uplink=[none] mac=x' "${GOOD}"
+echo 30 > "$SIM/halt_slowly_core-net"; touch "$SIM/interrupt_in_shutdown" "$SIM/refuse_halting"
+LQ_MIRAGE_NET_HALT_TIME=2 switch; r=$?
+ok '[ $r != 0 ] && grep -q "^qvm-kill core-net$" "$SIM/log" && on core-net && up core-net' \
+   "core-net still going down after LQ_MIRAGE_NET_HALT_TIME: killed, then started"
+fresh halting5 'link=down uplink=[none] mac=x' "${GOOD}"
+echo 2 > "$SIM/halt_slowly_core-net"; touch "$SIM/interrupt_in_shutdown" "$SIM/fail_pref_core-net_autostart"
+switch; r1=$?; n0=$(grep -c "^qvm-shutdown .*core-net$" "$SIM/log")
+t0=$(date +%s); bash "$S" rollback > "$SIM/out" 2>&1; r=$?; t1=$(date +%s)
+ok '[ $r1 != 0 ] && [ $r = 0 ] && on core-net && up core-net && [ "$(grep -c "^qvm-shutdown .*core-net$" "$SIM/log")" = "$n0" ] && ! saved &&
+    ! grep -q "^qvm-kill core-net$" "$SIM/log" && [ $((t1 - t0)) -lt 10 ]' \
+   "a rollback run again after one that started core-net and then failed: core-net is not shut down (nor killed) again"
+fresh halting6 'link=down uplink=[none] mac=x' "${GOOD}"
+echo 60 > "$SIM/halt_slowly_core-net"; touch "$SIM/interrupt_in_shutdown" "$SIM/refuse_halting" "$SIM/fail_kill_core-net"
+LQ_MIRAGE_NET_HALT_TIME=2 switch; r=$?
+ok '[ $r != 0 ] && grep -q "core-net has not halted" "$SIM/out" && ! grep -q "back on core-net" "$SIM/out" && saved &&
+    [ -e "$SIM/lqstate/old-stopping" ] && [ -z "$(cat "$SIM/netvm/core-fw")" ] && ! grep -q "^qvm-start --skip-if-running core-net" "$SIM/log"' \
+   "core-net neither halts nor can be killed: the rollback stops before it would start it, says so, keeps its list (clients not put on a qube going down)"
+rm -f "$SIM/fail_kill_core-net"
+LQ_MIRAGE_NET_HALT_TIME=2 bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-net && ! saved && [ ! -e "$SIM/lqstate/old-stopping" ]' "then rollback again: core-net killed, started, clients back"
+fresh halting7 'link=down uplink=[none] mac=x' "${GOOD}"
+echo 30 > "$SIM/halt_slowly_core-net"; touch "$SIM/interrupt_in_shutdown"
+t0=$(date +%s); LQ_MIRAGE_NET_HALT_TIME=2 switch; r=$?; t1=$(date +%s)
+ok '[ $r != 0 ] && [ $((t1 - t0)) -lt 15 ] && grep -q "^qvm-shutdown killed core-net after --timeout 2$" "$SIM/log" && on core-net && up core-net' \
+   "core-net going down slowly, its shutdown request taken: qvm-shutdown kills it after LQ_MIRAGE_NET_HALT_TIME (--timeout), then it is started"
+fresh halting8 'link=down uplink=[none] mac=x' "${GOOD}"
+echo 4 > "$SIM/halt_slowly_core-net"; touch "$SIM/interrupt_in_shutdown" "$SIM/refuse_halting" "$SIM/qubesd_down_on_force_core-net"
+LQ_MIRAGE_NET_HALT_TIME=2 switch; r=$?
+ok '[ $r != 0 ] && grep -q "core-net has not halted (or qubesd does not answer)" "$SIM/out" && [ -e "$SIM/lqstate/old-stopping" ] && saved &&
+    ! grep -q "back on core-net" "$SIM/out"' \
+   "qubesd stops answering while the rollback waits for core-net to halt: not taken for halted (the mark and the list kept)"
+rm -f "$SIM/qubesd_down"; /usr/bin/sleep 5
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-net && [ ! -e "$SIM/lqstate/old-stopping" ]' "then (qubesd back, core-net halted) rollback again: core-net started, clients back"
+fresh asked 'link=down uplink=[none] mac=x' "${GOOD}"
+touch "$SIM/fail_shutdown_core-net"   # qubesd refuses switch's shutdown of core-net at once: it never goes down
+LQ_MIRAGE_NET_HALT_TIME=5 switch; r=$?
+ok '[ $r = 1 ] && grep -q "^qvm-shutdown --wait --force --timeout 5 core-net$" "$SIM/log" && ! grep -q "^qvm-kill core-net$" "$SIM/log" &&
+    on core-net && up core-net && ! up core-net-u' \
+   "switch's shutdown of core-net refused at once (core-net up, no running client): the rollback shuts it down cleanly (not killed), then starts it"
+fresh lateclient 'link=down uplink=[none] mac=x' "${GOOD}"
+echo late > "$SIM/late_client"   # a qube on core-net started during the prompt: switch's shutdown is refused
+switch; r=$?
+ok '[ $r = 1 ] && grep -q "core-net serves a running qube: it was not going down" "$SIM/out" && ! grep -q "^qvm-shutdown --wait --force.* core-net$" "$SIM/log" &&
+    on core-net && up core-net && up late && [ "$(cat "$SIM/netvm/late")" = core-net ]' \
+   "switch's shutdown refused because a qube started on core-net meanwhile: the rollback does not stop core-net under it"
+fresh repaired 'link=down uplink=[none] mac=x' "${GOOD}"
+mkdir -p "$SIM/lqstate"; cat /proc/sys/kernel/random/boot_id > "$SIM/lqstate/old-stopping"; echo "core-fw vault" > "$SIM/lqstate/clients"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?   # a rollback that died, then core-net and core-fw put back by hand
+ok '[ $r = 0 ] && ! grep -q "^qvm-shutdown --wait --force.* core-net$" "$SIM/log" && on core-net && up core-net && up core-fw && ! saved &&
+    [ ! -e "$SIM/lqstate/old-stopping" ]' \
+   "a rollback after one that died, core-net and its clients put back by hand: core-net is not stopped under them"
+fresh otherboot 'link=down uplink=[none] mac=x' "${GOOD}"
+mkdir -p "$SIM/lqstate"; echo 00000000-0000-0000-0000-000000000000 > "$SIM/lqstate/old-stopping"; echo "core-fw vault" > "$SIM/lqstate/clients"
+echo "" > "$SIM/netvm/core-fw"; echo "" > "$SIM/netvm/vault"   # dom0 restarted mid-switch; core-net autostarted, no client on it
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && ! grep -q "^qvm-shutdown --wait --force.* core-net$" "$SIM/log" && on core-net && up core-net && [ ! -e "$SIM/lqstate/old-stopping" ]' \
+   "a mark from an earlier boot of dom0: core-net, autostarted since, is not stopped"
+fresh latestart "${GOOD}"
+touch "$SIM/hang_start_core-net-u" "$SIM/late_start_core-net-u"   # qubesd goes on starting core-net-u after its client was cut
+LQ_MIRAGE_NET_START_TIME=2 switch; r=$?
+ok '[ $r = 1 ] && grep -q "^qvm-start late start core-net-u$" "$SIM/log" && grep -q "^qvm-kill core-net-u$" "$SIM/log" && grep -q "back on core-net" "$SIM/out" &&
+    on core-net && up core-net && ! up core-net-u' \
+   "core-net-u comes up after switch stopped waiting for it, taking the NIC: the rollback kills it and starts core-net again"
+fresh oldmark "${GOOD}"
+switch; r=$?
+ok '[ $r = 0 ] && on core-net-u && [ ! -e "$SIM/lqstate/old-stopping" ]' "a switch that finished leaves no mark that core-net is going down"
+bash "$S" rollback > /dev/null 2>&1
+fresh hangstart "${GOOD}"
+touch "$SIM/hang_start_core-net-u"
+t0=$(date +%s); LQ_MIRAGE_NET_START_TIME=2 switch; r=$?; t1=$(date +%s)
+ok '[ $r = 1 ] && [ $((t1 - t0)) -lt 20 ] && grep -q "qvm-start core-net-u: no answer in 2 s" "$SIM/out" && grep -q "switch failed" "$SIM/out" &&
+    on core-net && up core-net && grep -q "^+ qvm-start core-net-u$" "$SIM/out"' \
+   "a qvm-start of core-net-u that never returns: cut at LQ_MIRAGE_NET_START_TIME, rolled back"
+fresh intstart "${GOOD}"
+touch "$SIM/interrupt_in_start"
+t0=$(date +%s); LQ_MIRAGE_NET_START_TIME=30 switch; r=$?; t1=$(date +%s)
+ok '[ $r != 0 ] && [ $((t1 - t0)) -lt 15 ] && grep -q "interrupted" "$SIM/out" && on core-net && up core-net' \
+   "Ctrl-C during a qvm-start of core-net-u that hangs: rolled back at once (not when its time is up)"
+fresh startlock "${GOOD}"
+touch "$SIM/hang_start_core-net-u"
+echo y | LQ_MIRAGE_NET_START_TIME=20 setsid bash "$S" switch > "$SIM/out" 2>&1 & sp=$!
+waitfor 'grep -qs "^qvm-start core-net-u" "$SIM/log"' 20; kill -KILL "$sp"; wait "$sp" 2> /dev/null
+timeout 5 bash "$S" collect > "$SIM/out2" 2>&1; r=$?
+ok '[ $r = 0 ] && ! grep -q "waiting for another" "$SIM/out2"' "switch killed during a qvm-start that hangs: what is left of that start does not hold the lock"
+rm -f "$SIM/hang_start_core-net-u"; bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-net && [ ! -e "$SIM/lqstate/old-stopping" ]' "then rollback: back on core-net (core-net had halted: started at once)"
+fresh stuckvm "${GOOD}"
+switch; touch "$SIM/stuck_shutdown_core-net-u"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && grep -q "^qvm-kill core-net-u$" "$SIM/log" && on core-net && up core-net && ! up core-net-u &&
+    outbefore "+ qvm-kill core-net-u" "+ qvm-start --skip-if-running core-net"' \
+   "rollback: a core-net-u that does not shut down is killed before core-net starts (it holds the NIC core-net needs)"
+fresh hangstatus "${GOOD}"
+switch; touch "$SIM/hang_status"
+rm -f "$SIM/stdin"
+t0=$(date +%s); bash "$S" status < "$SIM/status" > "$SIM/out" 2>&1; r=$?; t1=$(date +%s)
+ok '[ $r = 0 ] && [ $((t1 - t0)) -lt 20 ] && grep -q "no answer from liteqube.NetStatus (10 s at most" "$SIM/out" &&
+    [ -s "$SIM/stdin" ] && ! grep -qv "^/dev/null$" "$SIM/stdin"' \
+   "status while NetStatus does not answer: says so after 10 s, does not hang (and reads no key from the terminal)"
+rm -f "$SIM/hang_status"; bash "$S" rollback > /dev/null 2>&1
+fresh xlinfo "${GOOD}"
+bash "$S" check > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && grep -q "virt_caps : .*hvm_directio" "$SIM/out"' "check: virt_caps from xl info, run with sudo (xl needs root)"
+fresh sudopw "${GOOD}"
+touch "$SIM/sudo_password"
+LQ_MIRAGE_NET_TRIAL=1h trial; r=$?
+ok '[ $r != 0 ] && grep -q "watcher did not start: nothing switched" "$SIM/out" && grep -q "sudo asks for a password here" "$SIM/out" &&
+    on core-net && up core-net && ! up core-net-u && ! marker && ! grep -q "its watcher stopped" "$SIM/log"' \
+   "try when sudo would ask the watcher (no terminal) for a password: no watcher (it says why), nothing switched, no notice"
+fresh sudopw2 "${GOOD}"
+LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=3s LQ_MIRAGE_NET_RETRY=3 trial; w=$(field watcher)
+touch "$SIM/sudo_password"   # sudo asks for a password once the watcher runs
+ok 'waitfor "grep -q \"rollback could not start (attempt 1 of 3; no qube was moved)\" \"$SIM/log\"" 20 && alive "$w" &&
+    ! grep -q "its watcher stopped" "$SIM/log"' \
+   "sudo asking for a password once the watcher runs: its rollback says it could not start (attempt 1 of 3); the watcher goes on"
+ok 'waitfor "grep -q \"could not start (attempt 3 of 3; no qube was moved): .*; no more attempts: run .*lq-mirage-net.sh rollback\" \"$SIM/log\"" 30 &&
+    waitfor "! alive $w" 10 && ! grep -q "its watcher stopped" "$SIM/log" && on core-net-u' \
+   "and after its third attempt the last notice says that no more will be made, and to run rollback"
+rm -f "$SIM/sudo_password"; bash "$S" rollback > /dev/null 2>&1
+ok 'on core-net && up core-net && ! marker' "(then rollback by hand: back on core-net)"
+fresh watchkill "${GOOD}"
+LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=1h trial; w=$(field watcher)
+kill "$w"; waitfor "! alive $w" 5
+ok 'grep -q "^notify-send lq-mirage-net The trial of core-net-u: its watcher stopped before the trial.s end, so nothing will roll back by itself" "$SIM/log" &&
+    grep -q "the watcher stops before the trial.s end" "$SIM/lqstate/watch.log"' \
+   "the watcher killed mid-trial: it tells the desktop that nothing will roll back by itself"
+bash "$S" extend 1h > /dev/null 2>&1; w2=$(field watcher)
+bash "$S" keep > /dev/null 2>&1
+ok 'waitfor "! alive $w2" 10 && [ "$(grep -c "its watcher stopped" "$SIM/log")" = 1 ]' "a watcher that ends as its trial is kept: no such notice"
+bash "$S" rollback > /dev/null 2>&1
+fresh watchend "${GOOD}"
+LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=2s trial; w=$(field watcher)
+ok 'waitfor "! marker && on core-net && ! alive $w" 20 && ! grep -q "its watcher stopped" "$SIM/log"' \
+   "a watcher that rolls back at the trial's end: no such notice"
 
 echo "SUMMARY ${passes} passed, ${fails} failed"
 exit $((fails > 0))

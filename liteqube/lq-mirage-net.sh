@@ -32,13 +32,21 @@
 #
 # switch connects the clients only once core-net-u reports a link and an
 # address (liteqube.NetStatus, up to LQ_MIRAGE_NET_WAIT seconds, default
-# 90). If that does not happen, or any step after the first client is
+# 90). Its qvm-start of core-net-u may take LQ_MIRAGE_NET_START_TIME (180)
+# seconds. If that does not happen, or any step after the first client is
 # disconnected fails or is interrupted (Ctrl-C, a closed terminal), it rolls
 # back to core-net. That rollback, and the rollback command, ignore Ctrl-C
 # and a closed terminal (bash ignores Ctrl-\ too: it ends only the command
 # running then; kill -KILL stops it). rollback moves back the qubes that use
 # core-net-u, and those an unfinished switch had moved; it leaves alone a
-# qube whose netvm was set to something else since.
+# qube whose netvm was set to something else since. It shuts core-net-u
+# down (killed if that fails), and kills it if core-net cannot start while
+# core-net-u runs (a start that qubesd went on with after switch stopped
+# waiting for it), then starts core-net once more. If an unfinished switch
+# had begun to shut core-net down, rollback waits until core-net has halted
+# (up to LQ_MIRAGE_NET_HALT_TIME, 60 seconds, then kills it) before it
+# starts it: a qube going down reads as running, and would not be started
+# again. Not if core-net serves a running qube: then it was not going down.
 #
 # Connection notifications: core-net-u calls liteqube.SignalWifi (dom0) as
 # core-net does, and liteqube.TorSetAP+NAME (core-tor) only with a network
@@ -70,8 +78,13 @@
 # answering), unless keep or rollback came first. If its rollback fails,
 # it tries twice more, LQ_MIRAGE_NET_RETRY (60) seconds apart, and tells
 # dom0's desktop how each attempt went. A rollback that cannot begin (qubesd
-# does not answer, or its list cannot be saved) moves no qube and exits 3. Then try runs test, and rolls back at once if a check
-# fails (LQ_MIRAGE_NET_ON_FAIL=stay: leave it up until the time is up).
+# does not answer, or its list cannot be saved) moves no qube and exits 3.
+# The watcher rolls back with sudo and no terminal: if sudo asks for a
+# password there, it does not start, and try does not switch. If it stops
+# other than at the trial's end (a signal other than KILL, a failure), it
+# tells the desktop that nothing will roll back by itself. Then try runs test, and rolls back at
+# once if a check fails (LQ_MIRAGE_NET_ON_FAIL=stay: leave it up until the
+# time is up).
 # During a trial, install is refused, and keep and extend refuse a switch
 # that did not finish.
 #
@@ -140,6 +153,10 @@ KILL_TEST=${LQ_MIRAGE_NET_KILL_TEST:-}
 RETRY_S=${LQ_MIRAGE_NET_RETRY:-60}
 # Seconds the probe may take (330 more with LQ_MIRAGE_NET_PROBE_URL)
 PROBE_TIME=${LQ_MIRAGE_NET_PROBE_TIME:-300}
+# Seconds switch's qvm-start of VM may take (qvm-start has no limit of its own)
+START_S=${LQ_MIRAGE_NET_START_TIME:-180}
+# Seconds rollback waits for OLD to halt, if a switch had begun to shut it down
+HALT_S=${LQ_MIRAGE_NET_HALT_TIME:-60}
 LOGDIR=${LQ_MIRAGE_NET_LOGDIR:-/var/log/xen/console}
 TRIALF=${STATE}/trial
 REPORTS=${STATE}/reports
@@ -169,6 +186,8 @@ secs_of() {
 TRIAL_S=$(secs_of "${TRIAL}") || die "LQ_MIRAGE_NET_TRIAL=${TRIAL}: a duration such as 15m, 90s or 1h"
 [[ "${RETRY_S}" =~ ^[0-9]{1,5}$ ]] || die "LQ_MIRAGE_NET_RETRY=${RETRY_S}: seconds"
 [[ "${PROBE_TIME}" =~ ^[1-9][0-9]{0,4}$ ]] || die "LQ_MIRAGE_NET_PROBE_TIME=${PROBE_TIME}: seconds"
+[[ "${START_S}" =~ ^[1-9][0-9]{0,4}$ ]] || die "LQ_MIRAGE_NET_START_TIME=${START_S}: seconds"
+[[ "${HALT_S}" =~ ^[1-9][0-9]{0,4}$ ]] || die "LQ_MIRAGE_NET_HALT_TIME=${HALT_S}: seconds"
 case "${ON_FAIL}" in rollback|stay) ;; *) die "LQ_MIRAGE_NET_ON_FAIL=${ON_FAIL}: rollback or stay" ;; esac
 # They go into the probe's shell script, between single quotes
 is_host() { local LC_ALL=C; [[ "$1" =~ ^[A-Za-z0-9.-]{1,253}$ ]]; }
@@ -335,7 +354,9 @@ assigned_to() {
 
 cmd_check() {
     echo "== Qubes"; cat /etc/qubes-release 2>/dev/null || true
-    echo "== IOMMU (xl info virt_caps)"; xl info 2>/dev/null | grep -E 'virt_caps|xen_version' || true
+    # xl needs root
+    local xi; xi=$(sudo xl info 2>/dev/null | grep -E 'virt_caps|xen_version' || true)
+    echo "== IOMMU (sudo xl info: virt_caps)"; echo "${xi:-(sudo xl info told nothing)}"
     echo "== Ethernet controllers"; lspci -nn | grep -i ethernet || true
     echo "== qvm-pci"; qvm-pci list --with-sbdf 2>/dev/null || qvm-pci list || echo "(qvm-pci list failed)"
     local nics d; nics=$(find_nic) || nics="(qvm-pci list failed)"
@@ -505,8 +526,11 @@ wait_healthy() {
 switch_over() {
     local clients=$1 c
     for c in ${clients}; do run qvm-prefs --quiet --set "${c}" netvm '' || return 1; done
+    # for rollback: OLD may still be going down when this stops (a Ctrl-C,
+    # or qvm-shutdown giving up); removed once the switch is done
+    boot_id | sudo tee "${STATE}/old-stopping" > /dev/null || return 1
     run qvm-shutdown --wait "${OLD}" || return 1
-    run qvm-start "${VM}" || return 1
+    start_limited "${VM}" || return 1
     wait_healthy || return 1
     for c in ${clients}; do run qvm-prefs --quiet --set "${c}" netvm "${VM}" || return 1; done
 }
@@ -601,7 +625,7 @@ EOT
     # removes it.
     write_switched || echo "${SWITCHED} not written: ${TOR} would start ${OLD} at its boot" >&2
     # done: no list left (a Ctrl-C until the trap goes still rolls back)
-    sudo rm -f "${STATE}/clients"
+    sudo rm -f "${STATE}/clients" "${STATE}/old-stopping"
     trap - INT TERM HUP PIPE
     echo "done: $(echo ${clients}) use ${VM}"
     [ "${mode}" = try ] || return 0
@@ -613,6 +637,20 @@ EOT
         fi
     fi
     trial_report
+}
+
+# qvm-start of QUBE, for at most START_S seconds. --foreground: a Ctrl-C
+# reaches qvm-start, and the caller's trap runs at once; -k: KILL if TERM
+# does not end it. Only the client stops: qubesd may go on starting the
+# qube, which rollback then shuts down. 9<&-: it never holds the lock.
+start_limited() {
+    local r=0
+    echo "+ qvm-start $1" || true
+    timeout --foreground -k 10 "${START_S}" qvm-start "$1" 9<&- || r=$?
+    if [ "${r}" = 124 ] || [ "${r}" = 137 ]; then
+        echo "qvm-start $1: no answer in ${START_S} s (LQ_MIRAGE_NET_START_TIME)" >&2 || true
+    fi
+    return "${r}"
 }
 
 # Autostart from OLD to VM, cleared before set: stopped in between,
@@ -697,7 +735,8 @@ rollback_after() {
 LOCKED=""
 lock() {
     [ -z "${LOCKED}" ] || return 0
-    sudo mkdir -p "${STATE}"
+    # no sudo when STATE is there: the watcher needs none to take the lock
+    [ -d "${STATE}" ] || sudo mkdir -p "${STATE}" || die "${STATE}: cannot make it"
     exec 9< "${STATE}" || die "${STATE}: cannot open it to lock it"
     if ! flock -n 9; then
         echo "waiting for another lq-mirage-net command (a trial's watcher, say) to finish..." >&2
@@ -759,6 +798,7 @@ start_watcher() {
         if [ -n "${p}" ] && kill -0 "${p}" 2>/dev/null; then echo "${p}"; return 0; fi
         command -p sleep 0.1
     done
+    { echo "the watcher did not start; ${log}:"; tail -n 5 "${log}" | printable | sed 's/^/  /'; } >&2 || true
     return 1
 }
 
@@ -780,10 +820,15 @@ rollback_due() {
 cmd_watch() {
     local token=${1:-} dl why gone=0 r
     [[ "${token}" =~ ^[0-9a-f-]{36}$ ]] || die "watch: not a trial token"
+    # it rolls back with sudo, with no terminal to give a password on
+    sudo -n true 2>/dev/null \
+        || die "trial ${token}: sudo asks for a password here (no terminal), so this watcher could not roll back: not watching"
+    WATCH_TOKEN=${token}
+    trap watch_exit EXIT
     echo "$(date '+%F %T') watching trial ${token} (pid $$)"
     while :; do
         if [ "$(trial_get token)" != "${token}" ]; then
-            echo "$(date '+%F %T') trial ${token} is over (kept or rolled back)"; return 0
+            echo "$(date '+%F %T') trial ${token} is over (kept or rolled back)"; WATCH_DONE=1; return 0
         fi
         why=""
         dl=$(trial_get deadline); [[ "${dl}" =~ ^[0-9]+$ ]] || dl=0
@@ -798,7 +843,7 @@ cmd_watch() {
             lock   # waits for a command under way (try, keep, extend, test, rollback)
             if [ "$(trial_get token)" = "${token}" ] && rollback_due "${why}"; then
                 r=0; watch_rollback "${token}" "${why}" || r=$?
-                [ "${r}" = 2 ] || return 0
+                [ "${r}" = 2 ] || { WATCH_DONE=1; return 0; }
             fi
             unlock
             gone=0
@@ -809,6 +854,15 @@ cmd_watch() {
         [ "${dl}" -ge 1 ] || dl=1
         command -p sleep "${dl}"
     done
+}
+
+# The watcher ends other than by the trial's end or its own rollback (a
+# kill, a failure): nothing rolls back by itself now, which the desktop is told
+WATCH_DONE="" WATCH_TOKEN=""
+watch_exit() {
+    [ -z "${WATCH_DONE}" ] || return 0
+    echo "$(date '+%F %T') trial ${WATCH_TOKEN}: the watcher stops before the trial's end: nothing rolls back by itself" || true
+    desktop "The trial of ${VM}: its watcher stopped before the trial's end, so nothing will roll back by itself. ${STATE}/watch.log says why; run ${STATE}/lq-mirage-net.sh rollback (or extend, which starts another watcher)"
 }
 
 # On dom0's desktop, if this session has one
@@ -837,7 +891,7 @@ watch_rollback() {
             return 0
         fi
         if [ "${rc}" = 3 ]; then
-            desktop "The trial of ${VM} ${what}, but the rollback could not start (attempt ${n} of 3; no qube was moved): ${STATE}/watch.log says why"
+            desktop "The trial of ${VM} ${what}, but the rollback could not start (attempt ${n} of 3; no qube was moved): ${STATE}/watch.log says why$([ "${n}" -lt 3 ] || echo "; no more attempts: run ${STATE}/lq-mirage-net.sh rollback")"
         else
             desktop "The trial of ${VM} ${what}, and the rollback FAILED (attempt ${n} of 3): qubes may have no network. ${STATE}/watch.log says why; then run: ${STATE}/lq-mirage-net.sh rollback"
         fi
@@ -1241,7 +1295,10 @@ cmd_status() {
     trial_report
     warn_switched
     if ! qvm-check --quiet --running "${VM}" 2>/dev/null; then echo "${VM} is not running"; return 0; fi
-    qvm-run --no-autostart --pass-io --no-gui --service "${VM}" liteqube.NetStatus < /dev/null | printable; echo
+    # its errors too; < /dev/null: a key pressed must not stall it (SIGTTIN)
+    local s; s=$(timeout 10 qvm-run --no-autostart --pass-io --no-gui --service "${VM}" liteqube.NetStatus 2>&1 < /dev/null 9<&- \
+        | printable | head -c 4096 || true)
+    echo "${s:-${VM}: no answer from liteqube.NetStatus (10 s at most; $0 logs)}"
 }
 
 cmd_logs() {
@@ -1251,6 +1308,37 @@ cmd_logs() {
     sudo tail -n 60 "/var/log/xen/console/guest-${VM}.log" | printable || true
     echo "== /var/log/xen/console/guest-${VM}-dm.log (stubdomain: QEMU, PCI passthrough)"
     sudo tail -n 40 "/var/log/xen/console/guest-${VM}-dm.log" | printable || true
+}
+
+# A switch in this boot began to shut OLD down and did not finish
+old_stopping() { [ "$(cat "${STATE}/old-stopping" 2>/dev/null)" = "$(boot_id)" ]; }
+
+# A running qube uses OLD as its netvm (rollback's own are disconnected by now)
+old_serves() {
+    local c
+    for c in $(clients_of "${OLD}" 2>/dev/null); do qvm-check --quiet --running "${c}" 2>/dev/null && return 0; done
+    return 1
+}
+
+# OLD halted, as a switch began: let it finish going down (qvm-shutdown
+# --wait may refuse a qube already going down, or wait for it and kill it
+# after --timeout), up to HALT_S seconds, then kill it. 0 once it is known
+# to be halted. Not if OLD serves a running qube: qubesd refuses switch's
+# qvm-shutdown (no --force) of a netvm that does, so OLD was not going down
+# (its shutdown refused), or was started again since (by hand, say).
+old_halt() {
+    local i
+    if old_serves; then
+        echo "${OLD} serves a running qube: it was not going down, and is not stopped now"
+        return 0
+    fi
+    run qvm-shutdown --wait --force --timeout "${HALT_S}" "${OLD}" || true
+    for i in $(seq "${HALT_S}"); do
+        qvm-check --quiet --running "${OLD}" 2>/dev/null || break
+        command -p sleep 1
+    done
+    if qvm-check --quiet --running "${OLD}" 2>/dev/null; then run qvm-kill "${OLD}" || true; fi
+    qvm-check --quiet "${OLD}" 2>/dev/null && ! qvm-check --quiet --running "${OLD}" 2>/dev/null
 }
 
 cmd_rollback() {
@@ -1287,8 +1375,19 @@ cmd_rollback() {
     [ ! -e "${SWITCHED}" ] || run sudo rm -f "${SWITCHED}" || echo "could not remove ${SWITCHED}" >&2
     for c in ${clients}; do run qvm-prefs --quiet --set "${c}" netvm '' || true; done
     run qvm-shutdown --wait --force "${VM}" || true
-    run qvm-start --skip-if-running "${OLD}" \
-        || die "${OLD} did not start; $(echo ${clients}) have no netvm. Fix ${OLD}, then run $0 rollback again"
+    # a VM that does not shut down holds the NIC that OLD needs
+    if qvm-check --quiet --running "${VM}" 2>/dev/null; then run qvm-kill "${VM}" || true; fi
+    if old_stopping; then
+        old_halt || die "${OLD} has not halted (or qubesd does not answer); $(echo ${clients}) have no netvm. Run $0 rollback again"
+        # halted: a rollback run again does not stop it again
+        sudo rm -f "${STATE}/old-stopping" || true
+    fi
+    if ! run qvm-start --skip-if-running "${OLD}"; then
+        # a start of VM that qubesd went on with after switch stopped waiting
+        # for it (a Ctrl-C, START_S) may have taken the NIC meanwhile
+        qvm-check --quiet --running "${VM}" 2>/dev/null && run qvm-kill "${VM}" && run qvm-start --skip-if-running "${OLD}" \
+            || die "${OLD} did not start; $(echo ${clients}) have no netvm. Fix ${OLD}, then run $0 rollback again"
+    fi
     for c in ${clients}; do
         run qvm-prefs --quiet --set "${c}" netvm "${OLD}" || { echo "could not reconnect ${c} to ${OLD}" >&2; failed=1; }
     done
@@ -1304,7 +1403,7 @@ cmd_rollback() {
     fi
     # a trial ends here (its watcher sees the marker gone); on a failure
     # above it stays, and status says so
-    sudo rm -f "${STATE}/clients" "${TRIALF}"
+    sudo rm -f "${STATE}/clients" "${STATE}/old-stopping" "${TRIALF}"
     echo "back on ${OLD}; ${VM} keeps its NIC assignment (it can only start while ${OLD} is down)"
 }
 

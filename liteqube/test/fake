@@ -46,6 +46,30 @@
 # fail_save_clients: writing the state's clients list fails.
 # halt_on_start_QUBE (a qube): it stops as QUBE starts. probe_stubborn:
 # the probe keeps on (probe_slow) though it is killed.
+# halt_slowly_QUBE (seconds): QUBE's next qvm-shutdown leaves it halting,
+# which reads as running (qvm-check --running, qvm-start
+# --skip-if-running), until it halts that many seconds later; that
+# qvm-shutdown waits for it, as --wait does, unless interrupt_in_shutdown
+# (Ctrl-C to the terminal's process group then) or shutdown_gives_up (it
+# fails then). A qvm-shutdown of a qube already halting waits for the halt,
+# for --timeout seconds (60 if none), then kills it, as R4.2's does; with
+# refuse_halting it fails at once. stuck_shutdown_QUBE: qvm-shutdown
+# fails and QUBE runs on. fail_shutdown_QUBE: the next qvm-shutdown of
+# QUBE without --force fails at once, the qube left running (qubesd
+# refused it). late_client (a name): as qvm-shutdown (no --force) begins,
+# a qube of that name, on that netvm, runs (started during switch's
+# prompt), so the shutdown is refused. qubesd_down_on_force_QUBE: a
+# qvm-shutdown --force of QUBE fails, and from then on qubesd does not
+# answer. hang_start_QUBE: qvm-start QUBE never returns (nor starts it);
+# interrupt_in_start: qvm-start sends Ctrl-C to the terminal's process
+# group, then hangs. late_start_QUBE: as another qube starts, QUBE comes
+# up first (a start of it that qubesd went on with after its client was
+# stopped). A qube does not start while another running qube has one of
+# its PCI devices (as libxl refuses). hang_status: NetStatus never
+# answers. fail_kill_QUBE: qvm-kill QUBE fails. sudo_password: sudo from
+# a watcher (no terminal) fails, with or without -n; from an interactive
+# command it works (a password given in its terminal, and remembered
+# there). xl answers only under sudo.
 cmd=$(basename "$0")
 log() { echo "$cmd $*" >> "$SIM/log"; }
 ctrl_c() { kill -"${1:-INT}" -- "-$(ps -o pgid= -p $$ | tr -d ' ')"; }
@@ -101,7 +125,8 @@ qvm-create)
 qvm-kill)
   vm=${@: -1}; log "$*"
   [ -e "$SIM/running/$vm" ] || { echo "fake: $vm is not running" >&2; exit 1; }
-  rm -f "$SIM/running/$vm"
+  [ ! -e "$SIM/fail_kill_$vm" ] || { echo "fake: cannot kill $vm" >&2; exit 1; }
+  rm -f "$SIM/running/$vm" "$SIM/halting/$vm"
   if [ "$(cat "$SIM/prefs/$vm/auto_cleanup" 2>/dev/null)" = True ]; then
     rm -rf "$SIM/vms/$vm" "$SIM/prefs/$vm" "$SIM/netvm/$vm" "$SIM/features/$vm"; fi ;;
 qvm-remove)
@@ -161,8 +186,22 @@ qvm-prefs)
   cat "$SIM/prefs/$vm/$prop" 2>/dev/null || echo "" ;;
 qvm-start)
   vm=${@: -1}; log "$*"
+  if [ -e "$SIM/interrupt_in_start" ]; then
+    rm -f "$SIM/interrupt_in_start"; kill -INT -- "-$(ps -o sid= -p $$ | tr -d ' ')"; exec /usr/bin/sleep 60; fi
+  [ ! -e "$SIM/hang_start_$vm" ] || exec /usr/bin/sleep 60
   if [ -e "$SIM/running/$vm" ]; then [ "$1" = --skip-if-running ] && exit 0; echo "fake: $vm already running" >&2; exit 1; fi
   [ -e "$SIM/fail_start_$vm" ] && { echo "fake: $vm failed to start" >&2; exit 1; }
+  for f in "$SIM"/late_start_*; do
+    [ -e "$f" ] || continue; q=${f##*/late_start_}
+    [ "$q" != "$vm" ] || continue
+    rm -f "$f"; log "late start $q"; touch "$SIM/running/$q"
+  done
+  for f in "$SIM"/assign_*; do   # libxl: a PCI device goes to one running qube
+    [ -e "$f" ] && grep -q "^$vm|" "$f" || continue
+    for q in $(cut -d'|' -f1 "$f"); do
+      if [ "$q" != "$vm" ] && [ -e "$SIM/running/$q" ]; then echo "fake: PCI device ${f##*/assign_} is in use by $q" >&2; exit 1; fi
+    done
+  done
   if [ -e "$SIM/halt_on_start_$vm" ]; then rm -f "$SIM/running/$(cat "$SIM/halt_on_start_$vm")" "$SIM/halt_on_start_$vm"; fi
   # as Qubes does: a halted netvm starts first
   nv=$(cat "$SIM/netvm/$vm" 2>/dev/null)
@@ -170,9 +209,29 @@ qvm-start)
   touch "$SIM/running/$vm" ;;
 qvm-shutdown)
   vm=${@: -1}; log "$*"
-  force=0; for a in "$@"; do [ "$a" = --force ] && force=1; done
+  force=0; to=60; prev=""; for a in "$@"; do [ "$a" = --force ] && force=1; [ "$prev" != --timeout ] || to=$a; prev=$a; done
+  if [ $force = 0 ] && [ -s "$SIM/late_client" ]; then
+    q=$(cat "$SIM/late_client"); rm -f "$SIM/late_client"; touch "$SIM/vms/$q" "$SIM/running/$q"; echo "$vm" > "$SIM/netvm/$q"; fi
+  if [ $force = 0 ] && [ -e "$SIM/fail_shutdown_$vm" ]; then rm -f "$SIM/fail_shutdown_$vm"; echo "fake: Failed to shut down: $vm" >&2; exit 1; fi
+  if [ $force = 1 ] && [ -e "$SIM/qubesd_down_on_force_$vm" ]; then
+    rm -f "$SIM/qubesd_down_on_force_$vm"; touch "$SIM/qubesd_down"; echo "fake: qubesd does not answer" >&2; exit 1; fi
   if [ $force = 1 ] && [ -e "$SIM/interrupt_in_rollback" ]; then rm -f "$SIM/interrupt_in_rollback"; ctrl_c; fi
   if [ $force = 1 ] && [ -e "$SIM/hup_in_rollback" ]; then rm -f "$SIM/hup_in_rollback"; ctrl_c HUP; fi
+  [ ! -e "$SIM/stuck_shutdown_$vm" ] || { echo "fake: $vm did not shut down" >&2; exit 1; }
+  if [ -e "$SIM/halting/$vm" ]; then   # going down already
+    [ ! -e "$SIM/refuse_halting" ] || { echo "fake: Failed to shut down: $vm" >&2; exit 1; }
+    i=0; while [ -e "$SIM/halting/$vm" ] && [ $i -lt $((to * 10)) ]; do /usr/bin/sleep 0.1; i=$((i + 1)); done
+    if [ -e "$SIM/halting/$vm" ]; then log "killed $vm after --timeout $to"; rm -f "$SIM/running/$vm" "$SIM/halting/$vm"; fi
+    exit 0
+  fi
+  if [ -s "$SIM/halt_slowly_$vm" ] && [ -e "$SIM/running/$vm" ]; then
+    n=$(cat "$SIM/halt_slowly_$vm"); rm -f "$SIM/halt_slowly_$vm"; mkdir -p "$SIM/halting"; touch "$SIM/halting/$vm"
+    ( /usr/bin/sleep "$n"; if [ -e "$SIM/halting/$vm" ]; then rm -f "$SIM/running/$vm" "$SIM/halting/$vm"; fi ) 9<&- > /dev/null 2>&1 &
+    if [ -e "$SIM/interrupt_in_shutdown" ]; then
+      rm -f "$SIM/interrupt_in_shutdown"; kill -INT -- "-$(ps -o sid= -p $$ | tr -d ' ')"; exec /usr/bin/sleep 60; fi
+    [ ! -e "$SIM/shutdown_gives_up" ] || { echo "fake: Failed to shut down: $vm" >&2; exit 1; }
+    while [ -e "$SIM/halting/$vm" ]; do /usr/bin/sleep 0.1; done; exit 0
+  fi
   for c in "$SIM"/vms/*; do n=$(basename "$c")
     if [ "$(cat "$SIM/netvm/$n" 2>/dev/null)" = "$vm" ] && [ -e "$SIM/running/$n" ] && [ $force = 0 ]; then
       echo "fake: $n still connected to $vm" >&2; exit 1; fi
@@ -244,6 +303,7 @@ qvm-run)
     [ $auto = 1 ] && [ -e "$SIM/vms/$vm" ] && [ ! -e "$SIM/fail_start_$vm" ] || exit 1
     log "autostart $vm"; touch "$SIM/running/$vm"
   fi
+  [ ! -e "$SIM/hang_status" ] || exec /usr/bin/sleep 60
   n=$(cat "$SIM/status_n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$SIM/status_n"
   line=$(sed -n "${n}p" "$SIM/status"); [ -n "$line" ] || line=$(tail -n 1 "$SIM/status")
   [ "$line" = NOAGENT ] && exit 1
@@ -267,6 +327,10 @@ lspci)
     0000:00:1c.4|00:1c.4) echo "00:1c.4 0604: 8086:7a38 (rev 11)" ;;
   esac ;;
 sudo)
+  [ "${1-}" != -n ] || shift
+  if [ -e "$SIM/sudo_password" ] && tr '\0' ' ' < "/proc/$PPID/cmdline" 2>/dev/null | grep -q " watch "; then
+    echo "sudo: a password is required" >&2; exit 1; fi
+  export FAKE_ROOT=1
   if [ -e "$SIM/fail_save_clients" ] && [ "${1-}" = tee ] && [ "${2-}" = "$SIM/lqstate/clients" ]; then
     cat > /dev/null; echo "fake: tee: $2: Read-only file system" >&2; exit 1; fi
   if [ -e "$SIM/interrupt_on_done" ] && [ "${1-}" = rm ] && [ "${3-}" = "$SIM/lqstate/clients" ]; then
@@ -278,6 +342,7 @@ qubes-policy-lint)
   # the real one prints its errors on stdout
   [ ! -e "$SIM/fail_lint" ] || { echo "fake lint: refused"; exit 1; } ;;
 xl)
+  [ -n "${FAKE_ROOT-}" ] || { echo "xl: must be run as root" >&2; exit 1; }
   # halt_on_dmesg: the qube under test stops (a crash) as test reads xl dmesg
   if [ "${1-}" = dmesg ]; then cat "$SIM/xl_dmesg" 2>/dev/null || true
     if [ -e "$SIM/halt_on_dmesg" ]; then rm -f "$SIM/running/$(cat "$SIM/halt_on_dmesg")" "$SIM/halt_on_dmesg"; fi
