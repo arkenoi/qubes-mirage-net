@@ -19,6 +19,19 @@
 # R4.2 does (dom0:57_00.0), or as R4.3 does if $SIM/r43 exists
 # (dom0:00_1c.4-00_00.0, "Network: ...", assignments only with
 # --assignments), and assigns only a device id it lists.
+# For try and test: qvm-create makes a disposable (its netvm property
+# connects it; klass is its --class); qvm-run ... QUBE 'bash -s' (the
+# probe) starts QUBE and, as Qubes does, its halted netvm, and answers
+# $SIM/probe_answer, or a good default, and "flood to ..." for a script
+# that sends UDP; qvm-kill removes an auto_cleanup qube, as Qubes does;
+# qubes-prefs default_dispvm is $SIM/default_dispvm, else default-dvm;
+# qvm-tags QUBE list is $SIM/tags_QUBE; qvm-copy-to-vm copies to
+# $SIM/incoming/QUBE and, as qfile-unpacker, fails on a name already there; xl dmesg is $SIM/xl_dmesg; setsid fails while
+# $SIM/fail_setsid exists (run.sh's own setsid -w calls pass through).
+# interrupt_in_probe: the probe sends Ctrl-C to the terminal's process
+# group (the session's, not timeout's), then probe_slow (seconds) keeps it
+# busy while it runs, as a probe still retrying would (real seconds: this
+# fake's own sleep returns at once).
 cmd=$(basename "$0")
 log() { echo "$cmd $*" >> "$SIM/log"; }
 ctrl_c() { kill -INT -- "-$(ps -o pgid= -p $$ | tr -d ' ')"; }
@@ -48,11 +61,36 @@ qvm-ls)
 qvm-create)
   log "$*"; vm=${@: -1}
   [ ! -e "$SIM/vms/$vm" ] || { echo "fake: $vm exists" >&2; exit 1; }
+  [ ! -e "$SIM/fail_create_$vm" ] || { echo "fake: cannot create $vm" >&2; exit 1; }
   touch "$SIM/vms/$vm"; mkdir -p "$SIM/prefs/$vm"
   prev=""; for a in "$@"; do
-    if [ "$prev" = --property ] || [ "$prev" = --prop ]; then echo "${a#*=}" > "$SIM/prefs/$vm/${a%%=*}"; fi
+    [ "$prev" != --class ] || echo "$a" > "$SIM/prefs/$vm/klass"
+    if [ "$prev" = --property ] || [ "$prev" = --prop ]; then
+      echo "${a#*=}" > "$SIM/prefs/$vm/${a%%=*}"
+      [ "${a%%=*}" != netvm ] || echo "${a#*=}" > "$SIM/netvm/$vm"
+    fi
     prev=$a
   done ;;
+qvm-kill)
+  vm=${@: -1}; log "$*"
+  [ -e "$SIM/running/$vm" ] || { echo "fake: $vm is not running" >&2; exit 1; }
+  rm -f "$SIM/running/$vm"
+  if [ "$(cat "$SIM/prefs/$vm/auto_cleanup" 2>/dev/null)" = True ]; then
+    rm -rf "$SIM/vms/$vm" "$SIM/prefs/$vm" "$SIM/netvm/$vm" "$SIM/features/$vm"; fi ;;
+qvm-remove)
+  vm=${@: -1}; log "$*"
+  [ -e "$SIM/vms/$vm" ] || { echo "fake: no $vm" >&2; exit 1; }
+  rm -rf "$SIM/vms/$vm" "$SIM/prefs/$vm" "$SIM/netvm/$vm" "$SIM/features/$vm" "$SIM/running/$vm" ;;
+qvm-tags) cat "$SIM/tags_$1" 2>/dev/null || true ;;
+notify-send) log "$*" ;;
+qvm-copy-to-vm)
+  log "$*"; vm=$1; shift
+  mkdir -p "$SIM/incoming/$vm"
+  for a in "$@"; do [ ! -e "$SIM/incoming/$vm/$(basename "$a")" ] || { echo "fake: File exists: $(basename "$a")" >&2; exit 1; }; done
+  cp -r -- "$@" "$SIM/incoming/$vm/" ;;
+setsid)
+  [ "${1-}" = -w ] || [ ! -e "$SIM/fail_setsid" ] || { echo "fake: setsid failed" >&2; exit 1; }
+  exec /usr/bin/setsid "$@" ;;
 qvm-prefs)
   args=(); dd=0
   for a in "$@"; do
@@ -123,6 +161,28 @@ qvm-pci)
   echo "$vm|no-strict-reset=True" >> "$SIM/assign_${dev//[:\/]/_}" ;;
 qvm-run)
   readlink "/proc/$$/fd/0" >> "$SIM/stdin"
+  if [ "${@: -1}" = "bash -s" ]; then   # test's probe: never run here
+    vm=${@: -2:1}; log "$*"
+    [ -e "$SIM/vms/$vm" ] || exit 1
+    [ ! -e "$SIM/fail_start_$vm" ] || exit 1
+    if [ ! -e "$SIM/running/$vm" ]; then
+      nv=$(cat "$SIM/netvm/$vm" 2>/dev/null)
+      if [ -n "$nv" ] && [ ! -e "$SIM/running/$nv" ]; then log "autostart $nv (netvm of $vm)"; touch "$SIM/running/$nv"; fi
+      touch "$SIM/running/$vm"
+    fi
+    script=$(cat); n=$(ls "$SIM"/probe_in.* 2>/dev/null | wc -l); printf '%s\n' "$script" > "$SIM/probe_in.$n"
+    if [ -e "$SIM/interrupt_in_probe" ]; then
+      rm -f "$SIM/interrupt_in_probe"; kill -INT -- "-$(ps -o sid= -p $$ | tr -d ' ')"; fi
+    if [ -e "$SIM/probe_slow" ]; then
+      i=0; while [ $i -lt $(($(cat "$SIM/probe_slow") * 10)) ] && [ -e "$SIM/running/$vm" ]; do /usr/bin/sleep 0.1; i=$((i + 1)); done
+      [ -e "$SIM/running/$vm" ] || exit 1; fi
+    case "$script" in
+      */dev/udp/*) echo "flood to 10.138.0.1" ;;
+      *) if [ -e "$SIM/probe_answer" ]; then cat "$SIM/probe_answer"
+         else printf '%s\n' "dns 93.184.215.14" "tcp ok after 0 retries" "https 200 0.312s"; fi ;;
+    esac
+    exit 0
+  fi
   case " $* " in *" --service "*) ;; *) bash -c "${@: -1}"; exit $?;; esac
   vm=""; prev=""; auto=1
   for a in "$@"; do [ "$prev" = --service ] && vm=$a; [ "$a" = --no-autostart ] && auto=0; prev=$a; done
@@ -134,8 +194,14 @@ qvm-run)
   line=$(sed -n "${n}p" "$SIM/status"); [ -n "$line" ] || line=$(tail -n 1 "$SIM/status")
   [ "$line" = NOAGENT ] && exit 1
   printf '%s' "$line" ;;
-qvm-features) log "$*" ;;
-qubes-prefs) echo "dom0-ish" ;;
+qvm-features)
+  log "$*"
+  if [ $# -ge 3 ]; then mkdir -p "$SIM/features/$1"; echo "$3" > "$SIM/features/$1/$2"
+  elif [ $# = 2 ]; then cat "$SIM/features/$1/$2" 2>/dev/null || exit 1; fi ;;
+qubes-prefs)
+  if [ "${1-}" = default_dispvm ]; then
+    if [ -e "$SIM/default_dispvm" ]; then cat "$SIM/default_dispvm"; else echo default-dvm; fi
+  else echo "dom0-ish"; fi ;;
 lspci)
   if [ "${1-}" = -nn ]; then
     echo "00:14.3 Network controller [0280]: Intel Corporation Wi-Fi 6E AX211 160MHz [8086:7af0] (rev 11)"
@@ -155,7 +221,11 @@ qubes-policy-lint)
   cat > "$SIM/linted"
   # the real one prints its errors on stdout
   [ ! -e "$SIM/fail_lint" ] || { echo "fake lint: refused"; exit 1; } ;;
-xl) echo "virt_caps : pv hvm hvm_directio pv_directio hap iommu_hap_pt_share" ;;
+xl)
+  # halt_on_dmesg: the qube under test stops (a crash) as test reads xl dmesg
+  if [ "${1-}" = dmesg ]; then cat "$SIM/xl_dmesg" 2>/dev/null || true
+    if [ -e "$SIM/halt_on_dmesg" ]; then rm -f "$SIM/running/$(cat "$SIM/halt_on_dmesg")" "$SIM/halt_on_dmesg"; fi
+  else echo "virt_caps : pv hvm hvm_directio pv_directio hap iommu_hap_pt_share"; fi ;;
 sleep)
   if [ -e "$SIM/crash_on_sleep" ]; then rm -f "$SIM/running/$(cat "$SIM/crash_on_sleep")" "$SIM/crash_on_sleep"; fi
   if [ -e "$SIM/interrupt_on_sleep" ]; then rm -f "$SIM/interrupt_on_sleep"; ctrl_c; fi

@@ -11,6 +11,16 @@
 #   lq-mirage-net.sh logs                       # consoles and the boot shim's lines
 #   lq-mirage-net.sh rollback                   # clients back to core-net
 #
+# A trial, to test a build and go back by itself:
+#   lq-mirage-net.sh try [BUILD_QUBE [DIR]]     # install (with BUILD_QUBE), switch, test; rolled
+#                                               # back after LQ_MIRAGE_NET_TRIAL (15m) unless kept
+#   lq-mirage-net.sh keep                       # end the trial, keeping core-net-u (autostart moves)
+#   lq-mirage-net.sh extend [DURATION]          # more time: 30m, 90s, 1h (default the trial's length)
+#   lq-mirage-net.sh test                       # the checks try runs, again (PASS/WARN/FAIL/SKIP)
+#   lq-mirage-net.sh rollback                   # end the trial now, back to core-net
+#   lq-mirage-net.sh collect                    # save NetStatus, the logs and xl dmesg now
+#   lq-mirage-net.sh report [QUBE]              # send the saved evidence to QUBE (default: the build qube)
+#
 # DIR defaults to /home/user/devel/qubes-mirage-net/hvmboot/kernel in
 # BUILD_QUBE (made by "make kernel-dir" in hvmboot/). install copies files
 # from BUILD_QUBE into dom0, which trusts BUILD_QUBE as installing any
@@ -24,8 +34,9 @@
 # address (liteqube.NetStatus, up to LQ_MIRAGE_NET_WAIT seconds, default
 # 90). If that does not happen, or any step after the first client is
 # disconnected fails or is interrupted (Ctrl-C, a closed terminal), it rolls
-# back to core-net; that rollback ignores Ctrl-C and a closed terminal
-# (Ctrl-\ still stops it). rollback moves back the qubes that use
+# back to core-net. That rollback, and the rollback command, ignore Ctrl-C
+# and a closed terminal (bash ignores Ctrl-\ too: it ends only the command
+# running then; kill -KILL stops it). rollback moves back the qubes that use
 # core-net-u, and those an unfinished switch had moved; it leaves alone a
 # qube whose netvm was set to something else since.
 #
@@ -43,6 +54,38 @@
 # (30-lq-mirage-net-switched.policy, removed by rollback), rather than
 # starting core-net. The Tor qube is LQ_MIRAGE_NET_TOR (default core-tor),
 # for install and switch alike.
+#
+# try switches as switch does (it asks first), but leaves autostart alone:
+# after a restart of dom0, core-net autostarts as before, and the qubes the
+# trial moved still name core-net-u as their netvm (status and check say
+# so; rollback moves them back). But a qube that autostarts and reaches the
+# network through one of them (an AppVM on fw-net, say) starts core-net-u
+# at boot, which races core-net for the NIC: roll back after such a
+# restart before anything else. try starts a watcher (setsid, its output
+# in /var/lib/qubes/lq-mirage-net/watch.log) before the first client is
+# disconnected, and does not switch if the watcher does not start. The
+# watcher rolls back once the trial's time is up (counted from when the
+# clients are connected, in /proc/uptime seconds: dom0's clock is set
+# from a qube behind this network), or once core-net-u has stopped, unless
+# keep or rollback came first. If its rollback fails, it tries twice
+# more, LQ_MIRAGE_NET_RETRY (60) seconds apart, and tells dom0's desktop
+# how each attempt went. Then try runs test, and rolls back at once if a check
+# fails (LQ_MIRAGE_NET_ON_FAIL=stay: leave it up until the time is up).
+# During a trial, install is refused, and keep and extend refuse a switch
+# that did not finish.
+#
+# test reports: liteqube.NetStatus and the counters that should stay 0; the
+# unikernel's console since its boot; IOMMU (DMA) fault lines for the NIC
+# in xl dmesg that were not there when the trial started; and a probe: a disposable (lq-mirage-net-probe, from
+# LQ_MIRAGE_NET_PROBE, default qubes-prefs default_dispvm; none: no probe)
+# connected straight to core-net-u, so a Linux netfront, that resolves
+# LQ_MIRAGE_NET_PROBE_HOST (www.qubes-os.org), connects to its port 443 and,
+# with curl, fetches it over HTTPS (and LQ_MIRAGE_NET_PROBE_URL, for a
+# speed). LQ_MIRAGE_NET_KILL_TEST=1 then has the probe send UDP to its
+# gateway and kills it while it sends. Every rollback first saves that
+# evidence (NetStatus is gone once the qube stops) under
+# /var/lib/qubes/lq-mirage-net/reports (the last 10 are kept); report sends
+# a qube only what it has not sent it before.
 #
 # core-net-u is an HVM (PCI passthrough needs one): its stubdomain's QEMU
 # boots hvmboot's vmlinuz with the unikernel as the initramfs, both read
@@ -77,6 +120,27 @@ SWITCHED=${POLICY_DIR}/30-lq-mirage-net-switched.policy
 TOR=${LQ_MIRAGE_NET_TOR:-core-tor}
 # The network's name for --net-name, if install is to set it.
 NAME=${LQ_MIRAGE_NET_NAME:-}
+# The NIC, as qvm-pci names it, when switch or try is given none.
+DEV=${LQ_MIRAGE_NET_DEV:-}
+# A trial's length: N or Nm minutes, Ns seconds, Nh hours.
+TRIAL=${LQ_MIRAGE_NET_TRIAL:-15m}
+# After a failed test, try rolls back (rollback) or leaves it up (stay).
+ON_FAIL=${LQ_MIRAGE_NET_ON_FAIL:-rollback}
+# test's probe: a disposable of this template (dispvm: qubes-prefs
+# default_dispvm; none: no probe), named PROBE_VM while it runs.
+PROBE=${LQ_MIRAGE_NET_PROBE:-dispvm}
+PROBE_VM=${LQ_MIRAGE_NET_PROBE_VM:-lq-mirage-net-probe}
+PROBE_HOST=${LQ_MIRAGE_NET_PROBE_HOST:-www.qubes-os.org}
+PROBE_URL=${LQ_MIRAGE_NET_PROBE_URL:-}
+KILL_TEST=${LQ_MIRAGE_NET_KILL_TEST:-}
+# Seconds between the watcher's attempts at a rollback that failed (3 in all)
+RETRY_S=${LQ_MIRAGE_NET_RETRY:-60}
+LOGDIR=${LQ_MIRAGE_NET_LOGDIR:-/var/log/xen/console}
+TRIALF=${STATE}/trial
+REPORTS=${STATE}/reports
+REPORTS_KEEP=10
+# The script itself: try runs the watcher from a copy of it
+SELF=$(realpath -- "${BASH_SOURCE[0]}")
 SUPPORTED_IDS="8086:15f2 8086:15f3 8086:3100 8086:15f8 8086:15f7 8086:3101 8086:5502 8086:3102 8086:5503 8086:0d9f 8086:125b 8086:125c 8086:125d 8086:125e 8086:125f 8086:15fd"
 
 die() { echo "lq-mirage-net: $*" >&2; exit 1; }
@@ -86,7 +150,24 @@ run() { echo "+ $*" || true; "$@"; }
 printable() { tr -cd '[:print:]\n'; }
 # LC_ALL=C: in another locale [A-Za-z] can match letters such as é
 is_qube_name() { local LC_ALL=C; [[ "$1" =~ ^[A-Za-z][A-Za-z0-9_.-]{0,30}$ ]]; }
-for q in "${VM}" "${OLD}" "${TOR}"; do is_qube_name "${q}" || die "${q}: not a qube name"; done
+for q in "${VM}" "${OLD}" "${TOR}" "${PROBE_VM}"; do is_qube_name "${q}" || die "${q}: not a qube name"; done
+# A duration: N or Nm minutes, Ns seconds, Nh hours -> seconds; 1 if not one
+secs_of() {
+    local LC_ALL=C n
+    [[ "$1" =~ ^([0-9]{1,6})([smh]?)$ ]] || return 1
+    n=$((10#${BASH_REMATCH[1]}))
+    [ "${n}" -gt 0 ] || return 1
+    case "${BASH_REMATCH[2]}" in s) echo "${n}" ;; h) echo $((n * 3600)) ;; *) echo $((n * 60)) ;; esac
+}
+TRIAL_S=$(secs_of "${TRIAL}") || die "LQ_MIRAGE_NET_TRIAL=${TRIAL}: a duration such as 15m, 90s or 1h"
+[[ "${RETRY_S}" =~ ^[0-9]{1,5}$ ]] || die "LQ_MIRAGE_NET_RETRY=${RETRY_S}: seconds"
+case "${ON_FAIL}" in rollback|stay) ;; *) die "LQ_MIRAGE_NET_ON_FAIL=${ON_FAIL}: rollback or stay" ;; esac
+# They go into the probe's shell script, between single quotes
+is_host() { local LC_ALL=C; [[ "$1" =~ ^[A-Za-z0-9.-]{1,253}$ ]]; }
+is_url() { local LC_ALL=C re='^https?://[A-Za-z0-9._~:/?#@!$&()*+,;=%-]+$'; [[ "$1" =~ ${re} ]]; }
+is_host "${PROBE_HOST}" || die "LQ_MIRAGE_NET_PROBE_HOST: a host name"
+[ -z "${PROBE_URL}" ] || is_url "${PROBE_URL}" \
+    || die "LQ_MIRAGE_NET_PROBE_URL: an http(s) URL without quotes, spaces or brackets"
 # as the unikernel takes --net-name
 is_net_name() { local LC_ALL=C; [[ "$1" =~ ^[A-Za-z0-9_.-]{1,31}$ ]]; }
 # it may come from core-tor (see the top): shown flattened and cut short
@@ -262,6 +343,7 @@ cmd_check() {
     local f; for f in "${POLICY}" "${SWITCHED}"; do
         if [ -e "${f}" ]; then echo "== ${f}:"; grep -v '^#' "${f}" | sed 's/^/  /'; else echo "== ${f}: none"; fi
     done
+    trial_report
     warn_switched
 }
 
@@ -301,6 +383,8 @@ warn_switched() {
 
 cmd_install() {
     local src_vm=${1:?build qube} src_dir=${2:-/home/user/devel/qubes-mirage-net/hvmboot/kernel}
+    # it would replace the build under test, which keep would then make for good
+    [ ! -e "${TRIALF}" ] || die "a trial is under way: $0 keep or $0 rollback first"
     local tmp f want got; tmp=$(mktemp -d)
     # /tmp is dom0 memory: the copies go however install ends, and a qube
     # cannot send more than MAXFILE bytes a file.
@@ -320,7 +404,7 @@ cmd_install() {
     done
     head -c 4 "${tmp}/initramfs" | grep -q $'\x7fELF' || die "initramfs is not an ELF unikernel"
     grep -q 'HdrS' <(head -c 1024 "${tmp}/vmlinuz") || die "vmlinuz is not the hvmboot image"
-    run sudo mkdir -p "${KDIR}"
+    run sudo mkdir -p "${KDIR}" "${STATE}"
     run sudo install -m 0644 "${tmp}/vmlinuz" "${tmp}/initramfs" "${tmp}/modules.img" "${KDIR}/"
     rm -rf "${tmp}"; trap - EXIT
 
@@ -381,7 +465,8 @@ cmd_install() {
     has_net_name "${KOPTS}" \
         || echo "no --net-name: ${VM} sends ${TOR} no liteqube.TorSetAP, and Tor keeps its state as it is" \
                 "(LQ_MIRAGE_NET_NAME=the name in ${TOR}'s /rw/config/tor/ap sends it)"
-    echo "next: $0 switch"
+    echo "${src_vm}" | sudo tee "${STATE}/build-qube" > /dev/null || true
+    [ -n "${IN_TRY:-}" ] || echo "next: $0 try (a trial that rolls back by itself), or $0 switch"
 }
 
 # Until VM reports a link and an address (liteqube.NetStatus), at most WAIT
@@ -392,7 +477,7 @@ wait_healthy() {
         # --no-autostart: a qube that stopped must not come back up unnoticed
         # < /dev/null: under timeout, a read from the terminal would stop
         # the call (SIGTTIN), and a key pressed now would stall every poll
-        s=$(timeout 10 qvm-run --no-autostart --pass-io --no-gui --service "${VM}" liteqube.NetStatus 2>/dev/null < /dev/null \
+        s=$(timeout 10 qvm-run --no-autostart --pass-io --no-gui --service "${VM}" liteqube.NetStatus 2>/dev/null < /dev/null 9<&- \
             | printable || true)
         case "${s}" in
             FAILED:*) echo "${VM}: ${s}" >&2; return 1 ;;
@@ -418,19 +503,38 @@ switch_over() {
     for c in ${clients}; do run qvm-prefs --quiet --set "${c}" netvm "${VM}" || return 1; done
 }
 
-cmd_switch() {
-    qvm-check --quiet "${VM}" 2>/dev/null || die "${VM} does not exist; run install first"
+# switch, and try's switch: MODE switch moves autostart; MODE try leaves
+# it, starts the trial's watcher before the first client is disconnected,
+# then tests.
+cmd_switch() { switch_common switch "$@"; }
+
+# Refuses (dies) unless nothing stands in for OLD: no trial, VM halted
+# (with "absent-ok": or not created yet, as install will)
+switch_ready() {
+    if ! qvm-check --quiet "${VM}" 2>/dev/null; then
+        [ "${1:-}" = absent-ok ] || die "${VM} does not exist; run install first"
+    fi
+    if [ -e "${TRIALF}" ]; then
+        trial_this_boot || die "a trial was under way when dom0 restarted ($(trial_get token)): $0 rollback first"
+        die "a trial is under way: $0 keep, or $0 rollback (then try again)"
+    fi
     if qvm-check --quiet --running "${VM}" 2>/dev/null; then
         die "${VM} is running already (switched before?); $0 rollback goes back to ${OLD}"
     fi
-    local dev=${1:-} clients mine ok qid
+}
+
+switch_common() {
+    local mode=$1; shift
+    switch_ready
+    local dev=${1:-${DEV}} clients mine ok qid dvm
     mine=$(clients_of "${VM}")
     [ -z "${mine}" ] || die "these qubes use ${VM} already: $(echo ${mine}); $0 rollback first"
     [ ! -e "${STATE}/clients" ] \
         || die "an earlier switch did not finish (${STATE}/clients lists the qubes it moved): $0 rollback first"
     if [ -z "${dev}" ]; then
         dev=$(find_nic) || die "qvm-pci list failed"
-        [ "$(echo "${dev}" | wc -w)" = 1 ] || die "found NIC(s) '$(echo ${dev})': name one: $0 switch DEV (as qvm-pci list names it)"
+        [ "$(echo "${dev}" | wc -w)" = 1 ] \
+            || die "found NIC(s) '$(echo ${dev})': name one: $0 switch DEV, or LQ_MIRAGE_NET_DEV=DEV $0 try (as qvm-pci list names it)"
     fi
     check_dev "${dev}" || die "not switching"
     qid=$(qvm_id_of "${dev}")
@@ -446,9 +550,20 @@ About to:
   - disconnect ${OLD}'s clients: $(echo ${clients})
   - shut down ${OLD} (any other device it holds, such as WiFi, goes with it)
   - start ${VM} and wait up to ${WAIT}s for a link and an address
-  - connect those clients to it; autostart: ${VM} on, ${OLD} off
-  - if anything fails after the first disconnect: back to ${OLD}
 EOT
+    if [ "${mode}" = switch ]; then
+        echo "  - connect those clients to it; autostart: ${VM} on, ${OLD} off"
+    else
+        dvm=""; ! probe_dvm > /dev/null || dvm=${DVM}
+        cat <<EOT
+  - connect those clients to it; autostart unchanged (after a restart of dom0, ${OLD}
+    autostarts as before, and $0 rollback moves the clients back to it)
+  - test it: NetStatus, its console, xl dmesg$([ -z "${dvm}" ] || echo "; a disposable of ${dvm}, connected straight to it")
+  - roll back at once if a test fails (LQ_MIRAGE_NET_ON_FAIL=${ON_FAIL}), and in any case
+    after ${TRIAL} unless you run: $0 keep
+EOT
+    fi
+    echo "  - if anything fails after the first disconnect: back to ${OLD}"
     read -r -p "Proceed? [y/N] " ok
     [ "${ok}" = y ] || [ "${ok}" = Y ] || die "nothing done"
     if assigned_to "${VM}" "${dev}"; then
@@ -456,17 +571,24 @@ EOT
     else
         pci_assign "${VM}" "${dev}"
     fi
+    sudo mkdir -p "${STATE}"
+    # the watcher, before the first client is disconnected: no trial without it
+    [ "${mode}" = switch ] || trial_start "${dev}" \
+        || die "the trial's watcher did not start: nothing switched (${dev} stays assigned to ${VM} as well)"
     # for rollback, before the first client is disconnected; removed once
     # the switch is done, or rolled back
-    sudo mkdir -p "${STATE}"
     echo "${clients}" | sudo tee "${STATE}/clients" > /dev/null
     # interrupted (Ctrl-C while waiting, a closed terminal, or the pipe to a
     # "| tee" that died with it): back to OLD, as on a failure
     trap 'rollback_after "interrupted"' INT TERM HUP PIPE
     switch_over "${clients}" || rollback_after "switch failed (see: $0 logs)"
-    # cleared before set: stopped in between, neither autostarts, never both
-    run qvm-prefs --quiet --set "${OLD}" autostart False || rollback_after "autostart of ${OLD} not cleared"
-    run qvm-prefs --quiet --set "${VM}" autostart True || rollback_after "autostart of ${VM} not set"
+    if [ "${mode}" = switch ]; then
+        autostart_to_vm || rollback_after "${AUTOSTART_FAILED}"
+    else
+        # the trial's time starts now; from now on the watcher also rolls
+        # back if VM stops
+        trial_deadline "${TRIAL_S}" && trial_set switched 1 || rollback_after "the trial's end not set"
+    fi
     # switched_rule. Written while an interruption still rolls back, which
     # removes it.
     write_switched || echo "${SWITCHED} not written: ${TOR} would start ${OLD} at its boot" >&2
@@ -474,6 +596,78 @@ EOT
     sudo rm -f "${STATE}/clients"
     trap - INT TERM HUP PIPE
     echo "done: $(echo ${clients}) use ${VM}"
+    [ "${mode}" = try ] || return 0
+    if ! cmd_test; then
+        if [ "${ON_FAIL}" = stay ]; then
+            echo "a test failed; LQ_MIRAGE_NET_ON_FAIL=stay: ${VM} stays up until the trial ends" >&2
+        else
+            ROLLBACK_REASON=test-failed rollback_after "a test failed"
+        fi
+    fi
+    trial_report
+}
+
+# Autostart from OLD to VM, cleared before set: stopped in between,
+# neither autostarts, never both. 1 (AUTOSTART_FAILED says what) if either fails.
+AUTOSTART_FAILED=""
+autostart_to_vm() {
+    run qvm-prefs --quiet --set "${OLD}" autostart False || { AUTOSTART_FAILED="autostart of ${OLD} not cleared"; return 1; }
+    run qvm-prefs --quiet --set "${VM}" autostart True || { AUTOSTART_FAILED="autostart of ${VM} not set"; return 1; }
+}
+
+# A new trial's marker and watcher (try, before the first disconnect).
+# The trial's time is set again once the clients are connected.
+trial_start() {
+    local dev=$1 token sbdf p
+    token=$(cat /proc/sys/kernel/random/uuid) || return 1
+    sbdf=$(sbdf_of "${dev}")
+    # the NIC's DMA fault lines in xl dmesg now, for test to tell new ones
+    { [ -z "${sbdf}" ] || iommu_lines "${sbdf}"; } | sudo tee "${STATE}/faults-at-start" > /dev/null || return 1
+    printf '%s\n' "token=${token}" "boot_id=$(boot_id)" "started=$(date +%s)" "length=${TRIAL_S}" \
+        "deadline=$(($(uptime_s) + TRIAL_S))" "ends=$(($(date +%s) + TRIAL_S))" \
+        "dev=${dev}" "sbdf=${sbdf}" | trial_put || return 1
+    if ! p=$(start_watcher "${token}") || ! trial_set watcher "${p}"; then
+        sudo rm -f "${TRIALF}"; return 1
+    fi
+    echo "trial ${token}: watcher pid ${p} (${STATE}/watch.log)"
+}
+
+cmd_try() {
+    switch_ready absent-ok
+    if [ $# -gt 0 ]; then IN_TRY=1 cmd_install "$@"; fi
+    switch_common try
+}
+
+cmd_keep() {
+    [ -e "${TRIALF}" ] || die "no trial is under way (switch moves to ${VM} for good without one)"
+    trial_this_boot || die "dom0 restarted during the trial: $0 rollback, then try again"
+    [ ! -e "${STATE}/clients" ] || die "the trial's switch did not finish (${STATE}/clients): $0 rollback"
+    qvm-check --quiet --running "${VM}" 2>/dev/null || die "${VM} is not running: nothing to keep; $0 rollback"
+    if ! autostart_to_vm; then
+        run qvm-prefs --quiet --set "${OLD}" autostart True || true
+        die "${AUTOSTART_FAILED}: still a trial (back to ${OLD} at about $(hhmm "$(trial_get ends)"))"
+    fi
+    run sudo rm -f "${TRIALF}"
+    echo "kept: ${VM} stands in for ${OLD}, and autostarts in its place; the trial's watcher ends by itself"
+}
+
+cmd_extend() {
+    local s
+    [ -e "${TRIALF}" ] || die "no trial is under way"
+    if [ -n "${1:-}" ]; then
+        s=$(secs_of "$1") || die "extend DURATION: such as 30m, 90s or 1h"
+    else
+        s=$(trial_get length); [[ "${s}" =~ ^[0-9]+$ ]] || s=${TRIAL_S}
+    fi
+    trial_this_boot || die "dom0 restarted during the trial: $0 rollback"
+    [ ! -e "${STATE}/clients" ] || die "the trial's switch did not finish (${STATE}/clients): $0 rollback"
+    qvm-check --quiet --running "${VM}" 2>/dev/null || die "${VM} is not running: $0 rollback"
+    trial_deadline "${s}" || die "could not set the trial's end"
+    if ! watcher_alive; then
+        local p; p=$(start_watcher "$(trial_get token)") && trial_set watcher "${p}" || die "no watcher could be started"
+        echo "a new watcher: pid ${p}"
+    fi
+    trial_report
 }
 
 # From switch: back to OLD, whatever comes. A second Ctrl-C, or a terminal
@@ -486,7 +680,494 @@ rollback_after() {
     exit 1
 }
 
+# One command at a time changes things (a trial's watcher included): a
+# lock on STATE, held on fd 9 until the script ends. Commands it starts
+# that could outlive it get 9<&-.
+LOCKED=""
+lock() {
+    [ -z "${LOCKED}" ] || return 0
+    sudo mkdir -p "${STATE}"
+    exec 9< "${STATE}" || die "${STATE}: cannot open it to lock it"
+    if ! flock -n 9; then
+        echo "waiting for another lq-mirage-net command (a trial's watcher, say) to finish..." >&2
+        flock 9
+    fi
+    LOCKED=1
+}
+unlock() { exec 9<&-; LOCKED=""; }
+
+# Monotonic seconds (dom0's clock is set from a qube behind this network)
+uptime_s() { awk '{ print int($1) }' /proc/uptime; }
+boot_id() { cat /proc/sys/kernel/random/boot_id; }
+hhmm() { date -d "@$1" +%H:%M 2>/dev/null || echo "?"; }
+
+# The trial's marker, TRIALF: key=value lines. token names the trial (a
+# watcher acts only for its own), boot_id the dom0 boot it ran in,
+# deadline its end in uptime_s, ends the same in epoch seconds (shown only).
+trial_get() { sed -n "s/^$1=//p" "${TRIALF}" 2>/dev/null | head -n 1 || true; }
+# the marker from stdin, renamed into place: never half-written
+trial_put() {
+    local tmp r=0; tmp=$(mktemp)
+    cat > "${tmp}"
+    sudo install -m 0644 "${tmp}" "${TRIALF}.new" && sudo mv -f "${TRIALF}.new" "${TRIALF}" || r=1
+    rm -f "${tmp}"; return "${r}"
+}
+# KEY VALUE ...: those fields changed, the others kept
+trial_set() {
+    local cur; cur=$(cat "${TRIALF}") || return 1
+    while [ $# -ge 2 ]; do
+        cur=$(printf '%s\n' "${cur}" | grep -v "^$1=" || true)$'\n'"$1=$2"
+        shift 2
+    done
+    printf '%s\n' "${cur}" | sed '/^$/d' | trial_put
+}
+trial_this_boot() { [ -e "${TRIALF}" ] && [ "$(trial_get boot_id)" = "$(boot_id)" ]; }
+# The trial ends in SECONDS from now
+trial_deadline() { trial_set deadline $(($(uptime_s) + $1)) ends $(($(date +%s) + $1)); }
+
+watcher_alive() {
+    local p t; p=$(trial_get watcher); t=$(trial_get token)
+    [[ "${p}" =~ ^[0-9]+$ ]] && [ -n "${t}" ] || return 1
+    kill -0 "${p}" 2>/dev/null && tr '\0' ' ' 2>/dev/null < "/proc/${p}/cmdline" | grep -q -- " watch ${t} "
+}
+
+# Starts the watcher of trial TOKEN, from a copy of this script (the user
+# may copy a new one over it meanwhile), in a session of its own (no
+# Ctrl-C, no hangup from this terminal). Prints its pid once it runs.
+start_watcher() {
+    local token=$1 log=${STATE}/watch.log i p
+    run sudo install -m 0755 "${SELF}" "${STATE}/lq-mirage-net.sh" >&2 || return 1
+    [ ! -e "${log}" ] || sudo mv -f "${log}" "${log}.1" || return 1
+    sudo install -m 0644 -o "$(id -un)" /dev/null "${log}" || return 1
+    setsid bash "${STATE}/lq-mirage-net.sh" watch "${token}" >> "${log}" 2>&1 < /dev/null 9<&- &
+    for i in $(seq 100); do
+        p=$(sed -n "s/^.* watching trial ${token} (pid \([0-9]*\))\$/\1/p" "${log}" | tail -n 1)
+        if [ -n "${p}" ] && kill -0 "${p}" 2>/dev/null; then echo "${p}"; return 0; fi
+        command -p sleep 0.1
+    done
+    return 1
+}
+
+# The trial's watcher (try starts it). Rolls back once the trial's time is
+# up, or once VM has stopped (seen twice, 5 s apart, after the switch),
+# if the trial is still the same one.
+cmd_watch() {
+    local token=${1:-} dl why gone=0
+    [[ "${token}" =~ ^[0-9a-f-]{36}$ ]] || die "watch: not a trial token"
+    echo "$(date '+%F %T') watching trial ${token} (pid $$)"
+    while :; do
+        if [ "$(trial_get token)" != "${token}" ]; then
+            echo "$(date '+%F %T') trial ${token} is over (kept or rolled back)"; return 0
+        fi
+        why=""
+        dl=$(trial_get deadline); [[ "${dl}" =~ ^[0-9]+$ ]] || dl=0
+        if [ "$(uptime_s)" -ge "${dl}" ]; then
+            why=expired
+        elif [ "$(trial_get switched)" = 1 ] && ! qvm-check --quiet --running "${VM}" 2>/dev/null; then
+            gone=$((gone + 1)); [ "${gone}" -lt 2 ] || why=stopped
+        else
+            gone=0
+        fi
+        if [ -n "${why}" ]; then
+            lock   # waits for a command under way (try, keep, extend, test, rollback)
+            dl=$(trial_get deadline); [[ "${dl}" =~ ^[0-9]+$ ]] || dl=0
+            if [ "$(trial_get token)" = "${token}" ] \
+                && { [ "$(uptime_s)" -ge "${dl}" ] \
+                     || { [ "${why}" = stopped ] && ! qvm-check --quiet --running "${VM}" 2>/dev/null; }; }; then
+                watch_rollback "${token}" "${why}"
+                return 0
+            fi
+            unlock
+            gone=0
+            continue
+        fi
+        dl=$((dl - $(uptime_s)))
+        [ "${dl}" -le 5 ] || dl=5
+        [ "${dl}" -ge 1 ] || dl=1
+        command -p sleep "${dl}"
+    done
+}
+
+# On dom0's desktop, if this session has one
+desktop() { timeout 10 notify-send "lq-mirage-net" "$1" > /dev/null 2>&1 < /dev/null 9<&- || true; }
+
+# The watcher's rollback (it holds the lock): up to 3 attempts, RETRY_S
+# apart, each in a subshell (a die in it ends only that attempt), each
+# told to the desktop as it went.
+watch_rollback() {
+    local token=$1 why=$2 what rc n=1
+    trap '' INT TERM HUP PIPE
+    set +e
+    case "${why}" in
+        stopped) what="ended: ${VM} stopped" ;;
+        *) what="was not kept in time" ;;
+    esac
+    while :; do
+        echo "$(date '+%F %T') trial ${token} ${what}: rolling back to ${OLD} (attempt ${n} of 3)"
+        ( ROLLBACK_REASON=${why} cmd_rollback )
+        rc=$?
+        echo "$(date '+%F %T') rollback ended (${rc})"
+        if [ "${rc}" = 0 ]; then
+            desktop "The trial of ${VM} ${what}: back on ${OLD} (${STATE}/watch.log)"
+            return 0
+        fi
+        desktop "The trial of ${VM} ${what}, and the rollback FAILED (attempt ${n} of 3): qubes may have no network. ${STATE}/watch.log says why; then run: ${STATE}/lq-mirage-net.sh rollback"
+        [ "${n}" -lt 3 ] || return 1
+        n=$((n + 1))
+        unlock
+        command -p sleep "${RETRY_S}"
+        lock
+        if [ "$(trial_get token)" != "${token}" ]; then
+            echo "$(date '+%F %T') trial ${token} ended meanwhile (kept or rolled back)"; return 0
+        fi
+    done
+}
+
+# The lines of the unikernel's console log since its last boot
+since_boot() { awk '/Solo5: Bindings version/ { n = 0 } { b[n++] = $0 } END { for (i = 0; i < n; i++) print b[i] }'; }
+
+# xl dmesg lines that report a DMA (IOMMU) fault for the device SBDF:
+# VT-d "DMAR:[DMA Read] Request device [SBDF] fault addr ...", AMD-Vi
+# "IO_PAGE_FAULT: SBDF ..." (not iommu=debug's map and unmap lines)
+iommu_lines() { sudo xl dmesg 2>/dev/null | printable | grep -a -i -F -- "$1" | grep -a -i 'fault' || true; }
+# Those lines on stdin that are not among the lines of file $1 (each line
+# of $1 matches one line once): new since $1 was saved, even if Xen's
+# console ring has dropped some of the old ones since. A new fault the
+# same as one already there when $1 was saved is missed.
+lines_not_in() { awk 'FILENAME == ARGV[1] { b[$0]++; next } { if (b[$0] > 0) b[$0]--; else print }' "$1" -; }
+
+# Saves what shows how VM did, before a rollback stops it: NetStatus (gone
+# once it stops), its console since its boot, the stubdomain's log, xl
+# dmesg. In REPORTS/DATE-WHY-PID; the last REPORTS_KEEP are kept. Each
+# step may fail (a log not there yet) without ending it.
+collect() {
+    local why=$1 d old
+    d=${REPORTS}/$(date +%Y%m%d-%H%M%S)-${why}-$$
+    sudo install -d -m 0755 -o "$(id -un)" "${REPORTS}" "${d}" || return 1
+    {
+        echo "lq-mirage-net.sh evidence (${why}), $(date '+%F %T %z')"
+        echo "${VM}: running=$(qvm-check --quiet --running "${VM}" 2>/dev/null && echo yes || echo no)" \
+             "kernel=$(qvm-prefs "${VM}" kernel 2>/dev/null) kernelopts=$(qvm-prefs "${VM}" kernelopts 2>/dev/null)"
+        echo "== ${KDIR}"; (cd "${KDIR}" 2>/dev/null && sha256sum vmlinuz initramfs modules.img)
+        echo "== trial"; cat "${TRIALF}" 2>/dev/null || echo none
+        echo "== qubes using ${VM}: $(clients_of "${VM}" | tr '\n' ' ')"
+    } > "${d}/info.txt" 2>&1
+    if qvm-check --quiet --running "${VM}" 2>/dev/null; then
+        timeout 10 qvm-run --no-autostart --pass-io --no-gui --service "${VM}" liteqube.NetStatus < /dev/null 2>&1 9<&- \
+            | printable | head -c 8192 > "${d}/netstatus.txt" || true
+    fi
+    sudo tail -n 20000 "${LOGDIR}/guest-${VM}.log" 2>/dev/null | since_boot | printable > "${d}/console.log" || true
+    sudo tail -n 500 "${LOGDIR}/guest-${VM}-dm.log" 2>/dev/null | printable > "${d}/dm.log" || true
+    sudo xl dmesg 2>/dev/null | tail -n 2000 | printable > "${d}/xl-dmesg.txt" || true
+    for old in $(ls -1d "${REPORTS}"/*/ 2>/dev/null | head -n -"${REPORTS_KEEP}" || true); do sudo rm -rf -- "${old}" || true; done
+    echo "evidence saved in ${d}"
+}
+
+# Sends the saved evidence it has not sent to QUBE before (QUBE's
+# qfile-unpacker refuses a file that exists, and stops there)
+cmd_report() {
+    local q=${1:-} d new="" sent
+    [ -n "${q}" ] || q=$(cat "${STATE}/build-qube" 2>/dev/null || true)
+    [ -n "${q}" ] || die "report QUBE: the qube to send ${REPORTS} to"
+    is_qube_name "${q}" || die "${q}: not a qube name"
+    sent=${STATE}/reports-sent-${q}
+    ! qvm-check --quiet --running "${VM}" 2>/dev/null || collect report || true
+    for d in $(ls -1d "${REPORTS}"/*/ 2>/dev/null | sed 's:/$::' || true); do
+        grep -qxF -- "${d##*/}" "${sent}" 2>/dev/null || new="${new} ${d}"
+    done
+    if [ -z "${new}" ]; then echo "nothing new to send to ${q} (${sent} lists what was)"; return 0; fi
+    # shellcheck disable=SC2086 # one word per directory (no spaces in them)
+    run qvm-copy-to-vm "${q}" ${new}
+    for d in ${new}; do echo "${d##*/}"; done | sudo tee -a "${sent}" > /dev/null
+    echo "sent to ${q}: ~/QubesIncoming/dom0/ ($(echo ${new} | wc -w) director(ies))"
+}
+
+# test: one line per check, PASS WARN FAIL or SKIP, and INFO lines
+T_PASS=0 T_WARN=0 T_FAIL=0 T_SKIP=0
+t_line() {
+    local k=$1; shift
+    echo "${k} $*" || true
+    case "${k}" in
+        PASS) T_PASS=$((T_PASS + 1)) ;; WARN) T_WARN=$((T_WARN + 1)) ;;
+        FAIL) T_FAIL=$((T_FAIL + 1)) ;; SKIP) T_SKIP=$((T_SKIP + 1)) ;;
+    esac
+}
+
+# The probe's disposable template, in DVM; says why not (SKIP) and returns
+# 1 if none
+DVM=""
+probe_dvm() {
+    local d=${PROBE}
+    DVM=""
+    case "${d}" in
+        none) t_line SKIP "probe: LQ_MIRAGE_NET_PROBE=none"; return 1 ;;
+        dispvm) d=$(qubes-prefs default_dispvm 2>/dev/null || true) ;;
+    esac
+    if [ -z "${d}" ] || [ "${d}" = None ] || [ "${d}" = "-" ]; then
+        t_line SKIP "probe: no default disposable template (qubes-prefs default_dispvm); LQ_MIRAGE_NET_PROBE=NAME names one"
+        return 1
+    fi
+    is_qube_name "${d}" || { t_line SKIP "probe: ${d}: not a qube name"; return 1; }
+    # a Whonix workstation reaches nothing without its gateway
+    if qvm-tags "${d}" list 2>/dev/null | grep -qx anon-vm \
+        || [[ "$(qvm-prefs "${d}" template 2>/dev/null || true)" == *whonix* ]]; then
+        t_line SKIP "probe: ${d} is a Whonix workstation; LQ_MIRAGE_NET_PROBE=NAME of another disposable template"
+        return 1
+    fi
+    if [ "$(qvm-prefs "${d}" template_for_dispvms 2>/dev/null || true)" != True ]; then
+        t_line SKIP "probe: ${d} is not a disposable template (template_for_dispvms)"
+        return 1
+    fi
+    DVM=${d}
+}
+
+# The probe qube is this script's: it set the feature lq-mirage-net-probe,
+# or (stopped before it could) a disposable of that name that goes when
+# it stops, as qvm-create made it
+probe_ours() {
+    [ "$(qvm-features "${PROBE_VM}" lq-mirage-net-probe 2>/dev/null || true)" = 1 ] && return 0
+    [ "$(qvm-prefs "${PROBE_VM}" klass 2>/dev/null || true)" = DispVM ] \
+        && [ "$(qvm-prefs "${PROBE_VM}" auto_cleanup 2>/dev/null || true)" = True ]
+}
+
+# The probe qube goes, if it is this script's
+probe_cleanup() {
+    qvm-check --quiet "${PROBE_VM}" 2>/dev/null || return 0
+    if ! probe_ours; then
+        echo "${PROBE_VM} exists but is not this script's probe: left as it is" >&2
+        return 0
+    fi
+    run qvm-kill "${PROBE_VM}" > /dev/null 2>&1 || true
+    if qvm-check --quiet "${PROBE_VM}" 2>/dev/null; then run qvm-remove --force "${PROBE_VM}" > /dev/null 2>&1 || true; fi
+    # Qubes removes an auto_cleanup disposable once it has stopped
+    local i
+    for i in $(seq 20); do qvm-check --quiet "${PROBE_VM}" 2>/dev/null || return 0; sleep 0.5; done
+    echo "${PROBE_VM} is still there" >&2
+}
+
+# The script the probe runs (bash -s, as its default user)
+probe_script() {
+    cat <<EOS
+h='${PROBE_HOST}'; url='${PROBE_URL}'; a=; ok=; i=0
+while [ \$i -lt 12 ]; do
+    a=\$(getent ahostsv4 "\$h" 2>/dev/null | awk 'NR == 1 { print \$1 }')
+    if [ -n "\$a" ] && timeout 10 bash -c "exec 3<>/dev/tcp/\$a/443" 2>/dev/null; then ok=1; break; fi
+    i=\$((i + 1)); sleep 5
+done
+echo "dns \${a:-none}"
+if [ -n "\$ok" ]; then echo "tcp ok after \$i retries"; else echo "tcp failed"; fi
+if command -v curl > /dev/null 2>&1; then
+    echo "https \$(curl -sS -m 30 -o /dev/null -w '%{http_code} %{time_total}s' "https://\$h/" 2>&1 | tail -n 1)"
+    [ -z "\$url" ] || echo "download \$(curl -sS -m 300 -o /dev/null -w '%{size_download} bytes at %{speed_download} B/s' "\$url" 2>&1 | tail -n 1)"
+else
+    echo "https: no curl in this qube"
+fi
+EOS
+}
+
+# Runs the script that function $3 prints in the probe qube, for up to $1
+# seconds; PROBE_OUT is its output (at most $2 bytes). In the background
+# and waited for, so a Ctrl-C or hangup runs the caller's trap at once: the
+# terminal's signals do not reach qvm-run, which timeout puts in a process
+# group of its own (and bash runs a trap only once a command in the
+# foreground has ended). The trap kills the probe, which ends qvm-run.
+PROBE_TMP=""
+probe_run() {
+    PROBE_OUT=""
+    PROBE_TMP=$(mktemp) || return 0
+    "$3" | timeout "$1" qvm-run --pass-io --no-gui "${PROBE_VM}" 'bash -s' 2>/dev/null 9<&- \
+        | printable | head -c "$2" > "${PROBE_TMP}" &
+    wait $! || true
+    PROBE_OUT=$(cat "${PROBE_TMP}")
+    rm -f "${PROBE_TMP}"; PROBE_TMP=""
+}
+
+# UDP to its gateway (VM), until it is killed
+flood_script() {
+    cat <<'EOS'
+g=$(qubesdb-read /qubes-gateway 2>/dev/null)
+[ -n "$g" ] || { echo "no gateway"; exit 1; }
+nohup bash -c 'exec 3>/dev/udp/'"$g"'/9; while :; do printf "%1400s" "" >&3 2>/dev/null; done' > /dev/null 2>&1 &
+echo "flood to $g"
+EOS
+}
+
+test_status() {
+    local s=$1 k v
+    case "${s}" in
+        "") t_line FAIL "status: no answer from liteqube.NetStatus (no qrexec agent? $0 logs)"; return ;;
+        FAILED:*) t_line FAIL "status: ${s}"; return ;;
+        *link=down*|*"uplink=[none]"*) t_line FAIL "status: no link or no address: ${s%% mac=*}"; return ;;
+        link=*) t_line PASS "status: ${s%% mac=*}" ;;
+        *) t_line FAIL "status: not understood: ${s:0:200}"; return ;;
+    esac
+    # counters that stay 0 when all is well
+    for k in rx_errors bad_checksum unparseable uplink_write_errors tx_hold_timeouts client_tx_null client_tx_unreadable async_errors; do
+        v=$(sed -n "s/.* ${k}=\([0-9]*\).*/\1/p" <<< "${s}")
+        [ -z "${v}" ] || [ "${v}" = 0 ] || t_line WARN "counter ${k}=${v} (README: NetStatus fields)"
+    done
+    v=$(sed -n 's/.* mem_free=\([0-9]*\)%.*/\1/p' <<< "${s}")
+    [ -z "${v}" ] || [ "${v}" -ge 10 ] || t_line WARN "counter mem_free=${v}%: little memory left"
+}
+
+test_console() {
+    local log=${LOGDIR}/guest-${VM}.log body errs n
+    body=$(sudo tail -n 20000 "${log}" 2>/dev/null | since_boot | printable || true)
+    if [ -z "${body}" ]; then t_line SKIP "console: ${log} empty or unreadable"; return; fi
+    errs=$(grep -a -E '\[ERROR\]|Solo5: (ABORT|solo5_abort|trap|Trap|unhandled event)|^Fatal error|Assertion' <<< "${body}" || true)
+    if [ -n "${errs}" ]; then
+        t_line FAIL "console: $(wc -l <<< "${errs}") error line(s) since ${VM} booted; the first:"
+        head -n 5 <<< "${errs}" | cut -c 1-200 | sed 's/^/    /'
+    else
+        t_line PASS "console: no error line since ${VM} booted ($(wc -l <<< "${body}") lines)"
+    fi
+    n=$(grep -a -c '\[WARNING\]' <<< "${body}" || true)
+    if [ "${n:-0}" != 0 ]; then
+        t_line WARN "console: ${n} warning line(s); the most frequent:"
+        grep -a '\[WARNING\]' <<< "${body}" | sed 's/^[^ ]* //' | cut -c 1-160 | sort | uniq -c | sort -rn | head -n 3 | sed 's/^/    /'
+    fi
+}
+
+test_iommu() {
+    local sbdf="" lines n dev
+    if trial_this_boot; then sbdf=$(trial_get sbdf); fi
+    if [ -z "${sbdf}" ]; then
+        dev=$(find_nic 2>/dev/null || true)
+        [ "$(echo "${dev}" | wc -w)" != 1 ] || sbdf=$(sbdf_of "${dev}")
+    fi
+    if [ -z "${sbdf}" ]; then t_line SKIP "iommu: which NIC? (LQ_MIRAGE_NET_DEV)"; return; fi
+    if trial_this_boot && [ "$(trial_get sbdf)" = "${sbdf}" ] && [ -e "${STATE}/faults-at-start" ]; then
+        lines=$(iommu_lines "${sbdf}" | lines_not_in "${STATE}/faults-at-start")
+        n=$(grep -c . <<< "${lines}" || true)
+        if [ "${n}" != 0 ]; then
+            t_line FAIL "iommu: ${n} DMA fault line(s) for ${sbdf} in xl dmesg since the trial started; the last:"
+            tail -n 3 <<< "${lines}" | cut -c 1-200 | sed 's/^/    /'
+        else
+            t_line PASS "iommu: no new DMA fault line for ${sbdf} in xl dmesg since the trial started"
+        fi
+        return
+    fi
+    lines=$(iommu_lines "${sbdf}")
+    n=$(grep -c . <<< "${lines}" || true)
+    if [ "${n}" != 0 ]; then
+        t_line WARN "iommu: ${n} DMA fault line(s) for ${sbdf} in xl dmesg (since dom0 booted, not only this run); the last:"
+        tail -n 3 <<< "${lines}" | cut -c 1-200 | sed 's/^/    /'
+    else
+        t_line PASS "iommu: no DMA fault line for ${sbdf} in xl dmesg"
+    fi
+}
+
+# NetStatus now, or "" (no autostart; a key pressed must not stall it)
+netstatus() { timeout 10 qvm-run --no-autostart --pass-io --no-gui --service "${VM}" liteqube.NetStatus 2>/dev/null < /dev/null 9<&- | printable | head -c 4096 || true; }
+
+test_probe() {
+    local dvm out dns tcp https dl t=300
+    probe_dvm || return 0
+    dvm=${DVM}
+    probe_cleanup
+    if qvm-check --quiet "${PROBE_VM}" 2>/dev/null; then t_line FAIL "probe: ${PROBE_VM} exists already, not as this script's"; return; fi
+    # Qubes starts a client's netvm: never VM, if it has stopped
+    if ! qvm-check --quiet --running "${VM}" 2>/dev/null; then t_line FAIL "probe: ${VM} is not running"; return; fi
+    trap 'probe_cleanup; rm -f "${PROBE_TMP}"; exit 130' INT TERM HUP
+    if ! run qvm-create --class DispVM --template "${dvm}" --label red \
+            --property netvm="${VM}" --property auto_cleanup=True "${PROBE_VM}"; then
+        t_line FAIL "probe: could not create ${PROBE_VM} from ${dvm}"; probe_cleanup; trap - INT TERM HUP; return
+    fi
+    qvm-features "${PROBE_VM}" lq-mirage-net-probe 1 || true
+    [ -z "${PROBE_URL}" ] || t=630
+    echo "probe: ${PROBE_VM} (from ${dvm}) starts; up to $((t / 60)) minutes"
+    probe_run "${t}" 4096 probe_script; out=${PROBE_OUT}
+    dns=$(sed -n 's/^dns //p' <<< "${out}" | head -n 1)
+    tcp=$(sed -n 's/^tcp //p' <<< "${out}" | head -n 1)
+    https=$(sed -n 's/^https //p' <<< "${out}" | head -n 1)
+    dl=$(sed -n 's/^download //p' <<< "${out}" | head -n 1)
+    if [ -z "${out}" ]; then
+        t_line FAIL "probe: no answer from ${PROBE_VM} (did it start? qrexec?)"
+    elif [[ "${tcp}" == ok* ]]; then
+        t_line PASS "probe: ${PROBE_HOST} resolved (${dns}) and its port 443 reached (${tcp}) by a Linux client of ${VM}"
+    else
+        t_line FAIL "probe: ${PROBE_HOST}: dns ${dns:-?}, tcp ${tcp:-?} (a Linux client of ${VM})"
+    fi
+    case "${https}" in
+        [23][0-9][0-9]" "*) t_line PASS "probe: HTTPS GET https://${PROBE_HOST}/: ${https}" ;;
+        "") t_line SKIP "probe: no HTTPS answer line" ;;
+        *curl*) t_line SKIP "probe: ${https}" ;;
+        *) t_line FAIL "probe: HTTPS GET https://${PROBE_HOST}/: ${https:0:200} (TCP connects but data does not pass: MTU, checksums, offload?)" ;;
+    esac
+    if [ -n "${dl}" ]; then echo "INFO probe: ${PROBE_URL}: ${dl}"
+    elif [ -n "${PROBE_URL}" ]; then t_line WARN "probe: no result for ${PROBE_URL} (cut by the ${t} s limit?)"; fi
+    [ -z "${KILL_TEST}" ] || test_kill
+    probe_cleanup
+    trap - INT TERM HUP
+}
+
+# The probe killed while it sends: does VM go on?
+test_kill() {
+    local out s
+    qvm-check --quiet --running "${PROBE_VM}" 2>/dev/null || { t_line SKIP "kill: ${PROBE_VM} is not running"; return; }
+    probe_run 30 512 flood_script; out=${PROBE_OUT}
+    case "${out}" in "flood to "*) ;; *) t_line SKIP "kill: the probe did not start sending (${out:0:100})"; return ;; esac
+    sleep 3
+    run qvm-kill "${PROBE_VM}" > /dev/null 2>&1 || { t_line SKIP "kill: qvm-kill ${PROBE_VM} failed"; return; }
+    sleep 5
+    s=$(netstatus)
+    if qvm-check --quiet --running "${VM}" 2>/dev/null && [[ "${s}" == link=* ]]; then
+        t_line PASS "kill: ${VM} answers after a client was killed while sending (${out})"
+        echo "INFO kill: $(grep -o -E '(client_tx_null|client_tx_unreadable|client_busy_drops|async_errors)=[0-9]+' <<< "${s}" | tr '\n' ' ')"
+    else
+        t_line FAIL "kill: after a client was killed while sending, ${VM}: ${s:0:200}"
+    fi
+}
+
+cmd_test() {
+    set +e
+    T_PASS=0 T_WARN=0 T_FAIL=0 T_SKIP=0
+    echo "== test ${VM} (EXPERIMENTAL)"
+    if qvm-check --quiet --running "${VM}" 2>/dev/null; then
+        t_line PASS "running: ${VM}"
+        test_status "$(netstatus)"
+        test_console
+        test_iommu
+        echo "INFO qubes using ${VM}: $(clients_of "${VM}" | tr '\n' ' ')"
+        test_probe
+    else
+        t_line FAIL "running: ${VM} is not running"
+        test_console
+    fi
+    echo "not tested here: a link flap (unplug the cable 10 s, then link_flaps), a large download" \
+         "(LQ_MIRAGE_NET_PROBE_URL), a client killed while sending (LQ_MIRAGE_NET_KILL_TEST=1)," \
+         "clients other than the probe (fw-net, say, a mirage one), Windows clients, suspend"
+    echo "test: ${T_PASS} pass, ${T_WARN} warn, ${T_FAIL} fail, ${T_SKIP} skip"
+    [ "${T_FAIL}" = 0 ]
+}
+
+# The trial's state, for status and check
+trial_report() {
+    if [ ! -e "${TRIALF}" ]; then
+        [ ! -s "${STATE}/watch.log" ] || echo "last trial's watcher: $(tail -n 1 "${STATE}/watch.log" | printable)"
+        return 0
+    fi
+    if ! trial_this_boot; then
+        echo "warning: a trial of ${VM} was under way when dom0 last restarted; the qubes it moved" \
+             "may still name ${VM} as their netvm: $0 rollback" >&2
+        ! qvm-check --quiet --running "${VM}" 2>/dev/null \
+            || echo "warning: ${VM} is running (started as some qube's netvm), with no watcher and no time limit" >&2
+        return 0
+    fi
+    [ ! -e "${STATE}/clients" ] \
+        || echo "warning: a switch is under way, or did not finish: qubes in ${STATE}/clients may have no netvm;" \
+                "if no switch is running, $0 rollback" >&2
+    local left; left=$(( $(trial_get deadline) - $(uptime_s) ))
+    [ "${left}" -ge 0 ] || left=0
+    echo "trial since $(hhmm "$(trial_get started)"): back to ${OLD} at about $(hhmm "$(trial_get ends)")" \
+         "(in about $(((left + 59) / 60)) min) unless: $0 keep   ($0 extend 30m: more time)"
+    watcher_alive \
+        || echo "warning: the trial's watcher (pid $(trial_get watcher)) is not running: nothing rolls back by itself;" \
+                "$0 extend starts another, $0 keep or $0 rollback ends the trial" >&2
+}
+
 cmd_status() {
+    trial_report
     warn_switched
     if ! qvm-check --quiet --running "${VM}" 2>/dev/null; then echo "${VM} is not running"; return 0; fi
     qvm-run --no-autostart --pass-io --no-gui --service "${VM}" liteqube.NetStatus < /dev/null | printable; echo
@@ -505,6 +1186,12 @@ cmd_rollback() {
     local clients c n failed="" auto_failed=""
     # first: from now on TOR's liteqube.WifiRequestAP goes to OLD again
     [ ! -e "${SWITCHED}" ] || run sudo rm -f "${SWITCHED}" || echo "could not remove ${SWITCHED}" >&2
+    # test's disposable goes (it is not moved to OLD)
+    probe_cleanup || true
+    # what shows how VM did, before it stops
+    if qvm-check --quiet --running "${VM}" 2>/dev/null || [ -e "${TRIALF}" ]; then
+        collect "${ROLLBACK_REASON:-rollback}" || echo "evidence not saved" >&2
+    fi
     # any qube using VM now, and those an unfinished switch or rollback
     # moved (it left their list) unless their netvm was set to something
     # else since
@@ -541,16 +1228,28 @@ cmd_rollback() {
         echo "${OLD} would not autostart: run $0 rollback again, or qvm-prefs ${OLD} autostart True" >&2
         return 1
     fi
-    sudo rm -f "${STATE}/clients"
+    # a trial ends here (its watcher sees the marker gone); on a failure
+    # above it stays, and status says so
+    sudo rm -f "${STATE}/clients" "${TRIALF}"
     echo "back on ${OLD}; ${VM} keeps its NIC assignment (it can only start while ${OLD} is down)"
 }
 
+# "exit" on the line of "esac": bash has read it before the command runs,
+# so a new copy of this file put in place meanwhile is never read
 case "${1:-}" in
     check)    cmd_check ;;
-    install)  shift; cmd_install "$@" ;;
-    switch)   shift; cmd_switch "$@" ;;
+    install)  shift; lock; cmd_install "$@" ;;
+    switch)   shift; lock; cmd_switch "$@" ;;
+    try)      shift; lock; cmd_try "$@" ;;
+    keep)     lock; cmd_keep ;;
+    extend)   shift; lock; cmd_extend "$@" ;;
+    test)     lock; cmd_test ;;
     status)   cmd_status ;;
     logs)     cmd_logs ;;
-    rollback) cmd_rollback ;;
+    collect)  lock; collect manual || die "could not save in ${REPORTS}" ;;
+    report)   shift; lock; cmd_report "$@" ;;
+    # as when switch rolls back: no Ctrl-C, hangup or broken pipe stops it
+    rollback) lock; trap '' INT TERM HUP PIPE; set +e; cmd_rollback ;;
+    watch)    shift; cmd_watch "$@" ;;   # started by try
     *) awk 'NR > 1 && /^set -euo pipefail/ {exit} NR > 1' "$0"; exit 2 ;;
-esac
+esac; exit $?

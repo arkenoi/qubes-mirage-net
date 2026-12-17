@@ -19,7 +19,7 @@ separate AI reviewers, not by an outside auditor (see
 | `netcore/` | the router: client links ↔ uplink, NAT, Qubes firewall rules, checksum checks, DNS for the virtual resolvers; connection notifications | from qubes-mirage-firewall 0.9.5 (BSD-2), except `uplink.ml` and `notify.ml` (new) and `verify.ml` (new, one function adapted from mirage-nat, ISC) |
 | `unikernel/` | the Xen unikernel: QubesDB, qrexec, netback clients, igc uplink | glue from qubes-mirage-firewall 0.9.5 (BSD-2); `qrexec_agent.ml` is mirage-qubes 2.0.0's qrexec agent (BSD-2), its calls fixed |
 | `hvmboot/` | boot shim: lets an HVM qube boot the solo5-xen image | new |
-| `liteqube/lq-mirage-net.sh` | dom0: install, switch, status, logs, rollback | new |
+| `liteqube/lq-mirage-net.sh` | dom0: install, switch, status, logs, rollback; a trial that rolls back by itself (try, keep, extend), test, evidence for the build qube | new |
 | `test-virtio/`, `scripts/` | QEMU test harness (solo5 virtio target, QEMU's emulated 82576 "igb") | new, except router mode's client link in `test-virtio/unikernel.ml` (from `unikernel/clients.ml`, BSD-2) |
 | `docs/audit-2026-12-14/` | the code reviews' notes | |
 
@@ -163,6 +163,98 @@ chmod +x lq-mirage-net.sh
 ./lq-mirage-net.sh rollback         # back to core-net
 ```
 
+### A trial: test a build, and come back by itself
+
+`try` is `switch` with a way back that does not depend on you, followed
+by a test. Use it for each new build:
+
+```sh
+# dom0
+./lq-mirage-net.sh try BUILDQUBE    # install from BUILDQUBE, ask, switch, test;
+                                    # back to core-net in 15 min (LQ_MIRAGE_NET_TRIAL)
+./lq-mirage-net.sh status           # the trial's end, then NetStatus
+./lq-mirage-net.sh test             # the checks again
+./lq-mirage-net.sh extend 30m       # more time (no DURATION: the trial's own length again)
+./lq-mirage-net.sh keep             # or: rollback. keep makes the switch for good
+./lq-mirage-net.sh report           # the evidence not sent yet -> BUILDQUBE:~/QubesIncoming/dom0/
+```
+
+How it differs from `switch`:
+
+- **Autostart stays on core-net.** After a restart of dom0, a hang
+  included, core-net autostarts as before. The qubes the trial moved
+  still name core-net-u as their netvm, until `rollback` moves them back.
+  `status` and `check` say so (the trial's marker holds the boot it ran
+  in), and `try` and `keep` refuse until then. One exception: Qubes starts
+  a qube's netvm with it, so a qube that autostarts and reaches the
+  network through a moved one (an AppVM on fw-net, say; liteqube's own
+  autostart qubes have no netvm) starts core-net-u at boot, and core-net-u
+  and core-net then race for the NIC. If core-net-u wins, the build under
+  test carries the network with no watcher and no time limit (`status`
+  says so). After a restart mid-trial, run `rollback` first.
+- **A watcher rolls back when the time is up, or when core-net-u
+  stops** (seen stopped twice, 5 s apart). It is started before the
+  first client is disconnected, and `try` does not switch if it does not
+  start. It runs in a session of its own, from a copy of the script in
+  `/var/lib/qubes/lq-mirage-net/`, logging to `watch.log` there, so
+  Ctrl-C, a closed terminal or a new copy of the script do not stop it.
+  It counts `/proc/uptime` seconds, because dom0's clock is set from
+  core-tor, which is behind this network. It acts only for its own trial
+  (a token), and waits for any command under way (`test` included: its
+  probe would start a halted core-net-u). It says on dom0's desktop
+  (`notify-send`) and in `status` how its rollback went; if the rollback
+  fails, it tries twice more, `LQ_MIRAGE_NET_RETRY` (60) seconds apart.
+  `keep` and `rollback` end the trial, and the watcher ends by itself.
+  During a trial `install` is refused (`keep` would then make an untested
+  build the one that autostarts), and `keep` and `extend` refuse a switch
+  that did not finish (`try` killed half-way: `rollback`).
+- **It tests, and a failed test rolls back at once**
+  (`LQ_MIRAGE_NET_ON_FAIL=stay` keeps it up until the time is up).
+  `test` prints one line per check:
+  - liteqube.NetStatus: link and address. A WARN for each counter that
+    should stay 0 and is not (`bad_checksum`, `client_tx_null`,
+    `tx_hold_timeouts` and the like), and for less than 10% memory free.
+  - The unikernel's console since its last boot: any `[ERROR]` line or
+    solo5 abort or trap fails; warnings are counted, the most frequent
+    shown.
+  - IOMMU (DMA) faults that `xl dmesg` reports for the NIC since the trial
+    started: fault lines not among those saved when it started, so old
+    ones that Xen's console ring has dropped since do not hide new ones.
+    A new fault whose line is the same as one of those saved, and that has
+    since dropped out of the ring, is missed. `iommu=debug`'s map and unmap
+    lines are not faults.
+  - A probe: a disposable, `lq-mirage-net-probe`, from the default
+    disposable template (`qubes-prefs default_dispvm`;
+    `LQ_MIRAGE_NET_PROBE=NAME` for another, `none` for no probe; a Whonix
+    one, or a qube that is not a disposable template, is skipped),
+    connected straight to core-net-u, created only while core-net-u runs, so it is a Linux
+    netfront client. It resolves `LQ_MIRAGE_NET_PROBE_HOST`
+    (`www.qubes-os.org`), connects to its port 443, and with curl fetches
+    it over HTTPS; a TCP connection whose HTTPS fetch fails points at MTU,
+    checksums or offloads. `LQ_MIRAGE_NET_PROBE_URL` adds a download and
+    its speed (the probe's limit then grows from 5 to 10.5 minutes, and a
+    download cut by it is a WARN). With `LQ_MIRAGE_NET_KILL_TEST=1` the probe then sends UDP
+    to its gateway and is killed while it sends, and core-net-u must
+    still answer: the netback's path for a client that goes away
+    mid-transmit. The probe is removed after, and Ctrl-C reaches it at
+    once. A qube of that name that the script did not create is left
+    alone; one that it created but could not mark (interrupted) is a
+    disposable that removes itself when it stops, and is taken as its own.
+
+  Not tested by `test`: a link flap (pull the cable for 10 s, then
+  `link_flaps`), sustained load, core-net-u's other clients (in liteqube,
+  fw-net, a mirage frontend, not a Linux one), Windows clients, suspend.
+- **Evidence first.** Every rollback first saves NetStatus (gone once
+  core-net-u stops), the console since its boot, the stubdomain's log and
+  `xl dmesg` under `/var/lib/qubes/lq-mirage-net/reports/` (the last 10
+  are kept). `collect` saves them at any time, and `report [QUBE]` sends
+  with `qvm-copy-to-vm` those it has not sent to that qube before (the
+  qube refuses a file it has, and stops there), by default to the qube
+  the last `install` came from.
+
+The probe, its kill test and the watcher have, like the rest of the
+script, run only against the fake dom0 tools.
+
 `switch` moves only the Ethernet NIC. It finds it by PCI id (lspci), so
 both Qubes R4.2's device names (`dom0:57_00.0`) and R4.3's, which name a
 device behind a PCIe bridge by its path (`dom0:00_1c.4-00_00.0`), work; on
@@ -177,8 +269,9 @@ core-net's boot. It assigns the NIC with `no-strict-reset=true`, as
 liteqube does for core-net (`LQ_NET_NO_STRICT_RESET=False` to require a
 reset). Last, it turns core-net's autostart off and then core-net-u's on
 (in between, neither autostarts); if either fails, it rolls back too. A
-rollback that `switch` starts ignores Ctrl-C and a closed terminal
-(Ctrl-\ still stops it). `rollback` moves back the
+rollback that `switch` starts, and `rollback` itself, ignore Ctrl-C and a
+closed terminal (bash ignores Ctrl-\ as well: it ends only the command
+running at that moment; `kill -KILL` stops the script). `rollback` moves back the
 qubes that use core-net-u, and those a switch that did not finish had
 moved, unless their netvm was set to something else since; it turns
 core-net-u's autostart off and core-net's on. A `switch` that did not
@@ -828,7 +921,39 @@ time, once the steps above pass.
   like `--logs=*:debug`). The notification policy `install` writes (also
   without core-tor, and the old one kept when `qubes-policy-lint` refuses
   the new one); the `WifiRequestAP` rule `switch` writes and `rollback`
-  removes, absent after a failed switch. What the fakes cannot show: how
+  removes, absent after a failed switch. The trial (`try`): autostart
+  untouched; the watcher running before the first client is disconnected,
+  and no switch if it cannot start; a rollback once the time is up
+  (`extend` shorter or longer moves it; a dead watcher is replaced by
+  `extend`, and `status` warns of it); `keep` moving autostart, after which
+  the watcher ends without rolling back; a late watcher of an earlier
+  trial acting on nothing; `keep` waiting for the lock; a restart of dom0
+  mid-trial (another boot id: `status` says to roll back, `keep` and `try`
+  refuse); Ctrl-C during the switch (rolled back, the watcher ends); a
+  failed probe rolling back at once, or not with `LQ_MIRAGE_NET_ON_FAIL=stay`;
+  `test` failing on an error in this boot's console (not an earlier
+  boot's), on a new DMA fault for the NIC (not another device's, not
+  `iommu=debug`'s map line, not one there at the start that the ring has
+  dropped since) and on a halted qube, warning on counters, skipping the
+  probe without a disposable template, with a Whonix one or with a qube
+  that is not one, leaving alone a qube of the probe's name it did not
+  create but removing one it made and could not mark, creating no probe
+  once core-net-u has stopped, stopping at once on Ctrl-C during the
+  probe, a WARN for a download with no result, and the kill test; the
+  evidence saved before each rollback (a failed switch's NetStatus
+  included), the last 10 kept, and `report` sending only what it has not
+  sent. From the review of the trial: `keep` and `extend` refusing a
+  switch that did not finish (`status` warns); the watcher telling the
+  desktop that its rollback failed, trying again and succeeding, logging
+  the real status, and rolling back as soon as core-net-u stops; a
+  `rollback` given Ctrl-C going on to the end; `test` waiting for the
+  lock; `install` refused during a trial; `extend` with no duration
+  taking the trial's own length. Each of 36 changes that breaks one of
+  those properties (among them autostart moved by `try`, the watcher
+  started after the first disconnect, a watcher ignoring its token, the
+  marker left by `rollback` or `keep`, evidence saved after the qube
+  stops, the whole console log read, no boot check, no lock, and one for
+  each of the review's fixes) fails at least one check. What the fakes cannot show: how
   qubesd, qrexec and PCI passthrough behave, and the real tools beyond their
   argument parsing and list formats (as read in qubesadmin 4.2.18 and
   4.3.35).
@@ -1191,6 +1316,27 @@ audit, which polled the same way, and a measurement on Xen comes before a
 queue of waiters goes into the netback's path. One nit, taken as wording.
 The fixes for router-3, router-4 and router-7 (commit fcd5332) have had no
 review beyond their tests.
+
+Two more agents (Claude, read-only) reviewed the dom0 trial (`try`,
+`keep`, `extend`, the watcher, `test`, `collect`, `report`; 2026-12-17),
+each finding checked by another that tried to refute it. Of 15 distinct
+findings, 14 held: 1 important (a failed rollback by the watcher told no
+one, or told the desktop it had worked, and was not retried), 5 minor
+(`keep` and `extend` accepting a switch that did not finish; `test`
+taking no lock, though its probe starts a halted core-net-u; `report`
+sending again what the qube already has, which it refuses; a probe left
+unmarked by an interruption blocking every later test; the restart race
+below) and 8 nits. The fifteenth, that the watcher only watched the clock,
+was judged a design choice; it now also rolls back when core-net-u stops.
+All are fixed, each with a check that a change undoing it fails, two only
+in part: the restart race is documented and shown by `status` (see *A
+trial* above) but not prevented, and a new DMA fault whose line is the
+same as an old one that has left Xen's console ring is still missed. Not
+checked on a real dom0: that `notify-send` is there, that Whonix's
+disposable templates carry the `anon-vm` tag (their template's name is
+checked too), that libxl refuses to start a second qube that has the NIC
+assigned, and whether `logs` shows the boot shim's lines at all (Xen
+4.19 logs a guest's port-0xe9 output at a level its default leaves out).
 
 ## Licensing
 
