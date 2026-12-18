@@ -92,6 +92,9 @@ let translate t packet =
       None
   | Ok packet -> Some packet
 
+(* entries in use and the limits, for NetStatus: NAT{tcp:N/MAX udp:... icmp:...} *)
+let pp_summary ppf t = Nat.pp_summary ppf t.table
+
 let remove_connections t ip = ignore (Nat.remove_connections t.table ip)
 
 let add_nat_rule_and_translate t ~xl_host action packet =

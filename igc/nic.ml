@@ -342,6 +342,8 @@ type t = {
   mutable rx_multi : int; (* frames dropped for spanning RX buffers *)
   mutable rx_inflight : int; (* frames handed to the listener, not finished *)
   mutable rx_busy_drops : int; (* frames dropped at the [max_rx_inflight] cap *)
+  mutable rx_oom_drops : int; (* frames dropped when their buffer could not be allocated *)
+  mutable rx_oom_gc : int64; (* when the last of those forced a collection *)
   mutable tx_waiters : int; (* writers waiting for a free TX descriptor *)
   mutable tx_holds : int; (* waits in [wait_room] *)
   mutable tx_hold_timeouts : int; (* of them, ended by the time limit, not by room *)
@@ -379,6 +381,7 @@ let link t = t.link
 let on_link_change t f = t.link_hooks <- t.link_hooks @ [ f ]
 let rx_errors t = t.rx_errors
 let rx_busy_drops t = t.rx_busy_drops
+let rx_oom_drops t = t.rx_oom_drops
 let link_flaps t = t.link_flaps
 let rx_multi t = t.rx_multi
 let tx_holds t = t.tx_holds
@@ -814,8 +817,22 @@ let rx_poll t budget fn =
         then t.rx_errors <- t.rx_errors + 1
         else if t.rx_inflight >= max_rx_inflight then t.rx_busy_drops <- t.rx_busy_drops + 1
         else begin
+          match Cstruct.create_unsafe len with
+          | exception Out_of_memory ->
+              (* The frame's own buffer is allocated outside OCaml's heap,
+                 so a burst can use up memory before a collection frees the
+                 buffers of frames already handled: drop this one and
+                 collect (at most every 100 ms), rather than let the
+                 exception end the unikernel (as it did on the hardware). *)
+              t.rx_oom_drops <- t.rx_oom_drops + 1;
+              let now = Mirage_mtime.elapsed_ns () in
+              if t.rx_oom_drops = 1 || Int64.sub now t.rx_oom_gc >= 100_000_000L then begin
+                t.rx_oom_gc <- now;
+                Gc.full_major ();
+                Log.warn (fun m -> m "out of memory for a received frame: dropped (%d so far)" t.rx_oom_drops)
+              end
+          | frame ->
           let l4_ok = rx_l4_ok t staterr in
-          let frame = Cstruct.create_unsafe len in
           Cstruct.blit t.rx_bufs (i * buf_size) frame 0 len;
           Mirage_net.Stats.rx t.stats (Int64.of_int len);
           (* Broadcast and multicast (the destination's group bit) are
@@ -1114,7 +1131,7 @@ let connect ?(qemu_igb = false) ?rx_test ?(idle_poll_ms = default_idle_poll_ms) 
                 stats = Mirage_net.Stats.create (); active = true; link = None;
                 rx_test; rx_limit = (if rx_test = Some `Split then 1024 else buf_size);
                 rx_discard = false; rx_errors = 0; rx_multi = 0;
-                rx_inflight = 0; rx_busy_drops = 0; tx_waiters = 0; tx_holds = 0; tx_hold_timeouts = 0; link_hooks = [];
+                rx_inflight = 0; rx_busy_drops = 0; rx_oom_drops = 0; rx_oom_gc = 0L; tx_waiters = 0; tx_holds = 0; tx_hold_timeouts = 0; link_hooks = [];
                 idle_poll_us = idle_poll_ms * 1000; traffic = false; waker = None;
                 sleeps = 0; woken = 0; link_checks = 0; link_flaps = 0;
                 tx_eop = Array.make n_tx 0; tso_frames = 0; tso_segments = 0; tso_refused = 0;

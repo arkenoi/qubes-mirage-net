@@ -5,7 +5,8 @@
    and < 60% free after GC as critical (drop packets). Here, as in
    qubes-mirage-tor where those thresholds dropped traffic in a healthy VM:
    at or below 25% free, run a full major GC (at most once every 5 s, 1 s
-   while critical: see memory_policy.ml); if still below 12% free, report
+   while critical; below 12% free, critical at once and at most every
+   100 ms: see memory_policy.ml); if still below 12% free, report
    critical, and client and uplink packets are dropped until memory
    recovers. Under QEMU the OCaml
    heap stays near 2 MB (scripts/test-virtio.sh); the NIC's rings and

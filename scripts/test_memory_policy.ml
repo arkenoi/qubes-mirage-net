@@ -35,14 +35,32 @@ let () =
   collections := 0; at_s 0.; free := 0.10; after := 0.10;
   let s = step t in
   ok (s = `Memory_critical && !collections = 1) "below 12% after a collection: critical";
-  at_s 0.5; ok (step t = `Memory_critical && !collections = 1) "critical, 0.5 s later: still critical, no collection";
+  at_s 0.5; free := 0.15;
+  ok (step t = `Memory_critical && !collections = 1) "critical, 0.5 s later at 15% (between 12% and 25%): still critical, no collection";
   at_s 1.0; after := 0.20;
   ok (step t = `Ok && !collections = 2) "critical, 1 s later: collects again; 20% after it: ok again";
   at_s 1.5; free := 0.10; after := 0.10;
-  ok (step t = `Ok && !collections = 2) "ok, then below 12% within 5 s of the last collection: ok until the next one";
-  at_s 6.0;
-  ok (step t = `Memory_critical && !collections = 3) "... which comes 5 s after the last: critical";
-  at_s 6.1; free := 0.40;
-  ok (step t = `Ok && !collections = 3) "memory back above 25% (dropping packets let it recover): ok at once, no collection";
+  ok (step t = `Memory_critical && !collections = 3)
+    "ok, then below 12% before any collection: critical at once, and it collects (0.5 s since the last)";
+  at_s 1.55; ok (step t = `Memory_critical && !collections = 3) "50 ms later, still below 12%: critical, no collection yet";
+  at_s 1.6; ok (step t = `Memory_critical && !collections = 4) "100 ms after the last: the next one";
+  for i = 1 to 1000 do clock := Int64.add 1_600_000_000L (Int64.mul (Int64.of_int i) 10_000_000L); ignore (step t) done;
+  ok (!collections = 4 + 100) "10 s below 12%, a packet every 10 ms: one collection per 100 ms, no more";
+  at_s 12.0; free := 0.40;
+  ok (step t = `Ok && !collections = 104) "memory back above 25% (dropping packets let it recover): ok at once, no collection";
+  (* the hardware's crash: 25% -> 34% after a collection, then a burst used
+     it all up within 4 s, while the next collection was 5 s away *)
+  let t = Memory_policy.create () in
+  collections := 0; at_s 0.; free := 0.25; after := 0.34;
+  ok (step t = `Ok && !collections = 1) "the hardware's crash: at 25%, a collection, 34% after it";
+  at_s 1.0; free := 0.20; ok (step t = `Ok && !collections = 1) "1 s later, 20%: ok, the next collection 5 s after the last";
+  at_s 2.0; free := 0.11; after := 0.05;
+  ok (step t = `Memory_critical && !collections = 2)
+    "2 s later, 11%: critical at once (packets dropped), and a collection now, not 3 s later";
+  at_s 2.05; free := 0.05; ok (step t = `Memory_critical && !collections = 2) "5%, 50 ms later: critical";
+  at_s 2.1; after := 0.30; ok (step t = `Ok && !collections = 3) "100 ms after: another; 30% after it: ok again";
+  at_s 2.15; free := 0.08;
+  ok (step t = `Memory_critical && !collections = 3)
+    "8% 50 ms after a collection that left 30%: critical at once, though the next collection is not due";
   Printf.printf "SUMMARY %d passed, %d failed\n" !passes !fails;
   exit (if !fails > 0 then 1 else 0)

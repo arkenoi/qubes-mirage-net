@@ -7,7 +7,12 @@
    nothing. At or below, it forces a collection, at most once per
    [interval_ns] (once per [critical_interval_ns] while critical: dropping
    packets lets memory recover, and only a collection notices). The
-   collection's result decides: below [critical_below], critical.
+   collection's result decides: below [critical_below], critical. Below
+   [critical_below] now, before any collection, it is critical at once,
+   and collects at most once per [urgent_interval_ns]: on the hardware,
+   memory went from 34% free (after a collection) to none within 4 s of a
+   burst, while the next collection was still 5 s away, and the unikernel
+   died (Out_of_memory allocating a receive buffer).
 
    The limit is time, not packets. On real hardware, after hours of
    torrent traffic, the free fraction stayed at the threshold (25%)
@@ -25,6 +30,7 @@ type t = {
   critical_below : float;
   interval_ns : int64;
   critical_interval_ns : int64;
+  urgent_interval_ns : int64;
   mutable state : state;
   mutable last : int64 option;  (* when the last forced collection began *)
   mutable forced : int;
@@ -34,8 +40,8 @@ type t = {
 }
 
 let create ?(ok_above = 0.25) ?(critical_below = 0.12) ?(interval_ns = 5_000_000_000L)
-    ?(critical_interval_ns = 1_000_000_000L) () =
-  { ok_above; critical_below; interval_ns; critical_interval_ns; state = `Ok; last = None;
+    ?(critical_interval_ns = 1_000_000_000L) ?(urgent_interval_ns = 100_000_000L) () =
+  { ok_above; critical_below; interval_ns; critical_interval_ns; urgent_interval_ns; state = `Ok; last = None;
     forced = 0; forced_ns = 0L; before = 0.; after = 0. }
 
 (* [free ()] is the free fraction now; [collect ()] collects and returns
@@ -44,7 +50,12 @@ let status t ~now ~free ~collect =
   let f = free () in
   if f > t.ok_above then t.state <- `Ok
   else begin
-    let wait = match t.state with `Memory_critical -> t.critical_interval_ns | `Ok -> t.interval_ns in
+    let urgent = f < t.critical_below in
+    if urgent then t.state <- `Memory_critical;
+    let wait =
+      if urgent then t.urgent_interval_ns
+      else match t.state with `Memory_critical -> t.critical_interval_ns | `Ok -> t.interval_ns
+    in
     let t0 = now () in
     let due = match t.last with None -> true | Some l -> Int64.sub t0 l >= wait in
     if due then begin

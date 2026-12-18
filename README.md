@@ -109,12 +109,17 @@ below 25%, and on the hardware (see *First runs*) the heap sat at exactly
 frames missed (how much of the 68 to 72% of the vCPU then is not known;
 most of it was still there without them). Now
 (`unikernel/memory_policy.ml`, pure, with its own test) a collection is
-forced at most once every 5 s, once a second while below 12%, and
-`liteqube.NetStatus` shows their count, their total time and the last
+forced at most once every 5 s, once a second while critical; below 12%
+free, even before any collection, traffic is dropped at once and a
+collection forced at most every 100 ms (the 5 s limit let the third trial
+run out of memory, see *First runs*). A frame whose buffer cannot be
+allocated is dropped (`rx_oom_drops`), with a collection at most every
+100 ms, instead of ending the unikernel. `liteqube.NetStatus` shows their count, their total time and the last
 one's free memory before and after (`gc=[...]`); `ocaml=[...]`, OCaml's own
 collections since boot and the words allocated, in millions (minor,
-promoted, major; and the heap's size). EXPERIMENTAL: the policy has run on
-Xen for hours without a forced collection; `ocaml=[...]` not yet run.
+promoted, major; and the heap's size); `nat=NAT{tcp:N/MAX udp:N/MAX
+icmp:N/MAX}`, the NAT table's entries in use. EXPERIMENTAL: the 100 ms
+path, `rx_oom_drops` and `nat=` have not run on Xen yet.
 
 ## Build
 
@@ -540,6 +545,27 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   it. The rollback at the end of the first trial left fw-net (a
   qubes-mirage-firewall) without a working uplink until it was restarted
   by hand; `rollback` now restarts such firewalls itself (see *dom0*).
+- **A trial ended by the stubdomain's console**: a second Ctrl-D at the
+  shell of `xl console core-net-u-dm` ended QEMU with it, and core-net-u;
+  the watcher rolled back by itself. Its memory, read there: 128 MiB, of
+  which about 52 MB available (the root filesystem 26 MB in RAM, QEMU 13
+  MB, the kernel about 15 MB).
+- **Third trial (2026-12-18, 16:03 to 19:42): out of memory.** For 3.5
+  hours free memory fell in steps with each burst of traffic (80, 63, 54,
+  44%) while OCaml's heap grew from 0.6 to 3.2 million words, and did not
+  come back (a NAT table filling up, or a leak: not yet told apart). Then,
+  in a burst with one client not reading its ring (22000 frames to it
+  dropped), it fell to 25% within minutes; the first forced collection
+  left 34%, and 4 s later the unikernel died: `Out of memory` from
+  `Bigarray.create` for a received frame (`igc/nic.ml`). Each frame is
+  copied into a buffer outside OCaml's heap, which the collector frees
+  only once it reaches the frame, so a burst can use memory up faster
+  than collections paced by the heap free it; the 5 s limit kept the
+  next collection away. Fixed since, not yet tried on the hardware: see
+  *Memory*. The same counters show OCaml allocating about 1960 words
+  (15.6 KB) per frame forwarded (18.3 thousand million words for 9.4
+  million frames), the likely cause of the CPU cost per frame: not yet
+  found where.
 - **Frames dropped by the NIC, about 1.4%: the I226's ASPM L1.2 erratum,
   worked around in dom0.** Its missed-frame counter (`missed`: no room in
   its receive FIFO, 34 KB by default) went on growing with `no_desc` at 0, so
@@ -1027,12 +1053,16 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   debounce and rate limit, 11 of the first 13 failed; the 4 added with the
   fixes below fail against the notifier before them (91a8df6).
 - **memory** (`test-memory.sh`, a native build): `unikernel/memory_policy.ml`
-  against a fake clock and a fake heap, 13 checks: nothing forced above 25%
+  against a fake clock and a fake heap, 21 checks: nothing forced above 25%
   free; at 25%, one collection, then none for 5 s (100000 packets), the
   next at 5 s, one per 5 s over 6 minutes stuck there; below 12% after
-  one, critical (traffic dropped), the next after 1 s; below 12% between
-  collections, ok until the next one is due; back above 25%, ok at once
-  with no collection; the count, time and before/after figures kept.
+  one, critical (traffic dropped); while critical between 12% and 25%,
+  the next after 1 s; below 12% before any collection, critical at once
+  and a collection, then one per 100 ms and no more (10 s of packets);
+  the third trial's crash replayed (25% to 34%, then 11% 2 s later:
+  critical and collected at once, not 3 s later); back above 25%, ok at
+  once with no collection; the count, time and before/after figures kept.
+  Without the 100 ms path, 7 checks fail; without "critical at once", 1.
 - **router-hostile** (`test-peer.sh router-hostile`): a second client
   (10.137.0.51, logging whatever reaches it) and a lease whose gateway and
   resolver are that client's address. Neither the first client's packet to

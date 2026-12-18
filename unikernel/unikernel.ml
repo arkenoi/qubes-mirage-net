@@ -178,14 +178,14 @@ let () =
 
 let notify_status = function None -> "notify=off" | Some n -> Fmt.str "%a" Notify.pp_status n
 
-let status uplink router notifier () =
+let status uplink router nat notifier () =
   let nic = Uplink.nic uplink in
   let c = Router.counters router in
   let s = Igc.Nic.get_stats_counters nic in
   Fmt.str
     "link=%s uplink=[%a] mac=%a rx_pkts=%lu tx_pkts=%lu rx_errors=%d rx_busy_drops=%d link_flaps=%d hw=[%a] offload=[%a] poll=[%a] bad_checksum=%d csum_offloaded=%d csum_by_nic=%d \
      gso_frames=%d gso_refused=%d gro_frames=%d gro_segments=%d unparseable=%d dns_redirected=%d arp_drops=%d link_down_drops=%d uplink_write_errors=%d \
-     tx_holds=%d tx_hold_timeouts=%d client_busy_drops=%d client_tx_null=%d client_tx_unreadable=%d log_held=%d async_errors=%d mem_free=%.0f%% gc=[%a] ocaml=[%a] %s"
+     tx_holds=%d tx_hold_timeouts=%d client_busy_drops=%d client_tx_null=%d client_tx_unreadable=%d log_held=%d async_errors=%d mem_free=%.0f%% gc=[%a] ocaml=[%a] nat=%a rx_oom_drops=%d %s"
     (Option.value ~default:"down" (Igc.Nic.link nic))
     Fmt.(option ~none:(any "none") Uplink.pp_addr)
     (Uplink.addr uplink) Macaddr.pp (Uplink.mac uplink) s.Mirage_net.rx_pkts s.Mirage_net.tx_pkts
@@ -198,6 +198,7 @@ let status uplink router notifier () =
     (100. *. Memory_pressure.fraction_free ())
     Memory_pressure.pp_gc ()
     Memory_pressure.pp_ocaml ()
+    Netcore.My_nat.pp_summary nat (Igc.Nic.rx_oom_drops nic)
     (notify_status notifier)
 
 let rec every seconds f =
@@ -303,10 +304,10 @@ let start () =
           in
           let resolver = Router.dns_resolver router in
           let* () = Dao.set_iptables_error qubesDB "" in
-          Command.status := status uplink router notifier;
+          Command.status := status uplink router nat notifier;
           Memory_pressure.init ();
           Lwt.async (fun () ->
-              every 300 (fun () -> Log.info (fun f -> f "status %s" (status uplink router notifier ()))));
+              every 300 (fun () -> Log.info (fun f -> f "status %s" (status uplink router nat notifier ()))));
           let* () =
             Lwt.choose
               [ agent_listener; uplink_listener; Clients.wait_clients ~router ~resolver qubesDB; shutdown_rq ]

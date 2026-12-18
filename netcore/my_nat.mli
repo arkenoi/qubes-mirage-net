@@ -18,6 +18,7 @@ val dns_port : t -> int -> bool
 val create : max_entries:int -> t
 val remove_connections : t -> Ipaddr.V4.t -> unit
 val reset : t -> unit
+val pp_summary : t Fmt.t
 val translate : t -> Nat_packet.t -> Nat_packet.t option
 
 val add_nat_rule_and_translate :
