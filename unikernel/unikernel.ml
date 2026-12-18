@@ -185,7 +185,7 @@ let status uplink router notifier () =
   Fmt.str
     "link=%s uplink=[%a] mac=%a rx_pkts=%lu tx_pkts=%lu rx_errors=%d rx_busy_drops=%d link_flaps=%d hw=[%a] offload=[%a] poll=[%a] bad_checksum=%d csum_offloaded=%d csum_by_nic=%d \
      gso_frames=%d gso_refused=%d gro_frames=%d gro_segments=%d unparseable=%d dns_redirected=%d arp_drops=%d link_down_drops=%d uplink_write_errors=%d \
-     tx_holds=%d tx_hold_timeouts=%d client_busy_drops=%d client_tx_null=%d client_tx_unreadable=%d log_held=%d async_errors=%d mem_free=%.0f%% %s"
+     tx_holds=%d tx_hold_timeouts=%d client_busy_drops=%d client_tx_null=%d client_tx_unreadable=%d log_held=%d async_errors=%d mem_free=%.0f%% gc=[%a] ocaml=[%a] %s"
     (Option.value ~default:"down" (Igc.Nic.link nic))
     Fmt.(option ~none:(any "none") Uplink.pp_addr)
     (Uplink.addr uplink) Macaddr.pp (Uplink.mac uplink) s.Mirage_net.rx_pkts s.Mirage_net.tx_pkts
@@ -196,6 +196,8 @@ let status uplink router notifier () =
     !Netcore.Client_frames.busy_drops (fst (Netif.tx_faults ())) (snd (Netif.tx_faults ()))
     (Netcore.Log_limit.held ()) !async_errors
     (100. *. Memory_pressure.fraction_free ())
+    Memory_pressure.pp_gc ()
+    Memory_pressure.pp_ocaml ()
     (notify_status notifier)
 
 let rec every seconds f =

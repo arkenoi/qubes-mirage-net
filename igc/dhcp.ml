@@ -55,6 +55,8 @@ type t = {
   changed : unit Lwt_condition.t;
   relinked : unit Lwt_condition.t;
   mutable relinks : int;  (* link-ups so far: [relinked] wakes only those waiting *)
+  mutable sent_xid : int32;  (* of the last message sent: a reply with it is ours *)
+  mutable logged : int;  (* messages logged by [log_pkt] *)
 }
 
 let requests = Dhcp_wire.[ SUBNET_MASK; ROUTERS; DNS_SERVERS; IP_LEASE_TIME; RENEWAL_T1; REBINDING_T2 ]
@@ -65,7 +67,7 @@ let fresh_xid mac =
 let create ~mac ~send =
   let client, _ = Dhcp_client.create ~requests (fresh_xid mac) mac in
   { mac; send; client; current = None; acks = 0; changed = Lwt_condition.create ();
-    relinked = Lwt_condition.create (); relinks = 0 }
+    relinked = Lwt_condition.create (); relinks = 0; sent_xid = 0l; logged = 0 }
 
 (* The link came back up (cable replugged, maybe into another network):
    [maintain] confirms the lease at once instead of at T1. *)
@@ -96,14 +98,49 @@ let is_reply frame =
   let ihl = (Cstruct.get_uint8 frame 14 land 0x0f) * 4 in
   ihl >= 20 && Cstruct.length frame >= 14 + ihl + 8 && Cstruct.BE.get_uint16 frame (14 + ihl + 2) = 68
 
-let send_pkt t pkt = t.send (Dhcp_wire.pkt_into_buf pkt)
+(* Each DHCP message sent and received, and what became of a received one,
+   at info: the first 64, then one in 64 (every client's replies on the
+   LAN may come to port 68 as broadcasts). What a lease that never comes
+   needs: whether the server answered, and what the client sent back. *)
+let log_line t f =
+  t.logged <- t.logged + 1;
+  if t.logged <= 64 || t.logged mod 64 = 0 then Log.info f
+
+let pp_opt_ip = Fmt.(option ~none:(any "none") Ipaddr.V4.pp)
+
+let pp_pkt ppf (p : Dhcp_wire.pkt) =
+  let o = p.options in
+  Fmt.pf ppf "%s xid %08lx yiaddr %a siaddr %a server-id %a requested %a client-id %s"
+    (match Dhcp_wire.find_message_type o with Some x -> Dhcp_wire.msgtype_to_string x | None -> "(no type)")
+    p.xid Ipaddr.V4.pp p.yiaddr Ipaddr.V4.pp p.siaddr pp_opt_ip
+    (Dhcp_wire.find_server_identifier o) pp_opt_ip (Dhcp_wire.find_request_ip o)
+    (match Dhcp_wire.find_client_id o with Some c -> Dhcp_wire.client_id_to_string c | None -> "none")
+
+let send_pkt t (pkt : Dhcp_wire.pkt) =
+  t.sent_xid <- pkt.xid;
+  log_line t (fun m -> m "sent %a" pp_pkt pkt);
+  t.send (Dhcp_wire.pkt_into_buf pkt)
 
 let input t frame =
   (* The frame comes from anyone on the LAN; never let a parser exception
      out of the receive path. *)
-  match (try Dhcp_client.input t.client frame with e ->
-           Log.debug (fun m -> m "malformed DHCP packet: %s" (Printexc.to_string e));
-           `Noop) with
+  let seen =
+    match (try Dhcp_wire.pkt_of_buf frame (Cstruct.length frame) with e -> Error (Printexc.to_string e)) with
+    | Error e -> Fmt.str "a frame to port 68 not taken for DHCP: %s" e
+    | Ok p ->
+        Fmt.str "%s from %a (%a)" (if p.xid = t.sent_xid then "got" else "got (another client's)")
+          Ipaddr.V4.pp p.srcip Macaddr.pp p.srcmac
+        ^ Fmt.str ": %a" pp_pkt p
+  in
+  let r =
+    try Dhcp_client.input t.client frame with e ->
+      Log.debug (fun m -> m "malformed DHCP packet: %s" (Printexc.to_string e));
+      `Noop
+  in
+  log_line t (fun m ->
+      m "%s -> %s" seen
+        (match r with `Noop -> "ignored" | `Response _ -> "answered" | `New_lease _ -> "lease"));
+  match r with
   | `Noop -> Lwt.return_unit
   | `Response (c, pkt) ->
       t.client <- c;

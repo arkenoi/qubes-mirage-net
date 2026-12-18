@@ -5,9 +5,11 @@ MirageOS unikernel, for the Intel I225/I226 2.5 GbE controller: the wired
 port of an Intel NUC 14 (I226-V, `8086:125c`, assumed; `lq-mirage-net.sh
 check` prints the real one).
 
-**Status: tested only under QEMU (TCG) in an AppVM. Not yet run on Xen or on
-real I225/I226 hardware.** The dom0 script has been run only against fake
-Qubes tools. Written with an AI coding agent (Claude) and reviewed by
+**Status: run on real hardware for the first time on 2026-12-17 (Qubes
+R4.3.2, Xen 4.19.6, an I226-V), in trials of up to an hour that rolled
+back by themselves; see [First runs on real hardware](#first-runs-on-real-hardware-2026-12-17).
+Everything else is tested only under QEMU (TCG) in an AppVM, and the dom0
+script against fake Qubes tools.** Written with an AI coding agent (Claude) and reviewed by
 separate AI reviewers, not by an outside auditor (see
 [Audit](#audit-2026-12-14)).
 
@@ -96,6 +98,24 @@ come from dom0 only, and the rings of this qube's own calls are 1 and 2
 KiB, inside the one page it shares; a call's vchan that its peer keeps
 mapped is not freed (*Audit*, left open).
 
+The memory guard (`unikernel/memory_pressure.ml`, from
+qubes-mirage-firewall) measures free memory as the part of the guest's
+heap that malloc has not handed out. At or below 25% free it forces a full
+collection and returns freed memory to malloc; below 12% free after one,
+all traffic is dropped until a later collection frees more. The firewall's
+version, as first built here, forced one every 256 packets while at or
+below 25%, and on the hardware (see *First runs*) the heap sat at exactly
+25% for hours, so the collections never stopped, a cost in CPU and in
+frames missed (how much of the 68 to 72% of the vCPU then is not known;
+most of it was still there without them). Now
+(`unikernel/memory_policy.ml`, pure, with its own test) a collection is
+forced at most once every 5 s, once a second while below 12%, and
+`liteqube.NetStatus` shows their count, their total time and the last
+one's free memory before and after (`gc=[...]`); `ocaml=[...]`, OCaml's own
+collections since boot and the words allocated, in millions (minor,
+promoted, major; and the heap's size). EXPERIMENTAL: the policy has run on
+Xen for hours without a forced collection; `ocaml=[...]` not yet run.
+
 ## Build
 
 Unprivileged (no sudo), with the toolchain that
@@ -139,7 +159,7 @@ runs `sudo dnf`. `make build` in `unikernel/` alone gives
 `-device igb`; tested with 10.2), Python 3 and socat; `kernel-dir` needs
 `mkfs.ext4` with `-d` (e2fsprogs; `MKFS_EXT4=` if it is not in `/usr/sbin`).
 
-## Try it in dom0 (not yet run on real Qubes)
+## Try it in dom0 (first run on real Qubes 2026-12-17)
 
 This trusts the qube that built it (`BUILDQUBE` below) with dom0: the
 script, the kernel files and `SHA256SUMS` all come from it, so the
@@ -311,16 +331,37 @@ stop a core-net that serves a running qube (one started on it during
 `switch`'s prompt makes qubesd refuse the shutdown, so core-net never went
 down; or core-net was put back by hand after a rollback that died). It assigns the NIC with `no-strict-reset=true`, as
 liteqube does for core-net (`LQ_NET_NO_STRICT_RESET=False` to require a
-reset). Last, it turns core-net's autostart off and then core-net-u's on
+reset). Once core-net-u has started, it turns ASPM L1.2 off on the NIC's
+PCIe link, through dom0 Linux's `/sys/bus/pci/devices/<NIC>/link/l1_2_aspm`
+(the I226 drops frames while its link wakes from L1.2; see "First runs on
+real hardware"). It writes 1, then 0, every time: the file shows the
+kernel's view, and when a qube that had the NIC stops, pciback restores
+the NIC's config from its boot-time copy (L1.2 on) while the file still
+reads 0, so a 0 alone would write nothing. A dom0 restart undoes it, and
+core-net-u then autostarts without the script, so `switch` and `try` also
+put a drop-in in `/etc/systemd/system/qubes-vm@core-net-u.service.d/`
+that does the same once core-net-u has started at boot; `rollback`
+removes it, and leaves L1.2 off until dom0 restarts (that helps a Linux
+core-net too). `lq-mirage-net.sh aspm` does it by hand (core-net-u started
+by hand after a dom0 restart). `LQ_MIRAGE_NET_ASPM=keep` leaves the link
+alone; a dom0 without that file (`pcie_aspm=off`, or firmware keeping
+ASPM control) only gets a warning; `check` shows the setting and the
+drop-in. Last, it turns core-net's autostart off and then core-net-u's on
 (in between, neither autostarts); if either fails, it rolls back too. A
 rollback that `switch` starts, and `rollback` itself, ignore Ctrl-C and a
 closed terminal (bash ignores Ctrl-\ as well: it ends only the command
 running at that moment; `kill -KILL` stops the script). `rollback` moves back the
 qubes that use core-net-u, and those a switch that did not finish had
 moved, unless their netvm was set to something else since; it turns
-core-net-u's autostart off and core-net's on. A `switch` that did not
-finish leaves its list (in `/var/lib/qubes/lq-mirage-net`), and `switch`
-refuses until `rollback` has run. The NIC stays assigned to core-net-u as
+core-net-u's autostart off and core-net's on. Last, it restarts each
+qube it moved back that is a running mirage firewall (`provides_network`,
+"mirage" in its kernel's name): on the hardware, fw-net's uplink
+(a qubes-mirage-firewall) stayed dead after the way back until it was
+restarted. The qubes behind it are without network for that while, and
+Qubes connects them again once it is up; `LQ_MIRAGE_NET_RESTART_FW=none`
+leaves it, and a restart that fails only says how to do it by hand. A
+`switch` that did not finish leaves its list (in
+`/var/lib/qubes/lq-mirage-net`), and `switch` refuses until `rollback` has run. The NIC stays assigned to core-net-u as
 well (it can only start while core-net is down), so remove that assignment
 with `qvm-pci` before deleting core-net-u.
 
@@ -452,6 +493,81 @@ time, once the steps above pass.
    in the client `ethtool -S eth0`'s `rx_gso_checksum_fixup` (expected,
    see GRO below). A stalled or slower download with it: turn it off and
    send `logs`.
+
+## First runs on real hardware (2026-12-17)
+
+Qubes R4.3.2, Xen 4.19.6, an Intel NUC (Meteor Lake) whose I226-V
+(`8086:125c`, `dom0:00_1c.0-00_00.0`) is on a 1 Gb/s port; liteqube's
+core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
+
+- **First three trials: no lease.** The boot shim, solo5-xen and the
+  driver worked at once: PCI passthrough, the BAR mapping, the PHY, a
+  1000 Mb/s link 3 to 10 s after boot, frames received with the NIC's
+  checksum verdicts, no IOMMU fault. But no lease: every DISCOVER had its
+  OFFER, the client sent a REQUEST, and the router never answered it.
+  charrua-client 2.1.1 named the OFFER's siaddr (0.0.0.0 from this
+  router: BOOTP's next server) as the REQUEST's server identifier, and a
+  server not named there takes the REQUEST as a decline. Found by
+  counting (two frames out, one in, per 4 s cycle), confirmed by a capture
+  on the LAN and by the test server above, which behaves the same. Each
+  trial rolled back by itself (`switch failed ... back on core-net`), so
+  the script's way back has run on real Qubes three times.
+- **With the charrua patch: a lease within a second**, fw-net connected
+  3 s later, and dom0's notification "connected". After about a minute:
+  14026 frames in, 9063 out, no receive, checksum or write error, 80% of
+  the guest's memory free.
+- **Left running overnight (`extend`): no crash, no restart.** By about
+  01:00, 11.3 million frames in, `no_desc` 102 (the first), `missed` 24521
+  (see the next item). With ordinary use and no heavy traffic (a torrent
+  client found few peers), core-net-u used 68 to 72% of its vCPU, and its
+  free memory fell to 25% and stayed exactly there through the night. That
+  is the threshold at or below which that build forced a full collection
+  every 256 packets: the heap had reached its size (it does not shrink
+  without compaction, which is not used) and the live data did not grow
+  (it would have sunk on towards the 12% that drops traffic), so 64 MB
+  held. `missed` went on growing in bursts, from about 38000 to 43000
+  overnight. The forced collections were taken then for the cost in CPU;
+  the next trial showed that most of it is not theirs (next item).
+- **Second trial (2026-12-18), the memory policy above and L1.2 off:**
+  after 10 million frames in, `missed` 23 and `no_desc` 0, and no forced
+  collection yet (memory 54% free). Torrents running: about 6300 frames
+  in and 2800 out a second, 5300 sleeps of the poller a second, and
+  core-net-u at 50 to 60% of its vCPU, its stubdomain mostly idle. With
+  no forced collection, and the poller's sleeps at a few µs each, that is
+  about 60 µs of CPU per frame, where Linux spends a few: not yet
+  understood. `ocaml=[...]` in `liteqube.NetStatus` (OCaml's own
+  collections and the words allocated) is the next build's measure of
+  it. The rollback at the end of the first trial left fw-net (a
+  qubes-mirage-firewall) without a working uplink until it was restarted
+  by hand; `rollback` now restarts such firewalls itself (see *dom0*).
+- **Frames dropped by the NIC, about 1.4%: the I226's ASPM L1.2 erratum,
+  worked around in dom0.** Its missed-frame counter (`missed`: no room in
+  its receive FIFO, 34 KB by default) went on growing with `no_desc` at 0, so
+  descriptors were free and the frames could not get to memory in time.
+  dom0's `lspci -vvv` showed ASPM L1 with the L1.1 and L1.2 substates on,
+  on both ends of the NIC's PCIe link. Intel's erratum (Linux 0325143b59c6;
+  FreeBSD's `igc_disable_broken_l1_2`): the link takes longer to wake from
+  L1.2 than the FIFO lasts at 1 Gb/s (about 280 µs). Linux's and FreeBSD's
+  drivers turn L1.2 off for this NIC; a guest cannot, since the bit is in
+  PCI config space above 0xFF, which Xen's QEMU refuses to guests (a Linux
+  core-net's own fix does nothing either). With `echo 0` to
+  `/sys/bus/pci/devices/<NIC>/link/l1_2_aspm` in dom0, during the trial:
+  `missed` stopped growing (not one more frame missed), and a
+  download ran 3 times faster. Turning L1.1 back on changed nothing, so
+  only L1.2 matters, as in Intel's fix. `switch` and `try` now do this
+  once core-net-u has started, and a drop-in does it at boot (see below).
+  Not yet tried on the hardware: the script doing it (as opposed to the
+  hand-typed `echo`), the boot drop-in, whether a rollback and a second
+  switch leave L1.2 off at both ends of the link (`lspci -vvv`'s
+  L1SubCtl1), and the driver's own part (LTR, PAUSE flow control), not
+  needed for this.
+- **Seen, not yet understood or fixed:** "timeout waiting for PHY reset to complete" at
+  every start (the PHY works afterwards); a client's packet whose TTL runs
+  out at core-net-u is dropped with a warning ("Failed to add NAT rewrite
+  rule ... ttl 0", from a traceroute) and no ICMP time-exceeded, so that
+  hop shows as `* * *`, as the NAT code from qubes-mirage-firewall does.
+  Not tried yet: the offloads (`--client-gso`, `--client-gro`), a 2.5
+  Gb/s link, `keep`, a restart of dom0 with core-net-u in place.
 
 ## What it does
 
@@ -733,6 +849,11 @@ time, once the steps above pass.
     not parse, about 500 of them, reaches the console at most three times);
     a 20000-frame flood (QEMU paces it: no test reaches the 1024-frame cap
     or the cap on writers waiting for TX descriptors).
+  - DHCP from a server that, like busybox udhcpd, ISC dhcpd and the router
+    of the first real LAN, sets siaddr to 0.0.0.0 and does not answer a
+    REQUEST that names another server: the REQUEST names the OFFER's
+    server (option 54) and carries the client id (option 61). Without the
+    charrua patch below no lease ever comes, as on that LAN.
   - DHCP at boot from a server whose first 3 OFFERs come 5 s late (default
     layout only): the lease from the first, 5 s after the first DISCOVER,
     as the client's retries (4 s apart) keep their transaction id.
@@ -905,6 +1026,13 @@ time, once the steps above pass.
   20 s) and slow calls (order kept). Against a notifier without its
   debounce and rate limit, 11 of the first 13 failed; the 4 added with the
   fixes below fail against the notifier before them (91a8df6).
+- **memory** (`test-memory.sh`, a native build): `unikernel/memory_policy.ml`
+  against a fake clock and a fake heap, 13 checks: nothing forced above 25%
+  free; at 25%, one collection, then none for 5 s (100000 packets), the
+  next at 5 s, one per 5 s over 6 minutes stuck there; below 12% after
+  one, critical (traffic dropped), the next after 1 s; below 12% between
+  collections, ok until the next one is due; back above 25%, ok at once
+  with no collection; the count, time and before/after figures kept.
 - **router-hostile** (`test-peer.sh router-hostile`): a second client
   (10.137.0.51, logging whatever reaches it) and a lease whose gateway and
   resolver are that client's address. Neither the first client's packet to
@@ -1024,7 +1152,25 @@ time, once the steps above pass.
   watcher for a password (no notice), and a watcher whose sudo fails
   later saying after its third attempt that no more will come; and a
   watcher ended by a signal telling the desktop, but not one that ends
-  with its trial.
+  with its trial. ASPM L1.2: turned off on the NIC's link once
+  core-net-u has started (on R4.2 and R4.3, through the bridge), left off
+  by `rollback`, said so when off already, left alone with
+  `LQ_MIRAGE_NET_ASPM=keep`, a switch going on with a warning when dom0
+  has no per-link control or the write fails, written 1 then 0, as root
+  (the fake `sudo` logs writes to sysfs), even when it reads 0 already, a
+  boot drop-in (run as root, systemd reloaded) that `rollback` removes,
+  `aspm`, and `check` showing it all; 15 changes that break these (no
+  call, the call before the start, `keep` ignored, no address, a failed
+  write ending the switch, no 1, skipped when it reads 0, no sudo, no
+  drop-in, not removed, its directory left, run as the unit's user, no
+  reload, no `aspm`, `check`'s hint under `keep`) each fail a check.
+  The restart of mirage firewalls after a rollback: after every client is
+  back and autostart is set; a halted one, a Linux one and a mirage qube
+  that serves no qube left alone; `LQ_MIRAGE_NET_RESTART_FW=none`; one
+  that does not start again (rollback done, says how); 9 changes that
+  break these (no call, the call before autostart, `provides_network`,
+  the kernel's name, `none` or `running` ignored, a failure ending the
+  rollback, no start, no check of the setting) each fail a check.
   Of 93 changes that each break one of those properties, the 82 written
   before the third review each failed at least one check when written; on
   the final script only 26 have been run again (all fail a check: the run
@@ -1492,10 +1638,12 @@ changes that break them.
   `patches/mirage-net-xen-2.1.9-unanswered.patch`,
   `patches/mirage-xen-9.0.1-sleepers.patch`,
   `patches/mirage-solo5-0.10.0-sleepers.patch`,
-  `patches/shared-memory-ring-3.2.1-indices.patch`: changes to
-  mirage-net-xen 2.1.9, mirage-xen 9.0.1, mirage-solo5 0.10.0 and
-  shared-memory-ring 3.2.1, all ISC, under the notices of the files they
-  change.
+  `patches/shared-memory-ring-3.2.1-indices.patch`,
+  `patches/charrua-client-2.1.1-server-id.patch`: changes to
+  mirage-net-xen 2.1.9, mirage-xen 9.0.1, mirage-solo5 0.10.0,
+  shared-memory-ring 3.2.1 and charrua-client 2.1.1, all ISC, under the
+  notices of the files they change. The charrua one does what upstream
+  charrua 3.2.1 does (PR #157), and adds the client identifier.
 - Everything else is new and has no licence chosen yet.
 - Linux's igc driver and QEMU's igb model (GPL) were read as references
   only. No code was copied from them.

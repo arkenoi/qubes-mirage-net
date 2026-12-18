@@ -37,3 +37,11 @@ build::
 	else echo " ↳ patch mirage-xen: $(XEN_SLEEP_PATCH)"; patch -s -f -p1 -d duniverse/mirage-xen < $(XEN_SLEEP_PATCH); fi
 	@if patch -s -f -R --dry-run -p1 -d duniverse/shared-memory-ring < $(RING_PATCH) >/dev/null 2>&1; then :; \
 	else echo " ↳ patch shared-memory-ring: $(RING_PATCH)"; patch -s -f -p1 -d duniverse/shared-memory-ring < $(RING_PATCH); fi
+
+# charrua-client 2.1.1 named the OFFER's siaddr as the server of its
+# DHCPREQUEST, which servers that set siaddr otherwise never answer (see
+# the patch's header).
+CHARRUA_PATCH = ../patches/charrua-client-2.1.1-server-id.patch
+build::
+	@if patch -s -f -R --dry-run -p1 -d duniverse/charrua < $(CHARRUA_PATCH) >/dev/null 2>&1; then :; \
+	else echo " ↳ patch charrua: $(CHARRUA_PATCH)"; patch -s -f -p1 -d duniverse/charrua < $(CHARRUA_PATCH); fi

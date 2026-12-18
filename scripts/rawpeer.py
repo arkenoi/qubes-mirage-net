@@ -405,6 +405,7 @@ class Dhcp:
         self.discovers = []  # (time, xid)
         self.events = []  # (time, what)
         self.requests_seen = 0
+        self.requests = []  # (option 54 or None, option 61 present, ciaddr) of each REQUEST
         wire.handlers.append(self.handle)
 
     def options(self, msgtype, lease):
@@ -414,9 +415,12 @@ class Dhcp:
             o += bytes([6, 4]) + ip2b(self.sip) + bytes([51, 4]) + struct.pack("!I", lease)
         return o + b"\xff"
 
+    # siaddr (BOOTP's next server) 0.0.0.0, as busybox udhcpd and ISC dhcpd
+    # send it: only option 54 names this server (a client that took siaddr
+    # for it, as charrua-client 2.1.1 did, never got a lease on a real LAN)
     def reply(self, xid, chaddr, yiaddr, msgtype, lease):
         bootp = struct.pack("!BBBBIHH4s4s4s4s16s64s128s", 2, 1, 6, 0, xid, 0, 0, b"\0" * 4,
-                            ip2b(yiaddr if msgtype != 6 else "0.0.0.0"), ip2b(self.sip),
+                            ip2b(yiaddr if msgtype != 6 else "0.0.0.0"), b"\0" * 4,
                             b"\0" * 4, chaddr, b"\0" * 64, b"\0" * 128)
         payload = bootp + b"\x63\x82\x53\x63" + self.options(msgtype, lease)
         dst_ip = "255.255.255.255"
@@ -432,7 +436,7 @@ class Dhcp:
         b = u[8:]
         xid = struct.unpack("!I", b[4:8])[0]
         chaddr = b[28:44]
-        opts, i, msgtype, want = b[240:], 0, None, None
+        opts, i, msgtype, want, sid, cid = b[240:], 0, None, None, None, False
         while i < len(opts) and opts[i] != 255:
             if opts[i] == 0:
                 i += 1
@@ -444,6 +448,10 @@ class Dhcp:
                 msgtype = opts[i + 2]
             if code == 50 and ln == 4:
                 want = b2ip(opts[i + 2:i + 6])
+            if code == 54 and ln == 4:
+                sid = b2ip(opts[i + 2:i + 6])
+            if code == 61 and ln >= 2:
+                cid = True
             i += 2 + ln
         if want is None and b[12:16] != b"\0\0\0\0":
             want = b2ip(b[12:16])  # ciaddr: renewing
@@ -461,6 +469,13 @@ class Dhcp:
             else:
                 self.reply(xid, chaddr, self.addr, 2, self.lease)
         elif msgtype == 3:  # REQUEST
+            self.requests.append((sid, cid, b2ip(b[12:16])))
+            # RFC 2131 3.1: a REQUEST that names another server (or none)
+            # declines this one's offer; answered with silence, as udhcpd
+            # and Kea do (renewals, with ciaddr, name no server)
+            if b[12:16] == b"\0\0\0\0" and sid != self.sip:
+                self.events.append((now, "request naming server %s ignored" % sid))
+                return True
             self.requests_seen += 1
             n = self.requests_seen
             if self.ignore > 0:
@@ -504,6 +519,10 @@ def raw_suite(a):
     w.handlers.append(arp_responder)
 
     m = tail(a.console, r"TEST raw-ready", 300)
+    rq = list(dhcp.requests)
+    check(bool(rq) and rq[0][0] == GW and rq[0][1],
+          "the first DHCPREQUEST names the OFFER's server (option 54, the OFFER's siaddr being 0.0.0.0) and carries the client id (option 61)",
+          "no REQUEST" if not rq else "option 54 %s, option 61 %s" % (rq[0][0], "present" if rq[0][1] else "absent"))
     if not check(m is not None, "guest up (DHCP lease from the peer)"):
         return
     if a.rx_test == "none":

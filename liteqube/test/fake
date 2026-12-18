@@ -331,11 +331,15 @@ sudo)
   if [ -e "$SIM/sudo_password" ] && tr '\0' ' ' < "/proc/$PPID/cmdline" 2>/dev/null | grep -q " watch "; then
     echo "sudo: a password is required" >&2; exit 1; fi
   export FAKE_ROOT=1
+  case " $* " in *" $SIM/sys/"*|*" $SIM/systemd/"*) log "$*" ;; esac   # writes to sysfs and systemd's config, as root
   if [ -e "$SIM/fail_save_clients" ] && [ "${1-}" = tee ] && [ "${2-}" = "$SIM/lqstate/clients" ]; then
     cat > /dev/null; echo "fake: tee: $2: Read-only file system" >&2; exit 1; fi
   if [ -e "$SIM/interrupt_on_done" ] && [ "${1-}" = rm ] && [ "${3-}" = "$SIM/lqstate/clients" ]; then
     rm -f "$SIM/interrupt_on_done"; ctrl_c; fi
   "$@" ;;
+systemctl)
+  [ -n "${FAKE_ROOT-}" ] || { echo "systemctl: must be run as root" >&2; exit 1; }
+  log "$*" ;;
 qubes-policy-lint)
   [ "$*" = - ] || { echo "fake lint: want the policy on stdin" >&2; exit 2; }
   cat > "$SIM/linted"

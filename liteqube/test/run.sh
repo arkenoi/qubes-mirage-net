@@ -9,7 +9,7 @@ S=${LQ_SCRIPT:-$T/../lq-mirage-net.sh}   # LQ_SCRIPT: another version, for negat
 W=${WORKDIR:-$(mktemp -d)}
 mkdir -p "$W/bin"
 for c in qvm-check qvm-ls qvm-create qvm-prefs qvm-start qvm-shutdown qvm-pci qvm-run qvm-features qubes-prefs \
-         lspci sudo xl sleep qubes-policy-lint qvm-kill qvm-remove qvm-tags qvm-copy-to-vm setsid notify-send; do
+         lspci sudo xl sleep systemctl qubes-policy-lint qvm-kill qvm-remove qvm-tags qvm-copy-to-vm setsid notify-send; do
     ln -sf "$T/fake" "$W/bin/$c"
 done
 export PATH="$W/bin:$PATH"
@@ -41,12 +41,13 @@ fresh() {
     echo core-net > "$SIM/netvm/core-fw"; echo core-net > "$SIM/netvm/vault"
     touch "$SIM/running/core-net" "$SIM/running/core-fw"
     local d=$SIM/sys/bus/pci/devices nic=dom0_57_00.0
-    mkdir -p "$d/0000:00:1c.4" "$d/0000:57:00.0" "$d/0000:00:14.3"; echo 87 > "$d/0000:00:1c.4/secondary_bus_number"
+    mkdir -p "$d/0000:00:1c.4" "$d/0000:57:00.0/link" "$d/0000:00:14.3"; echo 87 > "$d/0000:00:1c.4/secondary_bus_number"
+    echo 1 > "$d/0000:57:00.0/link/l1_2_aspm"   # dom0 Linux's per-link ASPM control: L1.2 on
     if [ "${R43:-}" = 1 ]; then touch "$SIM/r43"; nic=dom0_00_1c.4-00_00.0; fi
     echo "core-net|no-strict-reset=True" > "$SIM/assign_${nic}"
     echo "core-net|no-strict-reset=True" > "$SIM/assign_dom0_00_14.3"
     export LQ_MIRAGE_NET_STATE="$SIM/lqstate" LQ_MIRAGE_NET_KDIR="$SIM/kdir" LQ_MIRAGE_NET_SYSFS="$SIM/sys"
-    export LQ_MIRAGE_NET_POLICY_DIR="$SIM/policy.d" LQ_MIRAGE_NET_LOGDIR="$SIM/logs"
+    export LQ_MIRAGE_NET_POLICY_DIR="$SIM/policy.d" LQ_MIRAGE_NET_LOGDIR="$SIM/logs" LQ_MIRAGE_NET_SYSTEMD_DIR="$SIM/systemd"
     mkdir -p "$SIM/policy.d" "$SIM/logs" "$SIM/prefs/default-dvm"
     echo True > "$SIM/prefs/default-dvm/template_for_dispvms"   # the default disposable template
     # core-net-u's console: an earlier boot (with an error), then this one
@@ -993,6 +994,106 @@ fresh watchend "${GOOD}"
 LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=2s trial; w=$(field watcher)
 ok 'waitfor "! marker && on core-net && ! alive $w" 20 && ! grep -q "its watcher stopped" "$SIM/log"' \
    "a watcher that rolls back at the trial's end: no such notice"
+
+# ASPM L1.2 on the NIC's PCIe link (the I226 drops frames while it wakes
+# from it; only dom0 can turn it off)
+aspmf() { echo "$SIM/sys/bus/pci/devices/0000:57:00.0/link/l1_2_aspm"; }
+dropin() { echo "$SIM/systemd/qubes-vm@core-net-u.service.d/30-lq-mirage-net-aspm.conf"; }
+writes() { grep -c "^sudo tee $(aspmf)\$" "$SIM/log"; }   # the fake's sudo logs a write to sysfs
+fresh aspm 'link=down uplink=[none] mac=x' "${GOOD}"
+bash "$S" check > "$SIM/out" 2>&1
+ok 'grep -q "^dom0:57_00.0: ASPM L1.2 on on its link (switch, try and .* aspm turn it off" "$SIM/out"' "check: ASPM L1.2 on the NIC's link shown as on"
+switch; r=$?
+ok '[ $r = 0 ] && on core-net-u && [ "$(cat "$(aspmf)")" = 0 ] && [ "$(writes)" = 2 ] &&
+    grep -q "^ASPM L1.2 off on 0000:57:00.0.s link (the I226" "$SIM/out" && outbefore "+ qvm-start core-net-u" "ASPM L1.2 off on"' \
+   "switch: ASPM L1.2 turned off on the NIC's link (1, then 0, as root) once core-net-u has started"
+ok 'grep -qxF "ExecStartPost=-+/bin/sh -c '"'"'echo 1 > $(aspmf); echo 0 > $(aspmf)'"'"'" "$(dropin)" && grep -qx "\[Service\]" "$(dropin)" &&
+    grep -q "^systemctl daemon-reload" "$SIM/log" && grep -q "off again whenever core-net-u autostarts" "$SIM/out"' \
+   "switch: a drop-in for qubes-vm@core-net-u.service does it again when core-net-u autostarts at boot"
+bash "$S" check > "$SIM/out" 2>&1
+ok 'grep -q "^dom0:57_00.0: ASPM L1.2 off on its link" "$SIM/out" && grep -q "^== $(dropin): turns ASPM L1.2 off" "$SIM/out"' "check: then shown as off, and the drop-in"
+echo 1 > "$(aspmf)"   # as after a restart of dom0
+bash "$S" aspm > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net-u && [ "$(cat "$(aspmf)")" = 0 ] && [ "$(writes)" = 4 ] && grep -q "^ASPM L1.2 off on 0000:57:00.0.s link" "$SIM/out"' \
+   "aspm while switched: L1.2 off again"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && [ "$(cat "$(aspmf)")" = 0 ] && [ ! -e "$(dropin)" ] && [ ! -e "$(dirname "$(dropin)")" ]' \
+   "rollback: L1.2 left off (a Linux core-net cannot turn it off either), the drop-in removed"
+switch; r=$?
+ok '[ $r = 0 ] && [ "$(writes)" = 6 ] && [ "$(cat "$(aspmf)")" = 0 ] && [ -e "$(dropin)" ]' \
+   "switch again, the file reading 0 already: written again, 1 then 0 (a reset may have left the link otherwise)"
+bash "$S" rollback > /dev/null 2>&1
+R43=1 fresh aspm43 'link=down uplink=[none] mac=x' "${GOOD}"
+switch; r=$?
+ok '[ $r = 0 ] && on core-net-u && [ "$(cat "$(aspmf)")" = 0 ] && grep -q "^ASPM L1.2 off on 0000:57:00.0.s link" "$SIM/out"' \
+   "switch on R4.3 (the NIC named by its path, through the bridge): L1.2 off on its link"
+bash "$S" rollback > /dev/null 2>&1
+fresh aspmkeep 'link=down uplink=[none] mac=x' "${GOOD}"
+LQ_MIRAGE_NET_ASPM=keep bash "$S" check > "$SIM/out" 2>&1
+ok 'grep -q "^dom0:57_00.0: ASPM L1.2 on on its link (LQ_MIRAGE_NET_ASPM=keep: left as it is)" "$SIM/out"' "check with LQ_MIRAGE_NET_ASPM=keep: says it stays"
+LQ_MIRAGE_NET_ASPM=keep switch; r=$?
+ok '[ $r = 0 ] && on core-net-u && [ "$(cat "$(aspmf)")" = 1 ] && [ "$(writes)" = 0 ] && [ ! -e "$(dropin)" ] && ! grep -q "ASPM" "$SIM/out"' \
+   "LQ_MIRAGE_NET_ASPM=keep: L1.2 left as it is, no drop-in"
+LQ_MIRAGE_NET_ASPM=keep bash "$S" aspm > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && [ "$(cat "$(aspmf)")" = 1 ]' "aspm with LQ_MIRAGE_NET_ASPM=keep: nothing done"
+bash "$S" rollback > /dev/null 2>&1
+LQ_MIRAGE_NET_ASPM=off bash "$S" status > "$SIM/out" 2>&1; r=$?
+ok '[ $r != 0 ] && grep -q "LQ_MIRAGE_NET_ASPM=off: l1.2-off or keep" "$SIM/out"' "LQ_MIRAGE_NET_ASPM: another value refused"
+fresh aspmnone 'link=down uplink=[none] mac=x' "${GOOD}"
+rm -rf "$SIM/sys/bus/pci/devices/0000:57:00.0/link"   # no per-link control (pcie_aspm=off, or no _OSC)
+switch; r=$?
+ok '[ $r = 0 ] && on core-net-u && grep -q "ASPM L1.2: dom0 has no per-link control for 0000:57:00.0" "$SIM/out" && [ ! -e "$(dropin)" ]' \
+   "no per-link ASPM control in dom0: switched anyway, said so, no drop-in"
+bash "$S" check > "$SIM/out" 2>&1
+ok 'grep -q "^dom0:57_00.0: ASPM L1.2 on its link: no per-link control in dom0 for 0000:57:00.0" "$SIM/out"' "check: no per-link control shown"
+bash "$S" rollback > /dev/null 2>&1
+fresh aspmro 'link=down uplink=[none] mac=x' "${GOOD}"
+chmod 444 "$(aspmf)"   # the write refused (the harness is not run as root)
+switch; r=$?
+ok '[ $r = 0 ] && on core-net-u && grep -q "ASPM L1.2: could not turn it off on 0000:57:00.0.s link" "$SIM/out" && [ ! -e "$(dropin)" ]' \
+   "L1.2 cannot be turned off: switched anyway, said so, no drop-in"
+chmod 644 "$(aspmf)"; bash "$S" rollback > /dev/null 2>&1
+fresh aspmtry 'link=down uplink=[none] mac=x' "${GOOD}"
+LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=1h trial; r=$?
+ok '[ $r = 0 ] && on core-net-u && [ "$(cat "$(aspmf)")" = 0 ] && [ -e "$(dropin)" ]' "try: L1.2 off on the NIC's link too, and the drop-in"
+bash "$S" rollback > /dev/null 2>&1
+ok '[ ! -e "$(dropin)" ]' "rollback after try: the drop-in removed"
+fresh aspmfail 'link=down uplink=[none]'
+bash "$S" aspm > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && [ "$(cat "$(aspmf)")" = 0 ] && on core-net && ! up core-net-u' "aspm before any switch: L1.2 off, no qube touched"
+
+# rollback restarts the running mirage firewalls it moved back (their uplink
+# may not follow core-net's return), after every client is back
+mfw() { mkdir -p "$SIM/prefs/$1"; echo True > "$SIM/prefs/$1/provides_network"; echo "$2" > "$SIM/prefs/$1/kernel"; }
+fresh fwrestart 'link=down uplink=[none] mac=x' "${GOOD}"
+mfw core-fw mirage-firewall; mfw vault mirage-firewall   # vault: on core-net, halted
+switch; bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-fw && ! saved && grep -q "^qvm-shutdown --wait --force core-fw$" "$SIM/log" &&
+    grep -q "^qvm-start core-fw$" "$SIM/log" && before "qvm-shutdown --wait --force core-fw" "qvm-start core-fw"' \
+   "rollback: a mirage firewall moved back is restarted (shut down, then started), and runs"
+ok 'before "--set core-fw netvm '"'core-net'"'" "qvm-shutdown --wait --force core-fw" && before "--set core-net autostart '"'True'"'" "qvm-shutdown --wait --force core-fw" &&
+    grep -q "core-fw: a mirage firewall (kernel mirage-firewall), restarting it" "$SIM/out"' \
+   "rollback: the restart comes last, after every client is back and autostart is set, and says why"
+ok '! grep -q "^qvm-start vault$" "$SIM/log" && ! up vault' "rollback: a halted mirage firewall is not started"
+fresh fwlinux 'link=down uplink=[none] mac=x' "${GOOD}"
+mfw core-fw 6.12.59-1.qubes.fc41
+switch; bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-fw && ! grep -q -- "--force core-fw" "$SIM/log"' "rollback: a Linux firewall is not restarted"
+fresh fwappvm 'link=down uplink=[none] mac=x' "${GOOD}"
+mkdir -p "$SIM/prefs/core-fw"; echo False > "$SIM/prefs/core-fw/provides_network"; echo mirage-tor > "$SIM/prefs/core-fw/kernel"
+switch; bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-fw && ! grep -q -- "--force core-fw" "$SIM/log"' "rollback: a mirage qube that serves no qube is not restarted"
+fresh fwnone 'link=down uplink=[none] mac=x' "${GOOD}"
+mfw core-fw mirage-firewall
+switch; LQ_MIRAGE_NET_RESTART_FW=none bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-fw && ! grep -q -- "--force core-fw" "$SIM/log"' "LQ_MIRAGE_NET_RESTART_FW=none: the mirage firewall left running"
+LQ_MIRAGE_NET_RESTART_FW=yes bash "$S" status > "$SIM/out" 2>&1; r=$?
+ok '[ $r != 0 ] && grep -q "LQ_MIRAGE_NET_RESTART_FW=yes: mirage or none" "$SIM/out"' "LQ_MIRAGE_NET_RESTART_FW: another value refused"
+fresh fwfail 'link=down uplink=[none] mac=x' "${GOOD}"
+mfw core-fw mirage-firewall
+switch; touch "$SIM/fail_start_core-fw"; bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && ! saved && autostart core-net True && grep -q "could not restart core-fw: qvm-shutdown --wait --force core-fw && qvm-start core-fw" "$SIM/out"' \
+   "rollback: a mirage firewall that does not start again: rollback done all the same, says how to start it"
 
 echo "SUMMARY ${passes} passed, ${fails} failed"
 exit $((fails > 0))

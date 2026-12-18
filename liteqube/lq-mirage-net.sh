@@ -9,6 +9,7 @@
 #                                               # (PCI_DEV as qvm-pci names it; R4.2's dom0:57_00.0 also works on R4.3)
 #   lq-mirage-net.sh status                     # qrexec liteqube.NetStatus (never starts the qube)
 #   lq-mirage-net.sh logs                       # consoles and the boot shim's lines
+#   lq-mirage-net.sh aspm                       # ASPM L1.2 off on the NIC's link (switch does it)
 #   lq-mirage-net.sh rollback                   # clients back to core-net
 #
 # A trial, to test a build and go back by itself:
@@ -47,6 +48,19 @@
 # (up to LQ_MIRAGE_NET_HALT_TIME, 60 seconds, then kills it) before it
 # starts it: a qube going down reads as running, and would not be started
 # again. Not if core-net serves a running qube: then it was not going down.
+# Once core-net-u has started, switch and try turn ASPM L1.2 off on the
+# NIC's PCIe link (the I226 drops frames while its link wakes from it; a
+# guest cannot change it), and put a drop-in in
+# /etc/systemd/system/qubes-vm@core-net-u.service.d that does it again
+# when core-net-u autostarts at boot (rollback removes it). aspm does it
+# by hand (after a restart of dom0 with core-net-u started by hand).
+# LQ_MIRAGE_NET_ASPM=keep leaves the link alone.
+# rollback restarts each qube it moved back that is a running mirage
+# firewall (provides_network, a kernel whose name has "mirage" in it):
+# a mirage firewall's uplink (fw-net's) was seen to stay dead after its
+# netvm went away and came back, until it restarted. The qubes behind it lose their
+# network for that while; Qubes connects them again once it is up.
+# LQ_MIRAGE_NET_RESTART_FW=none leaves them running as they are.
 #
 # Connection notifications: core-net-u calls liteqube.SignalWifi (dom0) as
 # core-net does, and liteqube.TorSetAP+NAME (core-tor) only with a network
@@ -157,6 +171,14 @@ PROBE_TIME=${LQ_MIRAGE_NET_PROBE_TIME:-300}
 START_S=${LQ_MIRAGE_NET_START_TIME:-180}
 # Seconds rollback waits for OLD to halt, if a switch had begun to shut it down
 HALT_S=${LQ_MIRAGE_NET_HALT_TIME:-60}
+# The NIC's PCIe link: l1.2-off turns ASPM L1.2 off once VM has started
+# (aspm_l12_off); keep leaves it as dom0 has it
+ASPM_MODE=${LQ_MIRAGE_NET_ASPM:-l1.2-off}
+RESTART_FW=${LQ_MIRAGE_NET_RESTART_FW:-mirage}
+# where aspm_boot_hook puts its drop-in for VM's autostart unit
+SYSTEMD_DIR=${LQ_MIRAGE_NET_SYSTEMD_DIR:-/etc/systemd/system}
+DROPIN_DIR=${SYSTEMD_DIR}/qubes-vm@${VM}.service.d
+DROPIN=${DROPIN_DIR}/30-lq-mirage-net-aspm.conf
 LOGDIR=${LQ_MIRAGE_NET_LOGDIR:-/var/log/xen/console}
 TRIALF=${STATE}/trial
 REPORTS=${STATE}/reports
@@ -188,6 +210,8 @@ TRIAL_S=$(secs_of "${TRIAL}") || die "LQ_MIRAGE_NET_TRIAL=${TRIAL}: a duration s
 [[ "${PROBE_TIME}" =~ ^[1-9][0-9]{0,4}$ ]] || die "LQ_MIRAGE_NET_PROBE_TIME=${PROBE_TIME}: seconds"
 [[ "${START_S}" =~ ^[1-9][0-9]{0,4}$ ]] || die "LQ_MIRAGE_NET_START_TIME=${START_S}: seconds"
 [[ "${HALT_S}" =~ ^[1-9][0-9]{0,4}$ ]] || die "LQ_MIRAGE_NET_HALT_TIME=${HALT_S}: seconds"
+case "${ASPM_MODE}" in l1.2-off|keep) ;; *) die "LQ_MIRAGE_NET_ASPM=${ASPM_MODE}: l1.2-off or keep" ;; esac
+case "${RESTART_FW}" in mirage|none) ;; *) die "LQ_MIRAGE_NET_RESTART_FW=${RESTART_FW}: mirage or none" ;; esac
 case "${ON_FAIL}" in rollback|stay) ;; *) die "LQ_MIRAGE_NET_ON_FAIL=${ON_FAIL}: rollback or stay" ;; esac
 # They go into the probe's shell script, between single quotes
 is_host() { local LC_ALL=C; [[ "$1" =~ ^[A-Za-z0-9.-]{1,253}$ ]]; }
@@ -352,6 +376,73 @@ assigned_to() {
         END { exit !found }'
 }
 
+# The I226's erratum (Linux 0325143b59c6, FreeBSD igc_disable_broken_l1_2):
+# its PCIe link takes longer to wake from ASPM L1.2 than its receive FIFO
+# lasts at 1 Gb/s, so frames are dropped (NetStatus: missed, with no_desc
+# 0). Linux's and FreeBSD's drivers turn L1.2 off for it (FreeBSD for the
+# I225 too), but a guest cannot (Xen's QEMU refuses config space above
+# 0xFF, where the bit is; a Linux core-net's own fix does nothing either),
+# so dom0 does, through Linux's per-link ASPM control. Seen on a NUC: 1.4%
+# of frames dropped, none once L1.2 was off, downloads 3 times faster; L1.1
+# can stay on. switch, try and aspm do it; for VM's autostart at dom0's
+# boot, aspm_boot_hook. Never fails the caller.
+aspm_file() { echo "${SYSFS}/bus/pci/devices/$1/link/l1_2_aspm"; }
+aspm_l12_off() {
+    local sbdf=$1 f
+    [ "${ASPM_MODE}" != keep ] || return 0
+    if [ -z "${sbdf}" ]; then echo "ASPM L1.2: the NIC's PCI address is not known: left as it is" >&2 || true; return 0; fi
+    f=$(aspm_file "${sbdf}")
+    if [ ! -e "${f}" ]; then
+        echo "ASPM L1.2: dom0 has no per-link control for ${sbdf} (${f}): left as it is; frames may be dropped (status: missed)" >&2 || true
+        return 0
+    fi
+    # 1, then 0, every time. The file shows the kernel's view of the link,
+    # and a 0 the kernel thinks is there already writes nothing; but when a
+    # qube that had the NIC stops, pciback restores its config space from
+    # the copy it took at boot, L1.2 on. The 1 makes the kernel write the
+    # link's config again, and the 0 then turns L1.2 off and sets the
+    # kernel's own lock against it (a later ASPM policy change keeps it
+    # off; a 0 read here does not show that lock).
+    echo 1 | sudo tee "${f}" > /dev/null 2>&1 || true
+    if echo 0 | sudo tee "${f}" > /dev/null 2>&1 && [ "$(cat "${f}" 2>/dev/null)" = 0 ]; then
+        echo "ASPM L1.2 off on ${sbdf}'s link (the I226 drops frames while it wakes from it; until dom0 restarts)" || true
+        aspm_boot_hook "${f}" || true
+    else
+        echo "ASPM L1.2: could not turn it off on ${sbdf}'s link (${f}): frames may be dropped (status: missed)" >&2 || true
+    fi
+    return 0
+}
+# dom0's restart undoes it, and VM then autostarts (qubesd runs
+# qubes-vm@VM.service at boot) without this script: a drop-in for that
+# unit does the same once VM has started ("+": as root, whatever the
+# unit's user; "-": it never fails the start). rollback removes it. Not
+# for a start by hand after a dom0 restart: aspm does it then.
+aspm_boot_hook() {
+    local f=$1 want
+    want=$(printf '%s\n' "# lq-mirage-net.sh: ASPM L1.2 off on the NIC's link once ${VM} has started at boot (rollback removes this)" \
+        "[Service]" "ExecStartPost=-+/bin/sh -c 'echo 1 > ${f}; echo 0 > ${f}'")
+    [ "$(cat "${DROPIN}" 2>/dev/null)" != "${want}" ] || return 0
+    if sudo mkdir -p "${DROPIN_DIR}" && printf '%s\n' "${want}" | sudo tee "${DROPIN}" > /dev/null; then
+        sudo systemctl daemon-reload > /dev/null 2>&1 || true
+        echo "ASPM L1.2: off again whenever ${VM} autostarts at dom0's boot (${DROPIN})" || true
+    else
+        echo "ASPM L1.2: could not write ${DROPIN}: after dom0 restarts, run $0 aspm" >&2 || true
+    fi
+    return 0
+}
+aspm_boot_unhook() {
+    [ -e "${DROPIN}" ] || return 0
+    sudo rm -f "${DROPIN}" || return 0
+    sudo rmdir "${DROPIN_DIR}" 2> /dev/null || true
+    sudo systemctl daemon-reload > /dev/null 2>&1 || true
+}
+cmd_aspm() {
+    local nics d n=0
+    nics=$(find_nic) || die "could not list dom0's PCI devices (qvm-pci list failed)"
+    for d in ${nics}; do aspm_l12_off "$(sbdf_of "${d}")"; n=$((n + 1)); done
+    [ "${n}" != 0 ] || die "no supported NIC in dom0's PCI devices"
+}
+
 cmd_check() {
     echo "== Qubes"; cat /etc/qubes-release 2>/dev/null || true
     # xl needs root
@@ -361,7 +452,21 @@ cmd_check() {
     echo "== qvm-pci"; qvm-pci list --with-sbdf 2>/dev/null || qvm-pci list || echo "(qvm-pci list failed)"
     local nics d; nics=$(find_nic) || nics="(qvm-pci list failed)"
     echo "== candidate NIC(s): ${nics:-none}"
-    for d in ${nics}; do check_dev "${d}" || true; done
+    local sb a hint="switch, try and $0 aspm turn it off: the I226 drops frames while it wakes"
+    [ "${ASPM_MODE}" != keep ] || hint="LQ_MIRAGE_NET_ASPM=keep: left as it is"
+    for d in ${nics}; do
+        check_dev "${d}" || true
+        [[ "${d}" == dom0:* ]] || continue   # not a device: qvm-pci list failed
+        sb=$(sbdf_of "${d}")
+        if [ -z "${sb}" ]; then echo "${d}: ASPM L1.2: its PCI address is not known"; continue; fi
+        a=$(cat "$(aspm_file "${sb}")" 2>/dev/null || true)
+        case "${a}" in
+            0) echo "${d}: ASPM L1.2 off on its link" ;;
+            1) echo "${d}: ASPM L1.2 on on its link (${hint})" ;;
+            *) echo "${d}: ASPM L1.2 on its link: no per-link control in dom0 for ${sb}" ;;
+        esac
+    done
+    if [ -e "${DROPIN}" ]; then echo "== ${DROPIN}: turns ASPM L1.2 off when ${VM} autostarts"; fi
     echo "== qubes using ${OLD} as netvm: $(clients_of "${OLD}" | tr '\n' ' ')"
     echo "== ${OLD}: $(qvm-prefs "${OLD}" virt_mode 2>/dev/null) memory=$(qvm-prefs "${OLD}" memory 2>/dev/null)"
     echo "== clockvm=$(qubes-prefs clockvm) updatevm=$(qubes-prefs updatevm) default_netvm=$(qubes-prefs default_netvm)"
@@ -524,13 +629,14 @@ wait_healthy() {
 # failure returns 1 (set -e does not apply in a function called from "if")
 # and the caller rolls back.
 switch_over() {
-    local clients=$1 c
+    local clients=$1 sbdf=$2 c
     for c in ${clients}; do run qvm-prefs --quiet --set "${c}" netvm '' || return 1; done
     # for rollback: OLD may still be going down when this stops (a Ctrl-C,
     # or qvm-shutdown giving up); removed once the switch is done
     boot_id | sudo tee "${STATE}/old-stopping" > /dev/null || return 1
     run qvm-shutdown --wait "${OLD}" || return 1
     start_limited "${VM}" || return 1
+    aspm_l12_off "${sbdf}" || true
     wait_healthy || return 1
     for c in ${clients}; do run qvm-prefs --quiet --set "${c}" netvm "${VM}" || return 1; done
 }
@@ -613,7 +719,7 @@ EOT
     # interrupted (Ctrl-C while waiting, a closed terminal, or the pipe to a
     # "| tee" that died with it): back to OLD, as on a failure
     trap 'rollback_after "interrupted"' INT TERM HUP PIPE
-    switch_over "${clients}" || rollback_after "switch failed (see: $0 logs)"
+    switch_over "${clients}" "$(sbdf_of "${dev}")" || rollback_after "switch failed (see: $0 logs)"
     if [ "${mode}" = switch ]; then
         autostart_to_vm || rollback_after "${AUTOSTART_FAILED}"
     else
@@ -1341,6 +1447,25 @@ old_halt() {
     qvm-check --quiet "${OLD}" 2>/dev/null && ! qvm-check --quiet --running "${OLD}" 2>/dev/null
 }
 
+# rollback's last step: restart the mirage firewalls among QUBES (running,
+# provides_network, "mirage" in their kernel's name). Never fails: rollback
+# is done by then.
+restart_mirage_fws() {
+    local c k
+    [ "${RESTART_FW}" = mirage ] || return 0
+    for c in "$@"; do
+        qvm-check --quiet --running "${c}" 2>/dev/null || continue
+        [ "$(qvm-prefs -- "${c}" provides_network 2>/dev/null)" = True ] || continue
+        k=$(qvm-prefs -- "${c}" kernel 2>/dev/null) || continue
+        case "${k}" in *mirage*) ;; *) continue ;; esac
+        echo "${c}: a mirage firewall (kernel ${k}), restarting it: its uplink may not follow ${OLD}'s return; the qubes behind it are without network until it is up (LQ_MIRAGE_NET_RESTART_FW=none: not)"
+        if ! { run qvm-shutdown --wait --force "${c}" && run qvm-start "${c}"; }; then
+            echo "could not restart ${c}: qvm-shutdown --wait --force ${c} && qvm-start ${c}" >&2
+        fi
+    done
+    return 0
+}
+
 cmd_rollback() {
     local clients c n failed="" auto_failed=""
     # test's disposable goes (it is not moved to OLD)
@@ -1393,6 +1518,7 @@ cmd_rollback() {
     done
     run qvm-prefs --quiet --set "${VM}" autostart False || true
     run qvm-prefs --quiet --set "${OLD}" autostart True || auto_failed=1
+    aspm_boot_unhook || true
     if [ -n "${failed}" ]; then
         echo "some qubes are not back on ${OLD}; fix that, then run $0 rollback again" >&2
         return 1
@@ -1405,6 +1531,7 @@ cmd_rollback() {
     # above it stays, and status says so
     sudo rm -f "${STATE}/clients" "${STATE}/old-stopping" "${TRIALF}"
     echo "back on ${OLD}; ${VM} keeps its NIC assignment (it can only start while ${OLD} is down)"
+    restart_mirage_fws ${clients}
 }
 
 # "exit" on the line of "esac": bash has read it before the command runs,
@@ -1419,6 +1546,7 @@ case "${1:-}" in
     test)     lock; cmd_test ;;
     status)   cmd_status ;;
     logs)     cmd_logs ;;
+    aspm)     cmd_aspm ;;
     collect)  lock; collect manual || die "could not save in ${REPORTS}" ;;
     report)   shift; lock; cmd_report "$@" ;;
     # as when switch rolls back: no Ctrl-C, hangup or broken pipe stops it

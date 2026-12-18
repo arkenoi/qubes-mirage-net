@@ -3,7 +3,7 @@
 # slirp (TCP/UDP/DHCP through QEMU's user network), the raw-frame driver
 # suite in each RX layout, the router suite (also under a hostile lease),
 # the patched ring and netback built natively against a client the test
-# plays, the connection notifier against a fake clock, the boot shim, and the dom0
+# plays, the connection notifier and the memory policy against a fake clock, the boot shim, and the dom0
 # script against fake Qubes tools. Builds first.
 # Prints one PASS/FAIL line per suite; exit 1 if any failed.
 set -uo pipefail
@@ -33,6 +33,7 @@ suite router-idle "$Q/test-peer.sh" router-idle
 suite ring "$Q/test-ring.sh"
 suite netback "$Q/test-netback.sh"
 suite notify "$Q/test-notify.sh"
+suite memory "$Q/test-memory.sh"
 suite hvmboot "$Q/../hvmboot/test/run.sh" "$Q/../unikernel/dist/qubes-net.xen"
 suite dom0-script "$Q/../liteqube/test/run.sh"
 echo "logs in $W"

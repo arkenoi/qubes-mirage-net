@@ -1,0 +1,43 @@
+charrua-client 2.1.1: the DHCPREQUEST names the server of the OFFER
+
+offer put the OFFER's siaddr (BOOTP's "next server", which many servers
+set to 0.0.0.0 or to another host) in the REQUEST's server identifier
+(option 54). RFC 2131 3.1 and 4.3.1: a server not named there takes the
+REQUEST as a decline of its offer, and does not answer, so no lease ever
+comes: what a real LAN showed (OFFER, REQUEST, silence). Now option 54
+is the OFFER's own, left out if the OFFER has none (as upstream charrua
+3.2.1 does, PR #157). The REQUEST also carries the client identifier
+the DISCOVER sent (RFC 2131 4.4.1), so the server finds the same lease.
+The same function makes renewals (from the ACK's options), so they name
+the server too.
+
+charrua is ISC-licensed (see its LICENSE.md); qubes-mirage-net applies
+this from unikernel/Makefile.user and test-virtio/Makefile.user.
+
+--- a/client/dhcp_client.ml
++++ b/client/dhcp_client.ml
+@@ -126,14 +126,21 @@
+   })
+ 
+ (* respond to an incoming DHCPOFFER. *)
+-let offer (t : t) ~xid ~chaddr ~server_ip ~request_ip ~offer_options:_ =
++let offer (t : t) ~xid ~chaddr ~server_ip ~request_ip ~offer_options =
+   let open Dhcp_wire in
+   (* TODO: make sure the offer contains everything we expect before we accept it *)
++  (* RFC 2131 3.1/4.3.1: the server identifier is the OFFER's option 54, not
++     its siaddr (BOOTP's next server, often 0.0.0.0 or another host); a
++     server not named treats the REQUEST as a decline and does not answer.
++     And the client identifier the DISCOVER sent (RFC 2131 4.4.1). *)
++  let server_id = match find_server_identifier offer_options with
++    | Some s -> [ Server_identifier s ]
++    | None -> []
++  in
+   let options = [
+     Message_type DHCPREQUEST;
+     Request_ip request_ip;
+-    Server_identifier server_ip;
+-  ] @ t.options
++  ] @ server_id @ [ Client_id (Hwaddr t.srcmac) ] @ t.options
+   in
+   let options =
+     match t.request_options with
