@@ -27,9 +27,20 @@ let () =
   at_s 4.9; ignore (step t);
   ok (!collections = 1) "4.9 s after it: none yet";
   at_s 5.0; ignore (step t);
-  ok (!collections = 2) "5 s after it: the next one";
-  for i = 1 to 3600 do at_s (5.0 +. float i *. 0.1); ignore (step t) done;
-  ok (!collections = 2 + 72) "6 min of packets every 0.1 s, stuck at 25%: one per 5 s";
+  ok (!collections = 1) "5 s after it: none, as it freed nothing (the next waits 10 s)";
+  at_s 10.0; ignore (step t);
+  ok (!collections = 2) "10 s after it: the next one";
+  for i = 1 to 3600 do clock := Int64.add 10_000_000_000L (Int64.mul (Int64.of_int i) 100_000_000L); ignore (step t) done;
+  ok (!collections = 9)
+    "6 min of packets every 0.1 s, stuck at 25%, nothing freed: waits of 20, 40, then 60 s (at 30, 70, 130, 190, 250, 310, 370 s)";
+  at_s 400.; ignore (step t); ok (!collections = 9) "30 s after the last: none (the wait is 60 s)";
+  at_s 430.; after := 0.27; ignore (step t);
+  ok (!collections = 10) "60 s after: one, and it frees 2 points";
+  at_s 435.; free := 0.25; after := 0.25; ignore (step t);
+  ok (!collections = 11) "... so the next comes 5 s later again";
+  at_s 440.; free := 0.30; ignore (step t);
+  at_s 441.; free := 0.25; ignore (step t);
+  ok (!collections = 12) "one that freed nothing (wait 10 s), then memory above 25% for a moment: back to 5 s (6 s after the last)";
   (* critical *)
   let t = Memory_policy.create () in
   collections := 0; at_s 0.; free := 0.10; after := 0.10;

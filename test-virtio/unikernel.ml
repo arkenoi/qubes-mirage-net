@@ -45,6 +45,14 @@ let idle_poll_ms =
   let doc = Arg.info ~doc:"the uplink's poll interval after a second without traffic" [ "idle-poll-ms" ] in
   Mirage_runtime.register_arg Arg.(value & opt int Igc.Nic.default_idle_poll_ms doc)
 
+let alloc_profile =
+  let doc =
+    Arg.info
+      ~doc:"Sample OCaml's allocations at this rate (samples per word, 1e-5 is light; 0, the default: off) and show where they come from (netcore/alloc_prof.ml)."
+      [ "alloc-profile" ]
+  in
+  Mirage_runtime.register_arg Arg.(value & opt float 0. doc)
+
 let client_gro =
   let doc = Arg.info ~doc:"router mode: coalesce uplink TCP segments for the test client (Gro)" [ "client-gro" ] in
   Mirage_runtime.register_arg Arg.(value & opt bool false doc)
@@ -1382,6 +1390,8 @@ module Main (Client : Mirage_net.S) = struct
               !Netcore.Verify.nic_checked c.gso_frames c.gso_refused c.gro_frames c.gro_segments c.unparseable c.dns_redirected
               (Uplink.arp_drops uplink) (Uplink.write_errors uplink) (Int64.div (now ()) 1_000_000L)));
     every 10 (fun () -> mem "periodic");
+    Netcore.Alloc_prof.start (alloc_profile ());
+    every 10 (fun () -> if Netcore.Alloc_prof.enabled () then Log.info (fun m -> m "TEST alloc %a" Netcore.Alloc_prof.pp ()));
     Log.info (fun m -> m "TEST router-ready");
     fst (Lwt.wait ())
 

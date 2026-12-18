@@ -28,6 +28,22 @@ let nat_table_size =
   in
   Mirage_runtime.register_arg Arg.(value & opt int 16_384 doc)
 
+let alloc_profile =
+  let doc =
+    Arg.info
+      ~doc:"Sample OCaml's allocations at this rate (samples per word, 1e-5 is light; 0, the default: off) and show where they come from (netcore/alloc_prof.ml)."
+      [ "alloc-profile" ]
+  in
+  Mirage_runtime.register_arg Arg.(value & opt float 0. doc)
+
+let gc_space_overhead =
+  let doc =
+    Arg.info
+      ~doc:"OCaml's space_overhead (Gc.set; its default is 120): lower keeps less garbage, so the heap peaks lower, for more collector work."
+      [ "gc-space-overhead" ]
+  in
+  Mirage_runtime.register_arg Arg.(value & opt (some int) None doc)
+
 let idle_poll_ms =
   let doc =
     Arg.info
@@ -185,7 +201,7 @@ let status uplink router nat notifier () =
   Fmt.str
     "link=%s uplink=[%a] mac=%a rx_pkts=%lu tx_pkts=%lu rx_errors=%d rx_busy_drops=%d link_flaps=%d hw=[%a] offload=[%a] poll=[%a] bad_checksum=%d csum_offloaded=%d csum_by_nic=%d \
      gso_frames=%d gso_refused=%d gro_frames=%d gro_segments=%d unparseable=%d dns_redirected=%d arp_drops=%d link_down_drops=%d uplink_write_errors=%d \
-     tx_holds=%d tx_hold_timeouts=%d client_busy_drops=%d client_tx_null=%d client_tx_unreadable=%d log_held=%d async_errors=%d mem_free=%.0f%% gc=[%a] ocaml=[%a] nat=%a rx_oom_drops=%d %s"
+     tx_holds=%d tx_hold_timeouts=%d client_busy_drops=%d client_tx_null=%d client_tx_unreadable=%d log_held=%d async_errors=%d mem_free=%.0f%% gc=[%a] ocaml=[%a] nat=%a rx_oom_drops=%d%s %s"
     (Option.value ~default:"down" (Igc.Nic.link nic))
     Fmt.(option ~none:(any "none") Uplink.pp_addr)
     (Uplink.addr uplink) Macaddr.pp (Uplink.mac uplink) s.Mirage_net.rx_pkts s.Mirage_net.tx_pkts
@@ -199,6 +215,7 @@ let status uplink router nat notifier () =
     Memory_pressure.pp_gc ()
     Memory_pressure.pp_ocaml ()
     Netcore.My_nat.pp_summary nat (Igc.Nic.rx_oom_drops nic)
+    (if Netcore.Alloc_prof.enabled () then Fmt.str " alloc=[%a]" Netcore.Alloc_prof.pp () else "")
     (notify_status notifier)
 
 let rec every seconds f =
@@ -304,6 +321,12 @@ let start () =
           in
           let resolver = Router.dns_resolver router in
           let* () = Dao.set_iptables_error qubesDB "" in
+          Netcore.Alloc_prof.start (alloc_profile ());
+          Option.iter
+            (fun o ->
+              Gc.set { (Gc.get ()) with space_overhead = o };
+              Log.info (fun f -> f "GC space_overhead %d" o))
+            (gc_space_overhead ());
           Command.status := status uplink router nat notifier;
           Memory_pressure.init ();
           Lwt.async (fun () ->

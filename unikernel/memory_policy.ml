@@ -13,6 +13,13 @@
    memory went from 34% free (after a collection) to none within 4 s of a
    burst, while the next collection was still 5 s away, and the unikernel
    died (Out_of_memory allocating a receive buffer).
+   Between [critical_below] and [ok_above], a collection that frees less
+   than a point doubles the wait for the next, up to [max_interval_ns]:
+   on the hardware, with the NAT table full, free memory stayed at 16% for
+   hours, and a collection every 5 s freed nothing (OCaml 5 keeps the heap
+   it frees for itself; only Gc.compact, not used, gives it back). One
+   that frees a point or more, or memory above [ok_above], sets it back to
+   [interval_ns].
 
    The limit is time, not packets. On real hardware, after hours of
    torrent traffic, the free fraction stayed at the threshold (25%)
@@ -31,6 +38,8 @@ type t = {
   interval_ns : int64;
   critical_interval_ns : int64;
   urgent_interval_ns : int64;
+  max_interval_ns : int64;
+  mutable wait_ns : int64;  (* the wait for the next one between the thresholds, while ok *)
   mutable state : state;
   mutable last : int64 option;  (* when the last forced collection began *)
   mutable forced : int;
@@ -40,21 +49,26 @@ type t = {
 }
 
 let create ?(ok_above = 0.25) ?(critical_below = 0.12) ?(interval_ns = 5_000_000_000L)
-    ?(critical_interval_ns = 1_000_000_000L) ?(urgent_interval_ns = 100_000_000L) () =
-  { ok_above; critical_below; interval_ns; critical_interval_ns; urgent_interval_ns; state = `Ok; last = None;
+    ?(critical_interval_ns = 1_000_000_000L) ?(urgent_interval_ns = 100_000_000L)
+    ?(max_interval_ns = 60_000_000_000L) () =
+  { ok_above; critical_below; interval_ns; critical_interval_ns; urgent_interval_ns; max_interval_ns;
+    wait_ns = interval_ns; state = `Ok; last = None;
     forced = 0; forced_ns = 0L; before = 0.; after = 0. }
 
 (* [free ()] is the free fraction now; [collect ()] collects and returns
    it after; [now ()] is a monotonic clock in ns. *)
 let status t ~now ~free ~collect =
   let f = free () in
-  if f > t.ok_above then t.state <- `Ok
+  if f > t.ok_above then begin
+    t.state <- `Ok;
+    t.wait_ns <- t.interval_ns
+  end
   else begin
     let urgent = f < t.critical_below in
     if urgent then t.state <- `Memory_critical;
     let wait =
       if urgent then t.urgent_interval_ns
-      else match t.state with `Memory_critical -> t.critical_interval_ns | `Ok -> t.interval_ns
+      else match t.state with `Memory_critical -> t.critical_interval_ns | `Ok -> t.wait_ns
     in
     let t0 = now () in
     let due = match t.last with None -> true | Some l -> Int64.sub t0 l >= wait in
@@ -65,7 +79,10 @@ let status t ~now ~free ~collect =
       t.forced_ns <- Int64.add t.forced_ns (Int64.sub (now ()) t0);
       t.before <- f;
       t.after <- after;
-      t.state <- (if after < t.critical_below then `Memory_critical else `Ok)
+      t.state <- (if after < t.critical_below then `Memory_critical else `Ok);
+      if not urgent then
+        t.wait_ns <-
+          (if after -. f < 0.01 then min t.max_interval_ns (Int64.mul 2L t.wait_ns) else t.interval_ns)
     end
   end;
   t.state

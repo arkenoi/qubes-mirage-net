@@ -109,7 +109,10 @@ below 25%, and on the hardware (see *First runs*) the heap sat at exactly
 frames missed (how much of the 68 to 72% of the vCPU then is not known;
 most of it was still there without them). Now
 (`unikernel/memory_policy.ml`, pure, with its own test) a collection is
-forced at most once every 5 s, once a second while critical; below 12%
+forced at most once every 5 s (a collection that frees less than a point
+doubles the wait, up to 60 s, until one frees more or memory is above
+25% again: with the NAT table full, free memory stayed at 16% for hours
+and every collection freed nothing), once a second while critical; below 12%
 free, even before any collection, traffic is dropped at once and a
 collection forced at most every 100 ms (the 5 s limit let the third trial
 run out of memory, see *First runs*). A frame whose buffer cannot be
@@ -117,9 +120,22 @@ allocated is dropped (`rx_oom_drops`), with a collection at most every
 100 ms, instead of ending the unikernel. `liteqube.NetStatus` shows their count, their total time and the last
 one's free memory before and after (`gc=[...]`); `ocaml=[...]`, OCaml's own
 collections since boot and the words allocated, in millions (minor,
-promoted, major; and the heap's size); `nat=NAT{tcp:N/MAX udp:N/MAX
-icmp:N/MAX}`, the NAT table's entries in use. EXPERIMENTAL: the 100 ms
-path, `rx_oom_drops` and `nat=` have not run on Xen yet.
+promoted, major; and the heap's size); `arena_mb` and `free_mb` inside it, malloc's arena (OCaml's heap, its
+minor heap and every Cstruct buffer) and what is free in it;
+`nat=NAT{tcp:N/MAX udp:N/MAX icmp:N/MAX}`, the NAT table's entries in
+use. OCaml 5 keeps the heap space a collection frees for its own reuse:
+on the hardware OCaml's heap halved (2.9 to 1.6 million words) while free
+memory stayed at 16%, so the guest stays at its peak use; only
+`Gc.compact` gives it back, which this runtime does not survive (see
+qubes-mirage-tor). `--gc-space-overhead=N` (OCaml's default 120) trades
+collector work for a lower peak. `--alloc-profile=RATE` (1e-5 is light)
+samples OCaml's allocations (`Gc.Memprof`, `netcore/alloc_prof.ml`) and
+adds `alloc=[samples=N words~W sites=[...] owners=[...]]`: the top
+allocation sites, and the first frame outside Lwt and the standard
+library of each. EXPERIMENTAL: the 100 ms path and `rx_oom_drops` held
+on Xen through a night of torrents (no frame dropped for lack of memory,
+up to 35000 frames a second in); the backoff, `arena_mb`,
+`--gc-space-overhead` and `--alloc-profile` have not run on Xen yet.
 
 ## Build
 
@@ -566,6 +582,13 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   (15.6 KB) per frame forwarded (18.3 thousand million words for 9.4
   million frames), the likely cause of the CPU cost per frame: not yet
   found where.
+- **Fourth trial (from 2026-12-18 22:09), with those fixes:** torrents,
+  the NAT table full (`tcp:12288/12288 udp:4096/4096`). In one minute 2.1
+  million frames in (about 35000 a second), `rx_oom_drops` 0, `missed`
+  +337, the forced collections 1.2 s of that minute; free memory then
+  stayed at 15 to 16% for hours, with a collection every 5 s freeing
+  nothing, while OCaml's heap halved: a plateau, not a leak, at the
+  guest's peak use (see *Memory*).
 - **Frames dropped by the NIC, about 1.4%: the I226's ASPM L1.2 erratum,
   worked around in dom0.** Its missed-frame counter (`missed`: no room in
   its receive FIFO, 34 KB by default) went on growing with `no_desc` at 0, so
@@ -1053,7 +1076,7 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   debounce and rate limit, 11 of the first 13 failed; the 4 added with the
   fixes below fail against the notifier before them (91a8df6).
 - **memory** (`test-memory.sh`, a native build): `unikernel/memory_policy.ml`
-  against a fake clock and a fake heap, 21 checks: nothing forced above 25%
+  against a fake clock and a fake heap, 26 checks: nothing forced above 25%
   free; at 25%, one collection, then none for 5 s (100000 packets), the
   next at 5 s, one per 5 s over 6 minutes stuck there; below 12% after
   one, critical (traffic dropped); while critical between 12% and 25%,
@@ -1063,6 +1086,10 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   critical and collected at once, not 3 s later); back above 25%, ok at
   once with no collection; the count, time and before/after figures kept.
   Without the 100 ms path, 7 checks fail; without "critical at once", 1.
+  The backoff: stuck at 25% with nothing freed, waits of 10, 20, 40, then
+  60 s over 6 minutes; a collection that frees 2 points, the next 5 s
+  later; memory above 25% for a moment, back to 5 s. Without the backoff,
+  7 fail; without its cap, 5; without either reset, 1 or 2 (26 checks).
 - **router-hostile** (`test-peer.sh router-hostile`): a second client
   (10.137.0.51, logging whatever reaches it) and a lease whose gateway and
   resolver are that client's address. Neither the first client's packet to

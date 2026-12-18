@@ -4,8 +4,8 @@
    The firewall treats < 50% free as pressure (a full GC on every packet)
    and < 60% free after GC as critical (drop packets). Here, as in
    qubes-mirage-tor where those thresholds dropped traffic in a healthy VM:
-   at or below 25% free, run a full major GC (at most once every 5 s, 1 s
-   while critical; below 12% free, critical at once and at most every
+   at or below 25% free, run a full major GC (at most once every 5 s,
+   longer, up to 60 s, while they free nothing; 1 s while critical; below 12% free, critical at once and at most every
    100 ms: see memory_policy.ml); if still below 12% free, report
    critical, and client and uplink packets are dropped until memory
    recovers. Under QEMU the OCaml
@@ -61,6 +61,10 @@ let pp_gc ppf () =
 let pp_ocaml ppf () =
   let g = Gc.quick_stat () in
   let m w = w /. 1e6 in
-  Fmt.pf ppf "minor_gcs=%d major_gcs=%d minor_mw=%.1f promoted_mw=%.1f major_mw=%.1f heap_mw=%.1f"
+  (* and malloc's arena (where OCaml's heap, its minor heap and every
+     Cstruct buffer live): its size and what is free in it, in MB *)
+  let x = Xen_os.Memory.quick_stat () in
+  let mb w = float_of_int w *. 8. /. 1048576. in
+  Fmt.pf ppf "minor_gcs=%d major_gcs=%d minor_mw=%.1f promoted_mw=%.1f major_mw=%.1f heap_mw=%.1f arena_mb=%.1f free_mb=%.1f"
     g.Gc.minor_collections g.Gc.major_collections (m g.Gc.minor_words) (m g.Gc.promoted_words)
-    (m g.Gc.major_words) (m (float_of_int g.Gc.heap_words))
+    (m g.Gc.major_words) (m (float_of_int g.Gc.heap_words)) (mb x.Xen_os.Memory.heap_words) (mb x.free_words)
