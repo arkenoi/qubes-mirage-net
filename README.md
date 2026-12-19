@@ -56,10 +56,30 @@ kernelopts is non-empty). So:
 
 | | MB |
 |---|---|
-| unikernel (guest) | 64 (floor about 32, not measured on Xen) |
-| stubdomain (libxl default) | 128 |
+| unikernel (guest) | 64; 48 next (with the two options below, 23 MB in use at most over hours of torrents) |
+| stubdomain | 128 (libxl's default); 96 held a night of torrents (`qvm-prefs core-net-u stubdom_mem 96`) |
 | VGA | 0 (`video-model none`) |
-| **total** | **about 192**, against about 528 for core-net today (384 + 128 + 16 VGA) |
+| **total** | **about 192**, about 160 with the smaller stubdomain, against about 528 for core-net today (384 + 128 + 16 VGA) |
+
+Qubes' own accounting asks for 16 MB more for video for every HVM it
+starts (`qubes/vm/qubesvm.py`), `video-model none` or not; what libxl then
+gives the stubdomain for it was not measured.
+
+On the hardware, with the defaults, the heap's peak grew with each burst
+of torrent traffic (OCaml's heap to 29 MB, 51 of the 58.4 MB arena in
+use) and stayed there; with `--gc-space-overhead=80 --nat-table-size=8192`
+it stayed at 14 MB (23 MB in use) through more traffic and the night
+(*First runs*, sixth trial). The 32 MB recommended for
+qubes-mirage-firewall was not reliable on the same machine: random
+failures there went away at 64 MB. Its memory check, read in the code and
+not measured, explains how a small guest gets stuck: on every packet it
+reads free memory with `Xen_os.Memory.stat`, whose `mallinfo()` walks
+every chunk of malloc's arena (each frame buffer and each OCaml heap pool
+is one), and at or below 20% free it forces a full collection for that
+packet and drops it if that frees too little (`Qubes.Misc.check_memory`,
+mirage-qubes; `dispatcher.ml`). Once OCaml holds its peak, collections
+free little, so after one burst past 80% use it may collect and drop on
+every packet. Not reported upstream.
 
 Under QEMU the OCaml heap stays near 2 MB; the NIC's rings and buffers
 (about 2.5 MB) are allocated outside it. The rest is bounded by: the NAT
@@ -132,10 +152,13 @@ collector work for a lower peak. `--alloc-profile=RATE` (1e-5 is light)
 samples OCaml's allocations (`Gc.Memprof`, `netcore/alloc_prof.ml`) and
 adds `alloc=[samples=N words~W sites=[...] owners=[...]]`: the top
 allocation sites, and the first frame outside Lwt and the standard
-library of each. EXPERIMENTAL: the 100 ms path and `rx_oom_drops` held
-on Xen through a night of torrents (no frame dropped for lack of memory,
-up to 35000 frames a second in); the backoff, `arena_mb`,
-`--gc-space-overhead` and `--alloc-profile` have not run on Xen yet.
+library of each. EXPERIMENTAL: on Xen, the 100 ms path and
+`rx_oom_drops` held a night of torrents (no frame dropped for lack of
+memory, up to 35000 frames a second in; 82 falls to 12% free, each back
+to 16% within about a second); the backoff, `arena_mb`, `--alloc-profile`
+and `--gc-space-overhead=80` ran in the fifth and sixth trials. The
+defaults are unchanged (space_overhead 120, a 16384-entry NAT table):
+the sixth trial's options are to be tried on a smaller guest first.
 
 ## Build
 
@@ -577,8 +600,8 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   copied into a buffer outside OCaml's heap, which the collector frees
   only once it reaches the frame, so a burst can use memory up faster
   than collections paced by the heap free it; the 5 s limit kept the
-  next collection away. Fixed since, not yet tried on the hardware: see
-  *Memory*. The same counters show OCaml allocating about 1960 words
+  next collection away. Fixed since (see *Memory*); the fourth trial
+  held. The same counters show OCaml allocating about 1960 words
   (15.6 KB) per frame forwarded (18.3 thousand million words for 9.4
   million frames), the likely cause of the CPU cost per frame: not yet
   found where.
@@ -588,7 +611,51 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   +337, the forced collections 1.2 s of that minute; free memory then
   stayed at 15 to 16% for hours, with a collection every 5 s freeing
   nothing, while OCaml's heap halved: a plateau, not a leak, at the
-  guest's peak use (see *Memory*).
+  guest's peak use (see *Memory*). Ended by its deadline at 10:11, after
+  12 hours: 29.7 million frames in, 10.2 million out, `rx_oom_drops` 0.
+  Free memory fell to 12% 82 times (mostly 03:00 to 04:00 and 07:00 to
+  08:00), dropping traffic each time for about a second until a
+  collection got it back to 16%. `missed` 6669: 581 in the first 15.4
+  million frames (1 in 26000), 6088 in the next 14.3 million (1 in 2300),
+  once memory was at that plateau and a full collection (about 16 ms)
+  ran every 5 s: the collections' pauses, not the traffic, lost those.
+  fw-net did not read its ring fast enough for 219000 frames (0.7%), which
+  core-net-u dropped as designed. Once: "No NAT entry, even after adding
+  one!" (mirage-nat; likely a new entry's pair evicting one of its own
+  halves from the full table).
+- **Fifth trial (2026-12-19 from 12:17), the allocation profiler
+  (`--alloc-profile=1e-5`) and the arena's size:** after 35 minutes of
+  torrents, 28.5 million frames in (about 13600 a second), the NAT table
+  full, 38% free and no forced collection, `missed` 30. Of the 58.4 MB
+  arena 36 MB in use: OCaml's heap 24 MB (3.2 million words), the rest
+  (minor heap, frame buffers, ring pages) about 12 MB. Then, with little
+  traffic for 2.5 hours (0.4 million frames), free memory fell to 24%
+  while OCaml's heap fell to 16 MB, and `missed` rose from 30 to 273 (1
+  in 1700) with the forced collections (153, about 17 ms each; the
+  backoff held them to about one a minute). 14 minutes of torrents again:
+  OCaml's heap grew by 14 MB to 29 MB, free memory fell by only 6.6 MB, to
+  7.5 MB (13%): part of what it held was reused, and the peak was higher.
+  The profile, over 1560 words allocated per frame (61.6 thousand million
+  words for 39.5 million frames in and out), is flat: the top ten sites
+  together are about a quarter of it. Frame buffers about 11%
+  (`bigarray.ml`, `cstruct.ml`), Lwt's promises and callbacks about 9%
+  (`lwt.ml`), mirage-nat's table only about 3% (`psq.ml`); by first frame
+  outside Lwt and the standard library, the client write
+  (`unikernel/clients.ml`, 7%), net-xen's write (`netif.ml`, 5%) and the
+  router's (`netcore/router.ml`, 3%), each a chain of promises per
+  packet. fw-net (a qubes-mirage-firewall, with no NIC driver or poller)
+  was seen at about the same CPU as core-net-u: the cost is in what the
+  two share, not in the driver.
+- **Sixth trial (2026-12-19 from 15:59, extended into the night):
+  `--gc-space-overhead=80 --nat-table-size=8192`, and the stubdomain cut
+  to 96 MiB (`stubdom_mem`).** After 4 hours of torrents, 77.3 million
+  frames in (about 5400 a second on average, the most of any trial), the
+  NAT table full (`tcp:6144/6144 udp:2048/2048`): OCaml's heap 14 MB (1.8
+  million words, 12 MB at 25 minutes), 23 MB of the arena in use, 61%
+  free, no forced collection, `missed` 100 (1 in 770000). Free memory
+  then stayed at 61%, moving neither way. OCaml's own major collections
+  ran about twice as often (0.5 a second, against 0.2); their cost in CPU
+  is not yet measured. The 96 MiB stubdomain held throughout.
 - **Frames dropped by the NIC, about 1.4%: the I226's ASPM L1.2 erratum,
   worked around in dom0.** Its missed-frame counter (`missed`: no room in
   its receive FIFO, 34 KB by default) went on growing with `no_desc` at 0, so
