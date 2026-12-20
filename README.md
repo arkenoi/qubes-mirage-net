@@ -56,20 +56,22 @@ kernelopts is non-empty). So:
 
 | | MB |
 |---|---|
-| unikernel (guest) | 64; 48 next (with the two options below, 23 MB in use at most over hours of torrents) |
-| stubdomain | 128 (libxl's default); 96 held a night of torrents (`qvm-prefs core-net-u stubdom_mem 96`) |
+| unikernel (guest) | 48 (`LQ_MIRAGE_NET_MEM`; 64 until the hardware trials) |
+| stubdomain | 96 (`LQ_MIRAGE_NET_STUBDOM_MEM`, set by `install` as the qube's `stubdom_mem`; `default`: libxl's 128) |
 | VGA | 0 (`video-model none`) |
-| **total** | **about 192**, about 160 with the smaller stubdomain, against about 528 for core-net today (384 + 128 + 16 VGA) |
+| **total** | **about 144**, against about 528 for core-net today (384 + 128 + 16 VGA) |
 
 Qubes' own accounting asks for 16 MB more for video for every HVM it
 starts (`qubes/vm/qubesvm.py`), `video-model none` or not; what libxl then
 gives the stubdomain for it was not measured.
 
-On the hardware, with the defaults, the heap's peak grew with each burst
-of torrent traffic (OCaml's heap to 29 MB, 51 of the 58.4 MB arena in
+On the hardware, with the first defaults (OCaml's space_overhead 120, a
+16384-entry NAT table), the heap's peak grew with each burst of torrent
+traffic (OCaml's heap to 29 MB, 51 of a 64 MB guest's 58.4 MB arena in
 use) and stayed there; with `--gc-space-overhead=80 --nat-table-size=8192`
-it stayed at 14 MB (23 MB in use) through more traffic and the night
-(*First runs*, sixth trial). The 32 MB recommended for
+it stayed at 14 MB (23 MB in use) through more traffic and a night
+(*First runs*, sixth trial), and a 48 MB guest settled at 48% free
+(seventh). Those are now the defaults. The 32 MB recommended for
 qubes-mirage-firewall was not reliable on the same machine: random
 failures there went away at 64 MB. Its memory check, read in the code and
 not measured, explains how a small guest gets stuck: on every packet it
@@ -83,8 +85,8 @@ every packet. Not reported upstream.
 
 Under QEMU the OCaml heap stays near 2 MB; the NIC's rings and buffers
 (about 2.5 MB) are allocated outside it. The rest is bounded by: the NAT
-table (`--nat-table-size`, default 16384 TCP and UDP entries plus 256 for
-ICMP, two per connection, about 5 MB when full by estimate); the fragment
+table (`--nat-table-size`, default 8192: 6144 TCP, 2048 UDP and 128 ICMP
+entries, two per connection, about 2.5 MB when full by estimate); the fragment
 caches (256 KB per link); at most 1024 frames from the uplink in flight, 64
 packets waiting for ARP (so at most 64 lookups of addresses that have not
 answered before), 16 echo replies, and 256 frames waiting on each client's
@@ -147,8 +149,8 @@ use. OCaml 5 keeps the heap space a collection frees for its own reuse:
 on the hardware OCaml's heap halved (2.9 to 1.6 million words) while free
 memory stayed at 16%, so the guest stays at its peak use; only
 `Gc.compact` gives it back, which this runtime does not survive (see
-qubes-mirage-tor). `--gc-space-overhead=N` (OCaml's default 120) trades
-collector work for a lower peak. `--alloc-profile=RATE` (1e-5 is light)
+qubes-mirage-tor). `--gc-space-overhead=N` (default 80 here, OCaml's own
+120) trades collector work for a lower peak. `--alloc-profile=RATE` (1e-5 is light)
 samples OCaml's allocations (`Gc.Memprof`, `netcore/alloc_prof.ml`) and
 adds `alloc=[samples=N words~W sites=[...] owners=[...]]`: the top
 allocation sites, and the first frame outside Lwt and the standard
@@ -156,9 +158,9 @@ library of each. EXPERIMENTAL: on Xen, the 100 ms path and
 `rx_oom_drops` held a night of torrents (no frame dropped for lack of
 memory, up to 35000 frames a second in; 82 falls to 12% free, each back
 to 16% within about a second); the backoff, `arena_mb`, `--alloc-profile`
-and `--gc-space-overhead=80` ran in the fifth and sixth trials. The
-defaults are unchanged (space_overhead 120, a 16384-entry NAT table):
-the sixth trial's options are to be tried on a smaller guest first.
+and `--gc-space-overhead=80` ran in the fifth to seventh trials. The
+CPU cost of the more frequent major collections at space_overhead 80 is
+not measured.
 
 ## Build
 
@@ -503,7 +505,8 @@ Kernel options (`qvm-prefs core-net-u kernelopts -- '...'`, kept
 non-empty; the `--` lets qvm-prefs take a value that starts with `--`):
 `--logs=*:info` (default), `--logs=*:debug`, `--ipv4=192.168.1.10/24
 --ipv4-gw=192.168.1.1 --ipv4-dns=192.168.1.1` instead of DHCP,
-`--nat-table-size=N`, `--net-name=NAME` (dom0 shows `Ethernet` without
+`--nat-table-size=N` (default 8192), `--gc-space-overhead=N` (default
+80), `--net-name=NAME` (dom0 shows `Ethernet` without
 it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
 `--tor-qube=QUBE` (default `core-tor`; empty: none), `--notify=false`,
 `--idle-poll-ms=N` (1 to 1000, default 10; see Polling below),
@@ -655,7 +658,15 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   free, no forced collection, `missed` 100 (1 in 770000). Free memory
   then stayed at 61%, moving neither way. OCaml's own major collections
   ran about twice as often (0.5 a second, against 0.2); their cost in CPU
-  is not yet measured. The 96 MiB stubdomain held throughout.
+  is not yet measured. The 96 MiB stubdomain held throughout. It ran to
+  its deadline, about 20 hours: 88.3 million frames in, 35.8 million
+  out, still 61% free, no forced collection, `missed` 102,
+  `rx_oom_drops` 0; fw-net fell behind on its ring twice in the console's
+  last 12 hours (219000 frames in the fourth trial).
+- **Seventh trial (2026-12-20), the same options on a 48 MB guest:** free
+  memory settled at 48% under torrents and stayed there (still running
+  when written). A 48 MB guest, a 96 MiB stubdomain and those two options
+  became the defaults.
 - **Frames dropped by the NIC, about 1.4%: the I226's ASPM L1.2 erratum,
   worked around in dom0.** Its missed-frame counter (`missed`: no room in
   its receive FIFO, 34 KB by default) went on growing with `no_desc` at 0, so
@@ -1357,10 +1368,11 @@ open. Fixed:
 
 Fixed in part:
 
-- **medium** (B6): the NAT table is larger (16384 TCP and UDP entries plus
-  256 for ICMP, where it was 5000 plus 100), but it is still one LRU for
-  all clients with no timeouts, as in qubes-mirage-firewall. About 6000 new
-  TCP connections, 2000 UDP flows (clients' DNS queries included) or 128
+- **medium** (B6): the NAT table is larger (8192 entries: 6144 TCP, 2048
+  UDP and 128 ICMP, where it was 5000 plus 100; 16384 for a while, halved
+  after the hardware trials for memory), but it is still one LRU for all
+  clients with no timeouts, as in qubes-mirage-firewall. About 3000 new
+  TCP connections, 1000 UDP flows (clients' DNS queries included) or 64
   ping ids, from any client, drop every flow of every client that was idle
   meanwhile. A later flow of one client to the same server and port can
   then be given the dropped flow's uplink port, about one chance in 64511

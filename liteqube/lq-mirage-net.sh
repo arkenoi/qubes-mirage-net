@@ -119,8 +119,12 @@
 #
 # core-net-u is an HVM (PCI passthrough needs one): its stubdomain's QEMU
 # boots hvmboot's vmlinuz with the unikernel as the initramfs, both read
-# from the kernel's modules.img. Memory: 64 MB guest + the 128 MB stubdomain
-# (libxl default), no VGA. Suspend (S3) is untested: the unikernel has no
+# from the kernel's modules.img. Memory: 48 MB guest (LQ_MIRAGE_NET_MEM)
+# + a 96 MiB stubdomain (LQ_MIRAGE_NET_STUBDOM_MEM, the qube's stubdom_mem;
+# "default": libxl's 128), no VGA. On the hardware, with the unikernel's
+# defaults (space_overhead 80, an 8192-entry NAT table), a night of torrents
+# peaked at 23 MB of a 64 MB guest's arena, and a 48 MB guest held at 48%
+# free; the stubdomain held at 96 MiB. Suspend (S3) is untested: the unikernel has no
 # suspend support.
 #
 # EXPERIMENTAL. Written in an AppVM; NOT YET RUN on a real dom0.
@@ -130,7 +134,8 @@ KERNEL=${LQ_MIRAGE_NET_KERNEL:-mirage-net}
 KDIR=${LQ_MIRAGE_NET_KDIR:-/var/lib/qubes/vm-kernels/${KERNEL}}
 VM=${LQ_MIRAGE_NET_VM:-core-net-u}
 OLD=${LQ_NET_VM:-core-net}
-MEM=${LQ_MIRAGE_NET_MEM:-64}
+MEM=${LQ_MIRAGE_NET_MEM:-48}
+STUBDOM_MEM=${LQ_MIRAGE_NET_STUBDOM_MEM:-96}
 LABEL=${LQ_LABEL:-gray}
 WAIT=${LQ_MIRAGE_NET_WAIT:-90}
 # Largest file install copies from the build qube (modules.img is 32 MiB).
@@ -211,6 +216,12 @@ TRIAL_S=$(secs_of "${TRIAL}") || die "LQ_MIRAGE_NET_TRIAL=${TRIAL}: a duration s
 [[ "${START_S}" =~ ^[1-9][0-9]{0,4}$ ]] || die "LQ_MIRAGE_NET_START_TIME=${START_S}: seconds"
 [[ "${HALT_S}" =~ ^[1-9][0-9]{0,4}$ ]] || die "LQ_MIRAGE_NET_HALT_TIME=${HALT_S}: seconds"
 case "${ASPM_MODE}" in l1.2-off|keep) ;; *) die "LQ_MIRAGE_NET_ASPM=${ASPM_MODE}: l1.2-off or keep" ;; esac
+case "${STUBDOM_MEM}" in
+    default) ;;
+    *[!0-9]*|'') die "LQ_MIRAGE_NET_STUBDOM_MEM=${STUBDOM_MEM}: MiB (64 to 1024) or default" ;;
+    *) [ "${STUBDOM_MEM}" -ge 64 ] && [ "${STUBDOM_MEM}" -le 1024 ] \
+           || die "LQ_MIRAGE_NET_STUBDOM_MEM=${STUBDOM_MEM}: MiB (64 to 1024) or default" ;;
+esac
 case "${RESTART_FW}" in mirage|none) ;; *) die "LQ_MIRAGE_NET_RESTART_FW=${RESTART_FW}: mirage or none" ;; esac
 case "${ON_FAIL}" in rollback|stay) ;; *) die "LQ_MIRAGE_NET_ON_FAIL=${ON_FAIL}: rollback or stay" ;; esac
 # They go into the probe's shell script, between single quotes
@@ -565,6 +576,12 @@ cmd_install() {
         run qvm-prefs --quiet --set "${VM}" maxmem 0
         run qvm-prefs --quiet --set "${VM}" vcpus 1
     fi
+    # the stubdomain's memory, from the next start
+    if [ "${STUBDOM_MEM}" = default ]; then
+        run qvm-prefs --quiet --default "${VM}" stubdom_mem
+    else
+        run qvm-prefs --quiet --set "${VM}" stubdom_mem "${STUBDOM_MEM}"
+    fi
     run qvm-features "${VM}" no-default-kernelopts 1
     run qvm-features "${VM}" video-model none
     run qvm-features "${VM}" qubes-firewall 1
@@ -595,7 +612,7 @@ cmd_install() {
     if [ -e "${SWITCHED}" ] && ! switched_current; then
         write_switched || echo "${SWITCHED} not rewritten: it holds another rule than switch writes now" >&2
     fi
-    echo "installed ${KDIR}; qube ${VM} (HVM, ${MEM} MB, kernelopts '${KOPTS}')"
+    echo "installed ${KDIR}; qube ${VM} (HVM, ${MEM} MB, stubdomain ${STUBDOM_MEM} MiB, kernelopts '${KOPTS}')"
     has_net_name "${KOPTS}" \
         || echo "no --net-name: ${VM} sends ${TOR} no liteqube.TorSetAP, and Tor keeps its state as it is" \
                 "(LQ_MIRAGE_NET_NAME=the name in ${TOR}'s /rw/config/tor/ap sends it)"

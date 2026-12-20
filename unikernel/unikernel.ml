@@ -26,7 +26,7 @@ let nat_table_size =
     Arg.info ~doc:"NAT entries, shared by all clients (a connection takes two; about 300 bytes each)."
       [ "nat-table-size" ]
   in
-  Mirage_runtime.register_arg Arg.(value & opt int 16_384 doc)
+  Mirage_runtime.register_arg Arg.(value & opt int 8_192 doc)
 
 let alloc_profile =
   let doc =
@@ -39,10 +39,10 @@ let alloc_profile =
 let gc_space_overhead =
   let doc =
     Arg.info
-      ~doc:"OCaml's space_overhead (Gc.set; its default is 120): lower keeps less garbage, so the heap peaks lower, for more collector work."
+      ~doc:"OCaml's space_overhead (Gc.set; OCaml's own default is 120): lower keeps less garbage, so the heap peaks lower, for more collector work. 80 here: on the hardware it halved the heap's peak under torrents, with OCaml's major collections about twice as often."
       [ "gc-space-overhead" ]
   in
-  Mirage_runtime.register_arg Arg.(value & opt (some int) None doc)
+  Mirage_runtime.register_arg Arg.(value & opt int 80 doc)
 
 let idle_poll_ms =
   let doc =
@@ -322,11 +322,9 @@ let start () =
           let resolver = Router.dns_resolver router in
           let* () = Dao.set_iptables_error qubesDB "" in
           Netcore.Alloc_prof.start (alloc_profile ());
-          Option.iter
-            (fun o ->
-              Gc.set { (Gc.get ()) with space_overhead = o };
-              Log.info (fun f -> f "GC space_overhead %d" o))
-            (gc_space_overhead ());
+          (let o = gc_space_overhead () in
+           Gc.set { (Gc.get ()) with space_overhead = o };
+           Log.info (fun f -> f "GC space_overhead %d" o));
           Command.status := status uplink router nat notifier;
           Memory_pressure.init ();
           Lwt.async (fun () ->

@@ -317,6 +317,9 @@ empty() { [ -z "$(ls -A "$TMPDIR")" ]; }
 bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && cmp -s "$K/initramfs" "$SIM/kdir/initramfs" && [ "$(cat "$SIM/prefs/core-net-u/kernel")" = mirage-net ] && empty' \
    "install: files checked and installed, qube updated, copies removed"
+ok '[ "$(cat "$SIM/prefs/core-net-u/memory")" = 48 ] && [ "$(cat "$SIM/prefs/core-net-u/stubdom_mem")" = 96 ] &&
+    grep -q "(HVM, 48 MB, stubdomain 96 MiB," "$SIM/out"' \
+   "install: an existing qube set to 48 MB and a 96 MiB stubdomain, and says so"
 ok '[ "$(cat "$SIM/lqstate/build-qube")" = buildqube ]' "install: remembers the build qube (report sends there by default)"
 ok '! grep -q "$(printf "\033")" "$SIM/out"' "install: no escape sequence from SHA256SUMS reaches the terminal"
 P=30-lq-mirage-net.policy
@@ -383,6 +386,19 @@ bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && [ -e "$SIM/vms/core-net-u" ] && [ "$(cat "$SIM/prefs/core-net-u/kernelopts")" = "--logs=*:info" ] && [ "$(cat "$SIM/prefs/core-net-u/virt_mode")" = hvm ] &&
     grep -q "no --net-name: core-net-u sends core-tor no liteqube.TorSetAP" "$SIM/out"' \
    "install with no core-net-u: created (HVM, default kernelopts; no --net-name, says so)"
+ok '[ "$(cat "$SIM/prefs/core-net-u/memory")" = 48 ] && [ "$(cat "$SIM/prefs/core-net-u/stubdom_mem")" = 96 ]' \
+   "install with no core-net-u: created with 48 MB and a 96 MiB stubdomain"
+LQ_MIRAGE_NET_MEM=64 LQ_MIRAGE_NET_STUBDOM_MEM=128 bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && [ "$(cat "$SIM/prefs/core-net-u/memory")" = 64 ] && [ "$(cat "$SIM/prefs/core-net-u/stubdom_mem")" = 128 ]' \
+   "install with LQ_MIRAGE_NET_MEM=64 LQ_MIRAGE_NET_STUBDOM_MEM=128: those"
+LQ_MIRAGE_NET_STUBDOM_MEM=default bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && [ ! -e "$SIM/prefs/core-net-u/stubdom_mem" ] && grep -q "^qvm-prefs --default core-net-u stubdom_mem$" "$SIM/log"' \
+   "install with LQ_MIRAGE_NET_STUBDOM_MEM=default: stubdom_mem reset to Qubes' default (libxl's 128)"
+for v in 32 2000 96M; do
+  LQ_MIRAGE_NET_STUBDOM_MEM=$v bash "$S" status > "$SIM/out" 2>&1; r=$?
+  ok '[ $r != 0 ] && grep -q "LQ_MIRAGE_NET_STUBDOM_MEM=.*: MiB (64 to 1024) or default" "$SIM/out"' \
+     "LQ_MIRAGE_NET_STUBDOM_MEM='$v': refused"
+done
 rm -f "$SIM/vms/core-net-u"; rm -rf "$SIM/prefs/core-net-u"
 LQ_MIRAGE_NET_NAME=eth0 bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && [ -e "$SIM/vms/core-net-u" ] && [ "$(cat "$SIM/prefs/core-net-u/kernelopts")" = "--logs=*:info --net-name=eth0" ]' \

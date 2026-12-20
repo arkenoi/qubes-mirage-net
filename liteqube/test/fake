@@ -156,12 +156,13 @@ setsid)
   [ "${1-}" = -w ] || [ ! -e "$SIM/fail_setsid" ] || { echo "fake: setsid failed" >&2; exit 1; }
   exec /usr/bin/setsid "$@" ;;
 qvm-prefs)
-  args=(); dd=0
+  args=(); dd=0; dflt=0
   for a in "$@"; do
     if [ $dd = 0 ]; then
       case "$a" in
         --) dd=1; continue ;;
         --quiet|-q|--set|-s|--get|-g) continue ;;
+        --default|-D) dflt=1; continue ;;
         -*" "*) ;;
         -*) echo "qvm-prefs: error: unrecognized arguments: $a" >&2; exit 2 ;;
       esac
@@ -169,6 +170,7 @@ qvm-prefs)
     args+=("$a")
   done
   vm=${args[0]} prop=${args[1]}
+  if [ $dflt = 1 ]; then log "--default $vm $prop"; rm -f "$SIM/prefs/$vm/$prop"; exit 0; fi
   if [ ${#args[@]} -ge 3 ]; then
     val=${args[2]}
     log "--set $vm $prop '$val'"
