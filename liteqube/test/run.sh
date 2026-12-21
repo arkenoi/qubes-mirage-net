@@ -441,6 +441,8 @@ ok 'awk '"'"'/^qvm-create --class DispVM --template default-dvm --label red --pr
    "try: the probe is a disposable of default_dispvm made with no netvm, started, then connected straight to core-net-u (a Linux netfront), run with no autostart, removed after"
 ok 'rule $SWITCHED "liteqube.WifiRequestAP * core-tor core-net deny notify=no" && ! saved && cmp -s "$S" "$SIM/lqstate/lq-mirage-net.sh"' \
    "try: switched policy written, no rollback list left, the watcher runs from a copy of the script"
+ok '[ -e "$SIM/systemd/lq-mirage-net-suspend.service" ] && grep -q "^systemctl enable lq-mirage-net-suspend.service$" "$SIM/log"' \
+   "try: the suspend hook written and enabled (a suspend during the trial rolls back)"
 ok 'outbefore "watcher pid" "+ qvm-prefs --quiet --set core-fw netvm"' "try: the watcher runs before the first client is disconnected"
 bash "$S" status > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && grep -q "^trial since .*back to core-net at about .* unless: .* keep" "$SIM/out" && ! grep -q warning "$SIM/out"' \
@@ -451,6 +453,9 @@ bash "$S" keep > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && ! marker && autostart core-net False && autostart core-net-u True && on core-net-u &&
     before "--set core-net autostart '"'False'"'" "--set core-net-u autostart '"'True'"'"' \
    "keep: autostart moved (core-net's cleared first), the trial over"
+ok '[ -e "$SIM/systemd/lq-mirage-net-suspend.service" ] && grep -q "^systemctl enable lq-mirage-net-suspend.service$" "$SIM/log" &&
+    grep -q "^suspend: core-net-u is halted before dom0 suspends and started again on resume" "$SIM/out"' \
+   "keep: the suspend hook written and enabled (again)"
 ok 'waitfor "! alive $w" 10 && grep -q "is over (kept or rolled back)" "$SIM/lqstate/watch.log" && on core-net-u && up core-net-u' \
    "keep: the watcher ends by itself, rolling nothing back"
 bash "$S" keep > "$SIM/out" 2>&1; r=$?
@@ -1110,6 +1115,84 @@ mfw core-fw mirage-firewall
 switch; touch "$SIM/fail_start_core-fw"; bash "$S" rollback > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && on core-net && ! saved && autostart core-net True && grep -q "could not restart core-fw: qvm-shutdown --wait --force core-fw && qvm-start core-fw" "$SIM/out"' \
    "rollback: a mirage firewall that does not start again: rollback done all the same, says how to start it"
+
+# suspend: halted before, started again after, with the firewalls behind it
+U() { echo "$SIM/systemd/lq-mirage-net-suspend.service"; }
+C() { echo "$SIM/lqstate/lq-mirage-net.sh"; }
+mark() { [ -e "$SIM/lqstate/suspended" ]; }
+fresh suspend 'link=down uplink=[none] mac=x' "${GOOD}"
+mfw core-fw mirage-firewall
+switch; r=$?
+ok '[ $r = 0 ] && on core-net-u && grep -qx "ExecStart=/bin/bash $(C) sleep-pre" "$(U)" && grep -qx "ExecStop=/bin/bash $(C) sleep-post" "$(U)" &&
+    grep -qx "Before=sleep.target qubes-suspend.service" "$(U)" && grep -qx "WantedBy=sleep.target" "$(U)" && grep -qx "Type=oneshot" "$(U)" &&
+    grep -qx "RemainAfterExit=yes" "$(U)" && grep -qx "StopWhenUnneeded=yes" "$(U)" &&
+    grep -qx "TimeoutStartSec=[0-9]*" "$(U)" && grep -qx "TimeoutStopSec=[0-9]*" "$(U)" &&
+    grep -q "\"LQ_MIRAGE_NET_HALT_TIME=60\" \"LQ_MIRAGE_NET_START_TIME=180\" \"LQ_MIRAGE_NET_HOOK_LOCK_WAIT=60\"" "$(U)" &&
+    grep -q "\"LQ_MIRAGE_NET_VM=core-net-u\" \"LQ_NET_VM=core-net\" \"LQ_MIRAGE_NET_STATE=$SIM/lqstate\"" "$(U)" &&
+    grep -q "^systemctl enable lq-mirage-net-suspend.service$" "$SIM/log" && cmp -s "$S" "$(C)" &&
+    before "--set core-net-u autostart" "systemctl enable lq-mirage-net-suspend.service"' \
+   "switch: the suspend hook, before qubesd's own and in sleep.target, running a copy of the script, enabled once autostart is moved"
+bash "$S" check > "$SIM/out" 2>&1
+ok 'grep -q "^== $(U): core-net-u halted before dom0 suspends, started again on resume" "$SIM/out"' "check: shows the suspend hook"
+: > "$SIM/log"
+bash "$(C)" sleep-pre > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && ! up core-net-u && mark && grep -q "^qvm-shutdown --wait --force --timeout 60 core-net-u$" "$SIM/log" && on core-net-u && up core-fw' \
+   "sleep-pre: core-net-u halted (forced: its clients stay on it), marked for resume"
+echo 1 > "$(aspmf)"   # dom0's suspend gives the NIC back its boot-time config
+: > "$SIM/log"
+bash "$(C)" sleep-post > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && up core-net-u && ! up core-net && ! mark && [ "$(cat "$(aspmf)")" = 0 ] && on core-net-u' \
+   "sleep-post: core-net-u started again, ASPM L1.2 off again"
+ok 'grep -q "^qvm-shutdown --wait --force core-fw$" "$SIM/log" && grep -q "^qvm-start core-fw$" "$SIM/log" && up core-fw &&
+    before "qvm-start core-net-u" "qvm-shutdown --wait --force core-fw" &&
+    grep -q "core-fw: a mirage firewall (kernel mirage-firewall), restarting it: its uplink may not follow core-net-u.s restart after resume" "$SIM/out"' \
+   "sleep-post: then the mirage firewall behind it restarted, and says why"
+: > "$SIM/log"
+bash "$(C)" sleep-post > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && ! grep -q "^qvm-start" "$SIM/log" && grep -q "was not halted for the suspend: nothing to do" "$SIM/out"' \
+   "sleep-post with no suspend before it: nothing"
+rm -f "$SIM/running/core-net-u"; touch "$SIM/lqstate/suspended"
+bash "$(C)" sleep-pre > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && ! mark && grep -q "core-net-u is not running: nothing to do" "$SIM/out"' "sleep-pre with core-net-u down: nothing, and no resume start"
+touch "$SIM/running/core-net-u"
+bash "$(C)" sleep-pre > /dev/null 2>&1; touch "$SIM/running/core-net"
+bash "$(C)" sleep-post > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && ! up core-net-u && ! mark && grep -q "core-net is running: core-net-u not started" "$SIM/out"' \
+   "sleep-post with core-net running: core-net-u not started"
+rm -f "$SIM/running/core-net"; touch "$SIM/running/core-net-u"
+bash "$(C)" sleep-pre > /dev/null 2>&1; touch "$SIM/fail_start_core-net-u"; : > "$SIM/log"
+bash "$(C)" sleep-post > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && ! up core-net-u && [ "$(grep -c "^resume: core-net-u did not start (try [123] of 3)" "$SIM/out")" = 3 ] &&
+    grep -q "did not start: the qubes behind it are without network; lq-mirage-net.sh rollback goes back to core-net" "$SIM/out" &&
+    ! grep -q -- "--force core-fw" "$SIM/log"' \
+   "sleep-post: core-net-u that will not start: 3 tries, then says how to go back; no firewall restarted"
+rm -f "$SIM/fail_start_core-net-u"; touch "$SIM/running/core-net-u"
+# another command holds the lock: the hook waits LQ_MIRAGE_NET_HOOK_LOCK_WAIT, then goes on
+flock "$SIM/lqstate" /usr/bin/sleep 6 & lk=$!; /usr/bin/sleep 0.5
+LQ_MIRAGE_NET_HOOK_LOCK_WAIT=1 bash "$(C)" sleep-pre > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && ! up core-net-u && mark && grep -q "^suspend: another lq-mirage-net command held the lock for 1 s: going on without it" "$SIM/out"' \
+   "sleep-pre while another command holds the lock: waits 1 s (LQ_MIRAGE_NET_HOOK_LOCK_WAIT), then halts core-net-u all the same"
+wait $lk
+bash "$(C)" sleep-post > /dev/null 2>&1
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && [ ! -e "$(U)" ] && grep -q "^systemctl disable lq-mirage-net-suspend.service$" "$SIM/log"' \
+   "rollback: the suspend hook disabled and removed"
+fresh suspendnone 'link=down uplink=[none] mac=x' "${GOOD}"
+LQ_MIRAGE_NET_SUSPEND=none switch; r=$?
+ok '[ $r = 0 ] && on core-net-u && [ ! -e "$(U)" ] && ! grep -q "enable lq-mirage-net-suspend" "$SIM/log"' "LQ_MIRAGE_NET_SUSPEND=none: no suspend hook"
+LQ_MIRAGE_NET_SUSPEND=yes bash "$S" status > "$SIM/out" 2>&1; r=$?
+ok '[ $r != 0 ] && grep -q "LQ_MIRAGE_NET_SUSPEND=yes: restart or none" "$SIM/out"' "LQ_MIRAGE_NET_SUSPEND: another value refused"
+fresh suspendtrial "${GOOD}"
+LQ_MIRAGE_NET_TRIAL=1h trial; r=$?; w=$(field watcher)
+bash "$(C)" sleep-pre > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-net && ! up core-net-u && ! marker && ! mark && grep -q "a trial is under way: back to core-net first" "$SIM/out" &&
+    waitfor "! alive $w" 10' \
+   "sleep-pre during a trial: rolled back to core-net, the trial over"
+bash "$S" check > "$SIM/out" 2>&1
+ok '[ -e "$(U)" ] && grep -q "left by a suspend that ended a trial, or a switch that did not finish: .* rollback removes it" "$SIM/out"' \
+   "after that: the hook stays (it does nothing with core-net-u down), and check says how to remove it"
+bash "$(C)" sleep-post > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && ! up core-net-u && on core-net' "sleep-post after it: core-net-u not started"
 
 echo "SUMMARY ${passes} passed, ${fails} failed"
 exit $((fails > 0))

@@ -333,7 +333,8 @@ How it differs from `switch`:
 
   Not tested by `test`: a link flap (pull the cable for 10 s, then
   `link_flaps`), sustained load, core-net-u's other clients (in liteqube,
-  fw-net, a mirage frontend, not a Linux one), Windows clients, suspend.
+  fw-net, a mirage frontend, not a Linux one), Windows clients, suspend
+  (see *Suspend*).
 - **Evidence first.** Every rollback first saves NetStatus (gone once
   core-net-u stops), the console since its boot, the stubdomain's log and
   `xl dmesg` under `/var/lib/qubes/lq-mirage-net/reports/` (the last 10
@@ -410,6 +411,35 @@ leaves it, and a restart that fails only says how to do it by hand. A
 `/var/lib/qubes/lq-mirage-net`), and `switch` refuses until `rollback` has run. The NIC stays assigned to core-net-u as
 well (it can only start while core-net is down), so remove that assignment
 with `qvm-pci` before deleting core-net-u.
+
+**Suspend.** The unikernel cannot suspend itself, and when dom0 suspends,
+qubesd's hook (`qubes-suspend.service`) suspends or pauses every running
+qube. So `switch`, `try` and `keep` write
+`/etc/systemd/system/lq-mirage-net-suspend.service`, in `sleep.target`
+and ordered before qubesd's: its start, before dom0 suspends, halts
+core-net-u (forced, so the qubes behind it keep it as their netvm); its
+stop, after resume, starts core-net-u again (up to 3 tries), turns L1.2
+off again (the qube's stop has given the NIC back its boot-time config,
+and dom0's suspend may too) and restarts the mirage firewalls it serves,
+as after `rollback`. That it runs after qubesd has resumed the other
+qubes rests on systemd stopping the two units in the reverse of their
+start order: not yet seen on the hardware. Only a core-net-u that was
+running is started again, and not while core-net runs. During a trial,
+a suspend rolls back to core-net first; the hook then stays, doing
+nothing, and `check` says so. The hook waits at most 60 s
+(`LQ_MIRAGE_NET_HOOK_LOCK_WAIT`) for another lq-mirage-net command, then
+goes on without the lock. The unit runs the copy of the script in
+`/var/lib/qubes/lq-mirage-net` (`install` refreshes it) with the
+settings that matter there (the qubes' names, the state and systemd
+directories, ASPM, the firewall restart, the halt and start times);
+others take their defaults. `check` shows it, `rollback` removes it, and
+`LQ_MIRAGE_NET_SUSPEND=none` writes none. The qubes behind core-net-u
+are without network from the suspend until it is up again.
+EXPERIMENTAL: never run under real systemd. Before relying on it:
+`systemctl cat qubes-suspend.service` (the unit it is ordered before),
+`systemd-analyze verify /etc/systemd/system/lq-mirage-net-suspend.service`,
+then one deliberate suspend, and `journalctl -b -u lq-mirage-net-suspend
+-u qubes-suspend` for the order.
 
 Running `install` again, with a new build, updates core-net-u's kernel,
 memory and vcpus but keeps its kernelopts and autostart;
@@ -663,10 +693,15 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   out, still 61% free, no forced collection, `missed` 102,
   `rx_oom_drops` 0; fw-net fell behind on its ring twice in the console's
   last 12 hours (219000 frames in the fourth trial).
-- **Seventh trial (2026-12-20), the same options on a 48 MB guest:** free
-  memory settled at 48% under torrents and stayed there (still running
-  when written). A 48 MB guest, a 96 MiB stubdomain and those two options
-  became the defaults.
+- **Seventh trial (2026-12-20 12:25 to 2026-12-21 12:36), the same
+  options on a 48 MB guest:** free memory settled at 48% under torrents
+  and stayed there for the 24 hours: 54.9 million frames in, 21.1 million
+  out, no forced collection, `missed` 74 (1 in 740000), `rx_oom_drops` 0.
+  The arena was 42.4 MB (the image takes about 6 MB at any guest size),
+  22 MB of it in use, the peak seen on the 64 MB guest. `tx_holds` 4, the
+  first: a client's uploads waited for the NIC's TX ring, none for the
+  whole 100 ms. fw-net fell behind on its ring 56 times. A 48 MB guest, a
+  96 MiB stubdomain and those two options became the defaults.
 - **Frames dropped by the NIC, about 1.4%: the I226's ASPM L1.2 erratum,
   worked around in dom0.** Its missed-frame counter (`missed`: no room in
   its receive FIFO, 34 KB by default) went on growing with `no_desc` at 0, so
@@ -1306,6 +1341,20 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   break these (no call, the call before autostart, `provides_network`,
   the kernel's name, `none` or `running` ignored, a failure ending the
   rollback, no start, no check of the setting) each fail a check.
+  The suspend hook (18 checks): written and enabled by `switch` (after
+  autostart is moved), `try` and `keep`, before qubesd's own unit,
+  in `sleep.target`, running the script's copy; `sleep-pre` halts
+  core-net-u and marks it, or rolls back during a trial; `sleep-post`
+  starts it again, turns L1.2 off again, then restarts the mirage
+  firewall behind it, and does nothing with no mark, starts nothing while
+  core-net runs, and tries 3 times; a lock another command holds is
+  waited for at most `LQ_MIRAGE_NET_HOOK_LOCK_WAIT`; after a trial's
+  rollback the hook stays and `check` says so; `rollback` removes the
+  hook, `LQ_MIRAGE_NET_SUSPEND=none` writes none. 12 changes that break
+  these (no unit, not enabled, no ordering before qubesd's, no mark, no
+  L1.2, no firewall restart, the trial ignored, not removed, one try,
+  core-net ignored, the lock waited for without limit, none from `try`)
+  each fail a check.
   Of 93 changes that each break one of those properties, the 82 written
   before the third review each failed at least one check when written; on
   the final script only 26 have been run again (all fail a check: the run
@@ -1563,7 +1612,8 @@ Left open (documented, judged not worth an untestable change):
 
 Also known: mirage-nat promotes the request and response keys of a flow
 separately in its LRU, so eviction can leave a flow with only its request
-key; suspend (S3) is untested.
+key; suspend (S3) is untested (dom0's suspend: core-net-u is halted
+before it and started again after, see *Suspend*).
 
 ### Second audit (2026-12-15)
 

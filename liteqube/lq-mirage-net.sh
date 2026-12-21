@@ -124,8 +124,17 @@
 # "default": libxl's 128), no VGA. On the hardware, with the unikernel's
 # defaults (space_overhead 80, an 8192-entry NAT table), a night of torrents
 # peaked at 23 MB of a 64 MB guest's arena, and a 48 MB guest held at 48%
-# free; the stubdomain held at 96 MiB. Suspend (S3) is untested: the unikernel has no
-# suspend support.
+# free; the stubdomain held at 96 MiB.
+#
+# Suspend: the unikernel cannot suspend itself, and qubesd's suspend hook
+# (qubes-suspend.service) suspends or pauses every running qube. switch,
+# try and keep write lq-mirage-net-suspend.service, ordered before it: VM is
+# halted before dom0 suspends and, after resume (systemd stops the two units
+# in reverse order: once qubesd has resumed the other qubes), started again,
+# ASPM L1.2 turned off again, and the mirage firewalls it serves restarted
+# (as after rollback). During a trial a suspend rolls back first, and the
+# hook stays (check says so). LQ_MIRAGE_NET_SUSPEND=none: no such hook.
+# rollback removes it. Not yet run on the hardware.
 #
 # EXPERIMENTAL. Written in an AppVM; NOT YET RUN on a real dom0.
 set -euo pipefail
@@ -180,12 +189,20 @@ HALT_S=${LQ_MIRAGE_NET_HALT_TIME:-60}
 # (aspm_l12_off); keep leaves it as dom0 has it
 ASPM_MODE=${LQ_MIRAGE_NET_ASPM:-l1.2-off}
 RESTART_FW=${LQ_MIRAGE_NET_RESTART_FW:-mirage}
+SUSPEND_MODE=${LQ_MIRAGE_NET_SUSPEND:-restart}
+# seconds the suspend hook waits for another command's lock, then goes on without it
+HOOK_LOCK_S=${LQ_MIRAGE_NET_HOOK_LOCK_WAIT:-60}
 # where aspm_boot_hook puts its drop-in for VM's autostart unit
 SYSTEMD_DIR=${LQ_MIRAGE_NET_SYSTEMD_DIR:-/etc/systemd/system}
 DROPIN_DIR=${SYSTEMD_DIR}/qubes-vm@${VM}.service.d
 DROPIN=${DROPIN_DIR}/30-lq-mirage-net-aspm.conf
+# the suspend hook (suspend_hook)
+SLEEP_UNIT_NAME=lq-mirage-net-suspend.service
+SLEEP_UNIT=${SYSTEMD_DIR}/${SLEEP_UNIT_NAME}
 LOGDIR=${LQ_MIRAGE_NET_LOGDIR:-/var/log/xen/console}
 TRIALF=${STATE}/trial
+# VM was halted for a suspend: start it on resume
+SLEEP_MARK=${STATE}/suspended
 REPORTS=${STATE}/reports
 REPORTS_KEEP=10
 # The script itself: try runs the watcher from a copy of it
@@ -216,6 +233,8 @@ TRIAL_S=$(secs_of "${TRIAL}") || die "LQ_MIRAGE_NET_TRIAL=${TRIAL}: a duration s
 [[ "${START_S}" =~ ^[1-9][0-9]{0,4}$ ]] || die "LQ_MIRAGE_NET_START_TIME=${START_S}: seconds"
 [[ "${HALT_S}" =~ ^[1-9][0-9]{0,4}$ ]] || die "LQ_MIRAGE_NET_HALT_TIME=${HALT_S}: seconds"
 case "${ASPM_MODE}" in l1.2-off|keep) ;; *) die "LQ_MIRAGE_NET_ASPM=${ASPM_MODE}: l1.2-off or keep" ;; esac
+case "${SUSPEND_MODE}" in restart|none) ;; *) die "LQ_MIRAGE_NET_SUSPEND=${SUSPEND_MODE}: restart or none" ;; esac
+[[ "${HOOK_LOCK_S}" =~ ^[0-9]+$ ]] || die "LQ_MIRAGE_NET_HOOK_LOCK_WAIT=${HOOK_LOCK_S}: seconds"
 case "${STUBDOM_MEM}" in
     default) ;;
     *[!0-9]*|'') die "LQ_MIRAGE_NET_STUBDOM_MEM=${STUBDOM_MEM}: MiB (64 to 1024) or default" ;;
@@ -447,6 +466,121 @@ aspm_boot_unhook() {
     sudo rmdir "${DROPIN_DIR}" 2> /dev/null || true
     sudo systemctl daemon-reload > /dev/null 2>&1 || true
 }
+# The suspend hook: a unit in sleep.target, ordered before qubesd's own
+# (which suspends or pauses every running qube: the unikernel cannot
+# suspend). Its start, before dom0 suspends, halts VM (sleep-pre); its
+# stop, after resume (systemd stops the two in reverse order: after
+# qubesd has resumed the others), starts VM again (sleep-post). It runs
+# the copy of this script in STATE (the watcher's; install refreshes it)
+# with the settings that matter there; others take their defaults.
+# Written by switch, try and keep, removed by rollback. Failures are told
+# and never stop the caller.
+suspend_hook() {
+    local want copy=${STATE}/lq-mirage-net.sh
+    if [ "${SUSPEND_MODE}" = none ]; then suspend_unhook; return 0; fi
+    if [ "$(realpath -m -- "${copy}")" != "${SELF}" ]; then
+        if ! run sudo install -m 0755 "${SELF}" "${copy}"; then
+            echo "suspend: could not copy this script to ${copy}: no suspend hook; do not suspend dom0 while ${VM} runs" >&2 || true
+            return 0
+        fi
+    fi
+    want=$(printf '%s\n' \
+        "# lq-mirage-net.sh (qubes-mirage-net, EXPERIMENTAL): ${VM} halted before dom0 suspends, started again on resume (rollback removes this)" \
+        "[Unit]" "Description=${VM} halted before suspend, started again on resume (lq-mirage-net)" \
+        "Before=sleep.target qubes-suspend.service" "StopWhenUnneeded=yes" \
+        "[Service]" "Type=oneshot" "RemainAfterExit=yes" \
+        "TimeoutStartSec=$((HOOK_LOCK_S + 2 * HALT_S + 2 * START_S + 30))" \
+        "TimeoutStopSec=$((HOOK_LOCK_S + 4 * START_S + HALT_S + 60))" \
+        "Environment=\"LQ_MIRAGE_NET_VM=${VM}\" \"LQ_NET_VM=${OLD}\" \"LQ_MIRAGE_NET_STATE=${STATE}\" \"LQ_MIRAGE_NET_SYSTEMD_DIR=${SYSTEMD_DIR}\"" \
+        "Environment=\"LQ_MIRAGE_NET_SYSFS=${SYSFS}\" \"LQ_MIRAGE_NET_ASPM=${ASPM_MODE}\" \"LQ_MIRAGE_NET_RESTART_FW=${RESTART_FW}\" \"LQ_MIRAGE_NET_TOR=${TOR}\"" \
+        "Environment=\"LQ_MIRAGE_NET_HALT_TIME=${HALT_S}\" \"LQ_MIRAGE_NET_START_TIME=${START_S}\" \"LQ_MIRAGE_NET_HOOK_LOCK_WAIT=${HOOK_LOCK_S}\"" \
+        "ExecStart=/bin/bash ${copy} sleep-pre" "ExecStop=/bin/bash ${copy} sleep-post" \
+        "[Install]" "WantedBy=sleep.target")
+    if [ "$(cat "${SLEEP_UNIT}" 2>/dev/null)" != "${want}" ]; then
+        if ! { sudo mkdir -p "${SYSTEMD_DIR}" && printf '%s\n' "${want}" | sudo tee "${SLEEP_UNIT}" > /dev/null; }; then
+            echo "suspend: could not write ${SLEEP_UNIT}: do not suspend dom0 while ${VM} runs" >&2 || true
+            return 0
+        fi
+        sudo systemctl daemon-reload > /dev/null 2>&1 || true
+    fi
+    if sudo systemctl enable "${SLEEP_UNIT_NAME}" > /dev/null 2>&1; then
+        echo "suspend: ${VM} is halted before dom0 suspends and started again on resume (${SLEEP_UNIT})" || true
+    else
+        echo "suspend: could not enable ${SLEEP_UNIT_NAME}: do not suspend dom0 while ${VM} runs" >&2 || true
+    fi
+    return 0
+}
+suspend_unhook() {
+    [ -e "${SLEEP_UNIT}" ] || return 0
+    sudo systemctl disable "${SLEEP_UNIT_NAME}" > /dev/null 2>&1 || true
+    sudo rm -f "${SLEEP_UNIT}" "${SLEEP_MARK}" || return 0
+    sudo systemctl daemon-reload > /dev/null 2>&1 || true
+}
+
+# Before dom0 suspends (the hook's start, as root). A trial rolls back
+# (the watcher would roll back once VM stopped, or after resume, racing
+# sleep-post); the hook stays (it does nothing with VM down; check says
+# so, rollback removes it).
+IN_SLEEP_HOOK=""
+hook_lock() {
+    LOCK_WAIT=${HOOK_LOCK_S} lock && return 0
+    echo "$1: another lq-mirage-net command held the lock for ${HOOK_LOCK_S} s: going on without it" >&2 || true
+}
+cmd_sleep_pre() {
+    hook_lock suspend
+    if [ -e "${TRIALF}" ]; then
+        echo "suspend: a trial is under way: back to ${OLD} first" || true
+        IN_SLEEP_HOOK=1
+        ( trap '' INT TERM HUP PIPE; set +e; cmd_rollback ) || true
+        return 0
+    fi
+    sudo rm -f "${SLEEP_MARK}" || true
+    if ! qvm-check --quiet --running "${VM}" 2>/dev/null; then
+        echo "suspend: ${VM} is not running: nothing to do" || true
+        return 0
+    fi
+    # before the halt: resume starts it again even if the halt fails half-way
+    sudo touch "${SLEEP_MARK}" || true
+    echo "suspend: halting ${VM}; the qubes behind it are without network until resume" || true
+    if ! run qvm-shutdown --wait --force --timeout "${HALT_S}" "${VM}"; then
+        run qvm-kill "${VM}" || echo "suspend: ${VM} would not stop" >&2 || true
+    fi
+    return 0
+}
+
+# After resume (the hook's stop, as root, once qubesd has resumed the
+# other qubes): VM again, up to 3 tries; L1.2 off again (the NIC comes back
+# from dom0's suspend with its boot-time config); the mirage firewalls it
+# serves restarted. Only if sleep-pre halted it.
+cmd_sleep_post() {
+    local i up="" nics d
+    hook_lock resume
+    if [ ! -e "${SLEEP_MARK}" ]; then
+        echo "resume: ${VM} was not halted for the suspend: nothing to do" || true
+        return 0
+    fi
+    sudo rm -f "${SLEEP_MARK}" || true
+    if qvm-check --quiet --running "${OLD}" 2>/dev/null; then
+        echo "resume: ${OLD} is running: ${VM} not started" >&2 || true
+        return 0
+    fi
+    for i in 1 2 3; do
+        if qvm-check --quiet --running "${VM}" 2>/dev/null || start_limited "${VM}"; then up=1; break; fi
+        echo "resume: ${VM} did not start (try ${i} of 3)" >&2 || true
+        [ "${i}" = 3 ] || sleep 10
+    done
+    if [ -z "${up}" ]; then
+        echo "resume: ${VM} did not start: the qubes behind it are without network; lq-mirage-net.sh rollback goes back to ${OLD}" >&2 || true
+        return 0
+    fi
+    echo "resume: ${VM} started again" || true
+    nics=$(find_nic 2>/dev/null) || nics=""
+    for d in ${nics}; do aspm_l12_off "$(sbdf_of "${d}")"; done
+    RESTART_WHY="${VM}'s restart after resume"
+    restart_mirage_fws $(clients_of "${VM}" 2>/dev/null)
+    return 0
+}
+
 cmd_aspm() {
     local nics d n=0
     nics=$(find_nic) || die "could not list dom0's PCI devices (qvm-pci list failed)"
@@ -478,6 +612,12 @@ cmd_check() {
         esac
     done
     if [ -e "${DROPIN}" ]; then echo "== ${DROPIN}: turns ASPM L1.2 off when ${VM} autostarts"; fi
+    if [ -e "${SLEEP_UNIT}" ]; then
+        echo "== ${SLEEP_UNIT}: ${VM} halted before dom0 suspends, started again on resume"
+        if [ ! -e "${TRIALF}" ] && [ "$(qvm-prefs "${VM}" autostart 2>/dev/null)" != True ]; then
+            echo "   (left by a suspend that ended a trial, or a switch that did not finish: $0 rollback removes it)"
+        fi
+    fi
     echo "== qubes using ${OLD} as netvm: $(clients_of "${OLD}" | tr '\n' ' ')"
     echo "== ${OLD}: $(qvm-prefs "${OLD}" virt_mode 2>/dev/null) memory=$(qvm-prefs "${OLD}" memory 2>/dev/null)"
     echo "== clockvm=$(qubes-prefs clockvm) updatevm=$(qubes-prefs updatevm) default_netvm=$(qubes-prefs default_netvm)"
@@ -613,6 +753,8 @@ cmd_install() {
         write_switched || echo "${SWITCHED} not rewritten: it holds another rule than switch writes now" >&2
     fi
     echo "installed ${KDIR}; qube ${VM} (HVM, ${MEM} MB, stubdomain ${STUBDOM_MEM} MiB, kernelopts '${KOPTS}')"
+    # the suspend hook runs a copy of this script: the new one from now on
+    [ ! -e "${SLEEP_UNIT}" ] || suspend_hook
     has_net_name "${KOPTS}" \
         || echo "no --net-name: ${VM} sends ${TOR} no liteqube.TorSetAP, and Tor keeps its state as it is" \
                 "(LQ_MIRAGE_NET_NAME=the name in ${TOR}'s /rw/config/tor/ap sends it)"
@@ -750,6 +892,8 @@ EOT
     # done: no list left (a Ctrl-C until the trap goes still rolls back)
     sudo rm -f "${STATE}/clients" "${STATE}/old-stopping"
     trap - INT TERM HUP PIPE
+    # after the trap: its message must not roll back a switch whose output is gone
+    suspend_hook
     echo "done: $(echo ${clients}) use ${VM}"
     [ "${mode}" = try ] || return 0
     if ! cmd_test; then
@@ -817,6 +961,7 @@ cmd_keep() {
         die "${AUTOSTART_FAILED}: still a trial (back to ${OLD} at about $(hhmm "$(trial_get ends)"))"
     fi
     run sudo rm -f "${TRIALF}"
+    suspend_hook
     echo "kept: ${VM} stands in for ${OLD}, and autostarts in its place; the trial's watcher ends by itself"
 }
 
@@ -863,7 +1008,8 @@ lock() {
     exec 9< "${STATE}" || die "${STATE}: cannot open it to lock it"
     if ! flock -n 9; then
         echo "waiting for another lq-mirage-net command (a trial's watcher, say) to finish..." >&2
-        flock 9
+        # LOCK_WAIT: at most that many seconds (the suspend hook), else 1
+        if [ -n "${LOCK_WAIT:-}" ]; then flock -w "${LOCK_WAIT}" 9 || return 1; else flock 9; fi
     fi
     LOCKED=1
 }
@@ -1468,14 +1614,15 @@ old_halt() {
 # provides_network, "mirage" in their kernel's name). Never fails: rollback
 # is done by then.
 restart_mirage_fws() {
-    local c k
+    local c k why="${OLD}'s return"
+    [ -z "${RESTART_WHY:-}" ] || why=${RESTART_WHY}
     [ "${RESTART_FW}" = mirage ] || return 0
     for c in "$@"; do
         qvm-check --quiet --running "${c}" 2>/dev/null || continue
         [ "$(qvm-prefs -- "${c}" provides_network 2>/dev/null)" = True ] || continue
         k=$(qvm-prefs -- "${c}" kernel 2>/dev/null) || continue
         case "${k}" in *mirage*) ;; *) continue ;; esac
-        echo "${c}: a mirage firewall (kernel ${k}), restarting it: its uplink may not follow ${OLD}'s return; the qubes behind it are without network until it is up (LQ_MIRAGE_NET_RESTART_FW=none: not)"
+        echo "${c}: a mirage firewall (kernel ${k}), restarting it: its uplink may not follow ${why}; the qubes behind it are without network until it is up (LQ_MIRAGE_NET_RESTART_FW=none: not)"
         if ! { run qvm-shutdown --wait --force "${c}" && run qvm-start "${c}"; }; then
             echo "could not restart ${c}: qvm-shutdown --wait --force ${c} && qvm-start ${c}" >&2
         fi
@@ -1536,6 +1683,8 @@ cmd_rollback() {
     run qvm-prefs --quiet --set "${VM}" autostart False || true
     run qvm-prefs --quiet --set "${OLD}" autostart True || auto_failed=1
     aspm_boot_unhook || true
+    # not from the hook itself (it stays, and does nothing with VM down)
+    [ -n "${IN_SLEEP_HOOK}" ] || suspend_unhook || true
     if [ -n "${failed}" ]; then
         echo "some qubes are not back on ${OLD}; fix that, then run $0 rollback again" >&2
         return 1
@@ -1569,5 +1718,7 @@ case "${1:-}" in
     # as when switch rolls back: no Ctrl-C, hangup or broken pipe stops it
     rollback) lock; trap '' INT TERM HUP PIPE; set +e; cmd_rollback ;;
     watch)    shift; cmd_watch "$@" ;;   # started by try
+    sleep-pre)  cmd_sleep_pre ;;         # lq-mirage-net-suspend.service
+    sleep-post) cmd_sleep_post ;;
     *) awk 'NR > 1 && /^set -euo pipefail/ {exit} NR > 1' "$0"; exit 2 ;;
 esac; exit $?
