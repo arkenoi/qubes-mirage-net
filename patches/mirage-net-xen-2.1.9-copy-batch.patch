@@ -14,7 +14,8 @@ after those five; needs mirage-xen-9.0.1-copy-batch.patch.
   fragment is copied as it was. The receive scratch
   is two pages (a frame that crossed a page in the client's memory comes
   in two slots, and took two hypercalls), and a device that takes GSO
-  frames gets one of 32 pages on its first packet of more than two
+  frames gets one of 18 pages (the most slots Linux's netfront puts in
+  one packet) on its first packet of more than two
   fragments. The listen loop and the writers have their own operation
   arrays (they run at once); each is made once per device.
 
@@ -26,7 +27,7 @@ copies in GSO packets from the client still hold.
 
 --- a/lib/netif.ml
 +++ b/lib/netif.ml
-@@ -61,8 +61,21 @@
+@@ -61,8 +61,22 @@
           tx_mutex. *)
        tx_scratch: Io_page.t ;
        (* The mirror of tx_scratch, where a received fragment lands. It needs no
@@ -37,9 +38,10 @@ copies in GSO packets from the client still hold.
 +         its memory) is copied in one hypercall. *)
        rx_scratch: Io_page.t ;
 +      (* Patched for qubes-mirage-net: for a peer that may send GSO frames
-+         (we advertised feature-gso-tcpv4), a scratch of copy_batch_max
-+         pages, made on its first frame of more than two fragments, so its
-+         fragments are copied in one hypercall. bound: one per device. *)
++         (we advertised feature-gso-tcpv4), a scratch of 18 pages (the most
++         slots Linux's netfront puts in one packet), made on its first
++         frame of more than two fragments, so its fragments are copied in
++         one hypercall. bound: one per device. *)
 +      mutable rx_big : Io_page.t option ;
 +      (* Patched for qubes-mirage-net: fragments of the packet being read
 +         that a batch copied ahead and [with_page] has not handed on yet,
@@ -49,7 +51,7 @@ copies in GSO packets from the client still hold.
        (* Patched for qubes-mirage-net: requests taken from tx_ring and not
           answered yet. Every request taken counts here, every response
           written goes through [Unified_RX_Ops.respond_tx], so the count is
-@@ -80,6 +93,14 @@
+@@ -80,6 +94,14 @@
           (17 pages). A fresh Io_page per large frame left up to 68 KB per
           frame for the collector to find, at the frame rate. *)
        mutable tx_big : Io_page.t option ;
@@ -64,7 +66,7 @@ copies in GSO packets from the client still hold.
      }
  
  type transport = {
-@@ -270,6 +291,20 @@
+@@ -270,6 +292,20 @@
            let mss = mtu - ip_header_size - tcp_header_size in
            if mss <= 0 then None else Some mss
  
@@ -85,7 +87,7 @@ copies in GSO packets from the client still hold.
    (* Claim the next slot and put a GSO descriptor in it. Nothing is pushed here:
       the caller pushes once the whole frame is on the ring, and claiming the slot
       has already moved the producer index. No wakener is registered either, the
-@@ -362,7 +397,7 @@
+@@ -362,7 +398,7 @@
          in
          copy_to_pages [data] true [] nfrags
  
@@ -94,7 +96,7 @@ copies in GSO packets from the client still hold.
          let src_page =
            match src_page with
            | Some page -> page
-@@ -392,33 +427,38 @@
+@@ -392,33 +428,38 @@
            else reqs
          in
  
@@ -153,7 +155,7 @@ copies in GSO packets from the client still hold.
                let frag = Assemble.{
                  id = req.RX.Request.id; offset = 0; size = to_copy;
                  gref = req.RX.Request.gref;
-@@ -441,10 +481,10 @@
+@@ -441,10 +482,10 @@
                 | None -> ()
                 | Some mss ->
                     write_gso_extra t.ending mss Extra.gso_type_tcpv4);
@@ -166,7 +168,7 @@ copies in GSO packets from the client still hold.
  
    (* Fast path for a frame that fits in a single pool block: let the caller fill
       the shared block rather than fill a private buffer and copy it in. At an
-@@ -611,7 +651,29 @@
+@@ -611,7 +652,29 @@
       before this returns, since the page goes back to the pool or the mapping is
       torn down straight after. That is what keeps the fragment from having to be
       copied to a buffer of its own first. *)
@@ -197,7 +199,7 @@ copies in GSO packets from the client still hold.
      match nf.t.ending with
      | Front { rx_map ; _ } -> (* Frontend: the page is ours, found from the id *)
        let id = frag.Assemble.id in
-@@ -625,27 +687,68 @@
+@@ -625,27 +688,68 @@
           Xen_os.Xen.Export.end_access ~release_ref:true gref >|= fun () ->
           return_page nf page)
  
@@ -244,12 +246,12 @@ copies in GSO packets from the client still hold.
 +                  match b.rx_big with
 +                  | Some p -> p
 +                  | None ->
-+                    (* bound: once per device, copy_batch_max pages *)
-+                    let p = Io_page.get Xen_os.Xen.Import.copy_batch_max in
++                    (* bound: once per device, 18 pages *)
++                    let p = Io_page.get 18 in
 +                    b.rx_big <- Some p;
 +                    p
 +                in
-+                (big, Xen_os.Xen.Import.copy_batch_max)
++                (big, 18)
 +              | _ -> (b.rx_scratch, Io_page.length b.rx_scratch / Io_page.page_size)
 +            in
 +            let ops = b.rx_copy_ops and status = b.rx_copy_status in
@@ -281,7 +283,7 @@ copies in GSO packets from the client still hold.
  
    let notify_if_needed nf =
      match nf.t.ending with
-@@ -753,8 +856,15 @@
+@@ -753,8 +857,15 @@
      Log.info (fun f -> f "[Backend] Bound to event channel: %s" event_channel);
      Xen_os.Eventchn.unmask h channel;
      let ending = Back { peer_mac = frontend_mac ; rx_grants = Lwt_dllist.create () ; tx_ring ; rx_ring ;
@@ -299,7 +301,7 @@ copies in GSO packets from the client still hold.
      Lwt.return {
        vif_id = device_id; peer_domid = domid;
        mac; mtu;
-@@ -1042,7 +1152,7 @@
+@@ -1042,7 +1153,7 @@
          in
          let with_page frag read =
            (match !todo with _ :: rest -> todo := rest | [] -> ());

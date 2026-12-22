@@ -20,7 +20,7 @@ that one written while another waits goes after it.
 
 --- a/lib/netif.ml
 +++ b/lib/netif.ml
-@@ -1058,8 +1058,68 @@
+@@ -1059,8 +1059,68 @@
        Stats.tx nf.t.stats (Int64.of_int total_size);
        Lwt.join (List.map snd fragments))
  

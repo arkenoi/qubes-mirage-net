@@ -14,7 +14,7 @@ backend is created, so scripts/test-netback.sh can check it.
 
 --- a/lib/netif.ml
 +++ b/lib/netif.ml
-@@ -960,6 +960,20 @@
+@@ -961,6 +961,20 @@
      C.init_backend id backend_features >>= fun _backend_configuration ->
      C.read_frontend_configuration id >>= fun f ->
      C.read_mtu id >>= fun mtu ->
