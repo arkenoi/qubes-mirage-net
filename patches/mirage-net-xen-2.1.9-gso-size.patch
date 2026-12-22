@@ -10,8 +10,10 @@ after those four.
   client qubes). The descriptor carried the MTU less the frame's headers,
   which is the segments' size only when the sender's segments were as
   large as the link allows (a path MSS of 1380, say, gave 1448), so a
-  client that cut the frame again (forwarding it, or a mirage firewall
-  segmenting for its own clients) cut it where its sender had not.
+  client that cut the frame again at that size (Linux's stack, when it
+  forwards the frame or has it cut for a peer without GSO) cut it where
+  its sender had not. (A mirage firewall cuts at its own link's size,
+  whatever the descriptor says.)
   Linux's netback passes on the gso_size its GRO measured. With write_gso
   the descriptor carries gso_size whatever the frame's length; a gso_size
   outside 1..65535 or a frame that is not TCP/IPv4 gets what write gives.

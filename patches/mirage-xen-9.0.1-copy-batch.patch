@@ -11,13 +11,13 @@ single-copy stub checks its own (one that breaks the rules is not
 submitted and gets GNTST_bad_copy_arg), the rest go to Xen in one
 hypercall, and each one's own status comes back in a second array, since
 the hypercall succeeding says only that the batch was accepted. The batch
-is on the C stack (32 operations of 24 bytes). Used by
+is on the C stack (32 operations of 40 bytes, and an int each). Used by
 mirage-net-xen-2.1.9-copy-batch.patch. Not run on Xen: the QEMU tests
 cannot run the Xen image, and the native netback tests use a stand-in.
 
 --- a/lib/bindings/gnttab.c
 +++ b/lib/bindings/gnttab.c
-@@ -529,3 +529,109 @@
+@@ -529,3 +529,110 @@
  
      CAMLreturn(Val_bool(rc));
  }
@@ -39,7 +39,8 @@ cannot run the Xen image, and the native netback tests use a stand-in.
 + * every submitted copy then carries as its status too; or GNTST_bad_copy_arg,
 + * with nothing submitted, for [n] outside 0..MIRAGE_XEN_COPY_BATCH_MAX or
 + * arrays too short for it. Bound: the batch is on the C stack, at most
-+ * MIRAGE_XEN_COPY_BATCH_MAX (32) operations of 24 bytes.
++ * MIRAGE_XEN_COPY_BATCH_MAX (32) operations of 40 bytes, 1280 in all, and
++ * an int each to say which operation it was.
 + *
 + * Caller: OS.Xen.Import.copy_batch
 + */

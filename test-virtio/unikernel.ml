@@ -1212,13 +1212,18 @@ module Main (Client : Mirage_net.S) = struct
         ("poll raises", `Raises, [ pkt 1000 1460; pkt 2460 1460 ], [ s 1000 2920 2 ]);
         (* the descriptor's size is the segments' own, not the MTU's *)
         ("1000-byte segments", `Batch, [ pkt 1000 1000; pkt 2000 1000; pkt 3000 1000 ], [ s ~mss:1000 1000 3000 3 ]);
-        ("DF differs", `Batch, [ pkt 1000 1460; pkt ~off:0 2460 1460 ], [ s 1000 1460 1; s 2460 1460 1 ]);
+        (* only DF segments merge: a hop cuts a large DF packet into
+           segments, and fragments one without DF *)
+        ("DF, then not", `Batch, [ pkt 1000 1460; pkt ~off:0 2460 1460 ], [ s 1000 1460 1; s 2460 1460 0 ]);
         ( "no DF, ids one apart",
           `Batch,
           [ pkt ~off:0 ~id:7 1000 1460; pkt ~off:0 ~id:8 2460 1460; pkt ~off:0 ~id:9 3920 1460 ],
+          [ s 1000 1460 0; s 2460 1460 0; s 3920 1460 0 ] );
+        ("DF, an id gap", `Batch, [ pkt ~id:7 1000 1460; pkt ~id:9 2460 1460 ], [ s 1000 1460 1; s 2460 1460 1 ]);
+        ( "DF, ids one apart",
+          `Batch,
+          [ pkt ~id:7 1000 1460; pkt ~id:8 2460 1460; pkt ~id:9 3920 1460 ],
           [ s 1000 4380 3 ] );
-        ("no DF, the same id", `Batch, [ pkt ~off:0 ~id:7 1000 1460; pkt ~off:0 ~id:7 2460 1460 ], [ s 1000 1460 1; s 2460 1460 1 ]);
-        ("no DF, an id gap", `Batch, [ pkt ~off:0 ~id:7 1000 1460; pkt ~off:0 ~id:9 2460 1460 ], [ s 1000 1460 1; s 2460 1460 1 ]);
         ( "DF, a fixed id, then another",
           `Batch,
           [ pkt ~id:5 1000 1460; pkt ~id:5 2460 1460; pkt ~id:7 3920 1460 ],

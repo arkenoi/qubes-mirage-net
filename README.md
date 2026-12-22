@@ -587,11 +587,17 @@ time, once the steps above pass.
    raise `gro_frames` and `gro_segments` (several segments a packet), and
    in the client `ethtool -S eth0`'s `rx_gso_checksum_fixup` (expected,
    see GRO below). A stalled or slower download with it: turn it off and
-   send `logs`. Compare a download with it off and on, each on a freshly
-   started core-net-u, its client a Linux qube first, then a mirage
-   firewall (whose own clients then get what it cuts again); in the
-   client, `tcpdump -i eth0` should show packets over 1500 bytes and
-   `ip -s link` no new RX errors.
+   send `logs`. Compare a download with it off and on, the same image,
+   each on a freshly started core-net-u, its client a Linux qube first,
+   then a mirage firewall (whose own clients then get what it cuts
+   again); in the client, `tcpdump -i eth0` should show packets over
+   1500 bytes and `ip -s link` no new RX errors. A mirage firewall
+   before its perf branch (999b6ae) drops a DF packet over a link of its
+   own that takes no GSO frames, so behind it such a client would lose
+   every coalesced packet: try that pairing only with the perf branch,
+   which cuts them. A mirage client of core-net-u's own (core-tor-u, if
+   it is one) would get 64 KB TCP packets; that its stack takes them is
+   not tested.
 
 ## First runs on real hardware (2026-12-17)
 
@@ -914,12 +920,12 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   sent them with the GSO descriptor since 2.1.8): one netback write and
   one set of ring slots where there were dozens. The rules are Linux's
   tcp_gro_receive and inet_gro_receive as far as the parsed packet shows
-  them: only plain data segments merge (ACK, PSH on the last; no SYN,
-  FIN, RST or URG; no IP options; not a fragment), each continuing the
-  last with the same acknowledgement, window, TTL, DF bit and TCP options
-  byte for byte, none longer than the first, the IP id counting up by one
-  a segment (with DF it may also stay the first's, for the whole packet);
-  the first segment, headers included, within the client's MTU;
+  them: only plain data segments merge (DF and ACK set, PSH on the last;
+  no SYN, FIN, RST or URG; no IP options; not a fragment), each
+  continuing the last with the same acknowledgement, window, TTL and TCP
+  options byte for byte, none longer than the first, the IP id counting
+  up by one a segment or staying the first's for the whole packet; the
+  first segment, headers included, within the client's MTU;
   anything else of the connection first sends what is held of it, and
   nothing is held past its batch (`netcore/gro.ml`). The GSO descriptor
   carries the segments' own size (`patches/mirage-net-xen-2.1.9-gso-size.patch`;
@@ -927,10 +933,14 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   segments behind a smaller path MSS, so a client that cut the packet again
   cut it elsewhere). The payloads are copied once, from the frames they
   came in, into the netback's scratch (one per client, reused) and summed
-  there. What mirage-tcpip's records do not hold, the IP TOS/ECN byte and
-  TCP's ECE and CWR, the router's plain path already writes as zero, and
-  it clears DF on every packet it forwards (mirage-nat 3.0.2's
-  `Nat_packet.into_cstruct`); neither is GRO's doing. A client whose ring
+  there. The packet keeps DF, so a hop that cannot carry it whole cuts
+  it into segments rather than fragmenting it (a mirage firewall
+  fragments a large packet without DF); Linux merges segments without DF
+  too, but here they are left alone. What mirage-tcpip's records do not
+  hold, the IP TOS/ECN byte and TCP's ECE and CWR, the router's plain
+  path already writes as zero, and it clears DF on every packet it
+  forwards (mirage-nat 3.0.2's `Nat_packet.into_cstruct`); neither is
+  GRO's doing. A client whose ring
   backs up (4 coalesced packets waiting) gets segments as they came until
   it catches up, so one that stops reading holds about 256 KB of them,
   not 256 frames of 64 KB. The router reaches
@@ -1141,10 +1151,10 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
     they came, in order; nothing held for a link without large packets,
     outside a batch, or past a poll that raises; every payload intact;
     the size each coalesced packet is cut at (1000-byte segments: 1000);
-    DF on one segment and not the next, not merged; without DF, ids one
-    apart merged, the same id or a gap not; with DF, a fixed id merged
-    until another id comes, ids one apart until one repeats; a first
-    segment over the client's MTU not held.
+    a segment without DF after one with it, not merged, nor segments
+    without DF whose ids count up; with DF, ids one apart merged, a gap
+    not, a fixed id merged until another id comes, ids one apart until
+    one repeats; a first segment over the client's MTU not held.
   - Bad UDP, TCP and IP-header checksums dropped, not forwarded with fresh
     ones; a datagram with a spoofed source address dropped (judged at the
     host, which gets the genuine datagram sent just before it, not the
@@ -1246,7 +1256,7 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   576, 9000 and 70000 taken as 1500, 1500, 576, 9000 and 1500 (without
   `patches/mirage-net-xen-2.1.9-mtu-range.patch` it fails). 28 checks.
   With `NETBACK_COST` set it prints the bytes allocated, copies and
-  hypercalls per client packet. Without the R4
+  hypercalls per client packet. Of the first 18 checks, without the R4
   patch 11 fail (after the 300 bad requests the client has 0 of its 256
   slots; after the cancel nothing is pushed); with only the GSO patch 14
   fail (also: after the close the netback writes the TX ring and handles
@@ -1267,20 +1277,24 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   read by ring position, as Linux's netfront does). Thirteen streams of
   segments as they arrive after NAT (1448 bytes with timestamps, 1460
   without, a path MSS of 1380, 1000-byte segments, 16 KB writes with PSH,
-  three connections interleaved with window updates, no DF with ids one
-  and three apart, DF with a fixed id and on every other segment, 200-byte
-  interactive writes, a client MTU of 1400 under 1448- and 1300-byte
-  segments) go through Gro in batches of 64 and the netback: a client
-  that takes GSO frames and cuts each at its descriptor's size, as
-  Linux's stack or a mirage firewall does, gets each connection's
-  segments exactly as the plain path writes them (with DF, the IP id and
-  checksum aside), every frame's checksums right, descriptors TCPv4 and
-  at most 18 slots; a client that does not take them gets the plain
-  path's frames byte for byte; the plain path is the plain path. A case
-  checks the descriptor of a 1380-byte stream says 1380. 40 checks; with
-  the rules and the descriptor as they were, 7 fail (each of the four
-  changes, alone, fails its own). It prints the cost per MB of payload,
-  GRO off and on.
+  three connections interleaved with window updates, no DF with ids
+  counting up, DF with ids three apart, with a fixed id and on every
+  other segment, 200-byte interactive writes, a client MTU of 1400 under
+  1448- and 1300-byte segments) go through Gro in batches of 64 and the
+  netback. A client that takes GSO frames and cuts each at its
+  descriptor's size, as Linux's stack does, gets each connection's
+  segments exactly as the plain path writes them (but for DF, which the
+  plain path clears and a coalesced packet keeps, and for a fixed-id
+  sender the id), every frame's checksums right, descriptors TCPv4 and
+  at most 18 slots. A client that cuts a large packet at its own MTU
+  whatever the descriptor says, and only with DF, as a mirage firewall
+  does for a client of its own without GSO, gets each connection's bytes
+  in order, nothing it would fragment. A client that does not take GSO
+  frames gets the plain path's frames byte for byte; the plain path is
+  the plain path. A case checks the descriptor of a 1380-byte stream says
+  1380. 53 checks; with the rules, the descriptor and DF as they were, 19
+  fail (each of the six changes, alone, fails its own). It prints the
+  cost per MB of payload, GRO off and on.
 - **copy-batch** (`test-copy-batch.sh`, a native build): mirage-xen's
   batched grant copy stub, the C cut from the patched `gnttab.c`, against
   a stand-in hypercall that records what it is given: three copies out

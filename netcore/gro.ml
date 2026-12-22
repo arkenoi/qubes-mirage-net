@@ -12,19 +12,26 @@
 
    The rules are Linux's tcp_gro_receive and inet_gro_receive, as far as
    the parsed packet shows them:
-   - only plain data segments merge: no IP options, not a fragment, ACK set
-     and no SYN, FIN, RST or URG, a payload;
+   - only plain data segments merge: no IP options, not a fragment, DF
+     set, ACK set and no SYN, FIN, RST or URG, a payload;
    - each one continues the last (its sequence number), with the same
-     acknowledgement, window, TTL, DF bit and TCP options, byte for byte
+     acknowledgement, window, TTL and TCP options, byte for byte
      (timestamps included), and is no longer than the first; its IP id is
-     the first's plus the segments before it (with DF also the first's
-     own, all of them: an atomic flow, RFC 6864);
+     the first's plus the segments before it, or the first's own, all of
+     them (an atomic flow, RFC 6864);
    - a shorter one, or one with PSH, ends the packet (PSH carried over);
    - the first segment, headers included, must fit the client's MTU, the
      size it would have got without coalescing;
    - anything else of the connection first sends what is held of it, so
      the connection's order holds.
-   What the parsed packet cannot show, it cannot compare: the IP TOS/ECN
+   DF is required, and the packet sent keeps it: a hop that cannot carry
+   the packet whole must cut it into segments (a mirage firewall does so
+   for a client that takes no GSO frames, at its link's size), not
+   fragment it, which it does to a packet without DF. Linux's GRO merges
+   segments without DF too (their ids counting up); nearly every TCP
+   sender sets DF, and here the cost of one would be a client getting
+   its stream in IP fragments. What the parsed packet cannot show, it
+   cannot compare: the IP TOS/ECN
    byte and TCP's ECE and CWR flags are not in mirage-tcpip's records, so
    the router's plain path writes them as zero already, coalesced or not.
    Checksums are checked before NAT (Verify), so only good segments get
@@ -84,6 +91,7 @@ let df (ip : Ipv4_packet.t) = ip.off land 0x4000 <> 0
 let mergeable (ip : Ipv4_packet.t) (tcp : Tcp.Tcp_packet.t) payload =
   Cstruct.length ip.options = 0
   && ip.off land 0x3fff = 0 (* MF, fragment offset *)
+  && df ip
   && tcp.ack
   && not (tcp.syn || tcp.fin || tcp.rst || tcp.urg)
   && Cstruct.length payload > 0
@@ -94,13 +102,13 @@ let same_connection f (ip : Ipv4_packet.t) (tcp : Tcp.Tcp_packet.t) =
   && Ipaddr.V4.compare ip.src f.ip.src = 0
   && Ipaddr.V4.compare ip.dst f.ip.dst = 0
 
-(* inet_gro_receive's flush_id: the id goes up by one a segment; with DF
-   it may instead stay the first's, for the whole flow *)
+(* inet_gro_receive's flush_id: the id goes up by one a segment, or (DF
+   being set) stays the first's, for the whole flow *)
 let id_follows f (ip : Ipv4_packet.t) =
   let incrementing = ip.id = (f.ip.id + f.segments) land 0xffff in
   let fixed = ip.id = f.ip.id in
   match f.fixed_id with
-  | None -> incrementing || (df f.ip && fixed)
+  | None -> incrementing || fixed
   | Some true -> fixed
   | Some false -> incrementing
 
@@ -110,7 +118,6 @@ let continues f (ip : Ipv4_packet.t) (tcp : Tcp.Tcp_packet.t) len =
   && Tcp.Sequence.compare tcp.ack_number f.tcp.ack_number = 0
   && tcp.window = f.tcp.window
   && ip.ttl = f.ip.ttl
-  && df ip = df f.ip
   && id_follows f ip
   && tcp.options = f.tcp.options
   && len <= f.mss
@@ -198,7 +205,7 @@ let offer t ~send (link : Fw_utils.client_link) packet =
    once, straight from the frames they came in, and the TCP checksum
    computed over them there. As Nat_packet.into_cstruct writes a packet it
    does not fragment, but for the copy of the payloads into one buffer
-   first. *)
+   first, and DF, which it clears and which is kept here (see above). *)
 let fill (c : coalesced) b =
   let thl = tcp_header_size c.tcp in
   if 20 + thl + c.len > Cstruct.length b then Error "buffer too small"
@@ -218,9 +225,7 @@ let fill (c : coalesced) b =
     with
     | Error e -> Error e
     | Ok _ -> (
-        (* off 0, as Nat_packet.into_cstruct writes a packet it does not
-           fragment *)
-        match Ipv4_packet.Marshal.into_cstruct ~payload_len:(thl + c.len) { c.ip with Ipv4_packet.off = 0 } b with
+        match Ipv4_packet.Marshal.into_cstruct ~payload_len:(thl + c.len) { c.ip with Ipv4_packet.off = 0x4000 } b with
         | Ok () -> Ok (20 + thl + c.len)
         | Error e -> Error e)
   end

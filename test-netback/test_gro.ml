@@ -8,13 +8,17 @@
    through Gro in batches of up to 64 (the driver's batch) and through the
    netback, as the router sends them; the client reads what reaches its
    ring. A client that takes GSO frames (feature-gso-tcpv4) cuts each GSO
-   frame again at the descriptor's gso_size, as Linux's stack, or a mirage
-   firewall forwarding the frame to its own clients, does: what it gets
-   must be the segments the router's plain path would have written, byte
-   for byte (with DF, the IP id aside: a DF sender's ids need not count
-   up, and a frame cut again numbers them from the first; and its IP
-   checksum with it). A client that does not take them gets exactly the
-   plain path's frames. Every frame's IP and TCP checksums are checked.
+   frame again at the descriptor's gso_size, as Linux's stack does: what
+   it gets must be the segments the router's plain path would have
+   written, byte for byte, but for DF (which the plain path clears and a
+   coalesced packet keeps) and the IP checksum with it, and, for a sender
+   with a fixed id, the id (a packet cut again numbers its segments from
+   the first). A mirage firewall cuts a large packet for a client of its
+   own that takes no GSO frames at that link's size whatever the
+   descriptor says, and only with DF (without, it fragments it): played
+   too, it must get each connection's bytes, in order, with no fragment.
+   A client that does not take GSO frames gets exactly the plain path's
+   frames. Every frame's IP and TCP checksums are checked.
 
    Then the cost of each stream with GRO off and on: frames written to
    the client, ring slots, grant copy operations and hypercalls, events to
@@ -294,13 +298,19 @@ let as_segments frames =
     (fun (f : Rx_peer.frame) -> match f.gso with Some (mss, _) -> cut ~mss f.data | None -> [ f.data ])
     frames
 
-(* with DF, the IP id and the IP checksum aside *)
-let same ~df got want =
+(* with DF, its bit (the plain path clears it, a coalesced packet keeps
+   it) and the IP checksum aside; with [mask_id] the IP id too *)
+let same ~df ~mask_id got want =
   got = want
   || df
      && String.length got = String.length want
      &&
-     let mask s = String.mapi (fun i ch -> if i = 18 || i = 19 || i = 24 || i = 25 then '\000' else ch) s in
+     let mask s =
+       String.mapi
+         (fun i ch ->
+           if i = 20 || i = 24 || i = 25 || (mask_id && (i = 18 || i = 19)) then '\000' else ch)
+         s
+     in
      mask got = mask want
 
 (* Per connection (the client's port): GRO keeps each connection's order,
@@ -309,7 +319,7 @@ let port_of frame =
   if String.length frame < 14 + 20 + 4 then -1 (* a header-only frame *)
   else Char.code frame.[14 + 20 + 2] * 256 + Char.code frame.[14 + 20 + 3]
 
-let compare_streams segs got =
+let compare_streams ?(mask_id = false) segs got =
   let want = List.map (fun s -> (plain_frame s.packet, s.df)) segs in
   let ports = List.sort_uniq compare (List.map (fun (w, _) -> port_of w) want) in
   let total_got = List.length got and total_want = List.length want in
@@ -324,11 +334,56 @@ let compare_streams segs got =
             let rec go i = function
               | [], [] -> None
               | (w, df) :: wr, g :: gr ->
-                  if same ~df g w then go (i + 1) (wr, gr) else Some (Printf.sprintf "port %d: segment %d differs" port i)
+                  if same ~df ~mask_id g w then go (i + 1) (wr, gr)
+                  else Some (Printf.sprintf "port %d: segment %d differs" port i)
               | _ -> Some (Printf.sprintf "port %d: %d segments where %d were sent" port (List.length g) (List.length w))
             in
             go 0 (w, g))
       None ports
+
+(* A mirage firewall's slow path for a client that takes no GSO frames
+   (qubes-mirage-firewall's transmit_ipv4 and Segment.tcp): a packet over
+   the link's MTU is cut at the size the MTU leaves, if DF is set;
+   without DF it would be fragmented, which is counted *)
+let as_segments_fw ~mtu frames =
+  let fragmented = ref 0 in
+  let segs =
+    List.concat_map
+      (fun (f : Rx_peer.frame) ->
+        let d = f.data in
+        if String.length d <= 14 + mtu then [ d ]
+        else if Char.code d.[14 + 6] land 0x40 = 0 then begin
+          incr fragmented;
+          [ d ]
+        end
+        else
+          let ihl = (Char.code d.[14] land 0xf) * 4 in
+          let thl = (Char.code d.[14 + ihl + 12] lsr 4) * 4 in
+          cut ~mss:(mtu - ihl - thl) d)
+      frames
+  in
+  (segs, !fragmented)
+
+(* Each connection's payload bytes, in order, and whether every segment's
+   sequence number follows the last *)
+let flow_bytes frames =
+  let t = Hashtbl.create 4 in
+  List.iter
+    (fun d ->
+      if String.length d >= 54 then begin
+        let ihl = (Char.code d.[14] land 0xf) * 4 in
+        let thl = (Char.code d.[14 + ihl + 12] lsr 4) * 4 in
+        let port = port_of d in
+        let seq = Int32.to_int (Cstruct.BE.get_uint32 (Cstruct.of_string d) (14 + ihl + 4)) land 0xffff_ffff in
+        let payload = String.sub d (14 + ihl + thl) (String.length d - 14 - ihl - thl) in
+        let buf, next, ok =
+          match Hashtbl.find_opt t port with Some x -> x | None -> (Buffer.create 4096, seq, true)
+        in
+        Buffer.add_string buf payload;
+        Hashtbl.replace t port (buf, (seq + String.length payload) land 0xffff_ffff, ok && seq = next)
+      end)
+    frames;
+  List.sort compare (Hashtbl.fold (fun port (b, _, ok) acc -> (port, Buffer.contents b, ok) :: acc) t [])
 
 let device_no = ref 100
 
@@ -338,7 +393,7 @@ let fresh_device () =
 
 let rows = ref []
 
-let case name segs =
+let case ?(mask_id = false) name segs =
   let mb = float (payload_bytes segs) /. 1048576. in
   run ~gro:false ~gso:true (fresh_device ()) segs >>= fun (_, off_frames, off) ->
   run ~gro:true ~gso:true (fresh_device ()) segs >>= fun (con, on_frames, on) ->
@@ -361,7 +416,10 @@ let case name segs =
       on_frames
   in
   let on_segs = as_segments on_frames in
-  let r_on = compare_streams segs on_segs in
+  let r_on = compare_streams ~mask_id segs on_segs in
+  let fw_segs, fragmented = as_segments_fw ~mtu:!Fake_conf.mtu on_frames in
+  let want_bytes = flow_bytes (List.map (fun s -> plain_frame s.packet) segs) in
+  let fw_ok = fragmented = 0 && flow_bytes fw_segs = want_bytes in
   let r_off = compare_streams segs (List.map (fun (f : Rx_peer.frame) -> f.data) off_frames) in
   let r_nogso = compare_streams segs (List.map (fun (f : Rx_peer.frame) -> f.data) nogso_frames) in
   let exact_nogso =
@@ -377,6 +435,10 @@ let case name segs =
      ^ match bad_sum with
        | f :: _ -> Printf.sprintf " (first bad: %d bytes, %d slots, error %b)" (String.length f.data) f.slots f.error
        | [] -> "");
+  check fw_ok
+    (name ^ ": with GRO, a client that cuts large packets at its MTU, and only with DF, gets each connection's bytes in order")
+    (Printf.sprintf "%d frames, %d would be fragmented; bytes and sequence %s" (List.length fw_segs) fragmented
+       (if flow_bytes fw_segs = want_bytes then "same" else "DIFFER"));
   check
     (r_nogso = None && exact_nogso && nogso.gso_frames = 0)
     (name ^ ": with GRO, a client without GSO gets the plain path's frames, byte for byte")
@@ -434,10 +496,10 @@ let () =
      >>= fun () -> case "16 KB writes (PSH), ts tick 4" (stream ~write:16384 ~tick:4 ~n ())
      >>= fun () -> case "3 flows, bursts of 5, window updates" (stream ~flows:3 ~burst:5 ~acks:7 ~n:(n / 3) ())
      >>= fun () -> case "no DF, ids counting up" (stream ~df:false ~n ())
-     >>= fun () -> case "DF, a fixed id" (stream ~fixed_id:true ~n ())
+     >>= fun () -> case ~mask_id:true "DF, a fixed id" (stream ~fixed_id:true ~n ())
      >>= fun () -> case "interactive: 200-byte PSH writes" (stream ~mss:1448 ~write:200 ~n:(n / 4) ())
-     >>= fun () -> case "no DF, ids 3 apart" (stream ~df:false ~id_step:3 ~n:(n / 4) ())
-     >>= fun () -> case "DF on every other segment, a fixed id" (stream ~mixed_df:true ~fixed_id:true ~n:(n / 4) ())
+     >>= fun () -> case "DF, ids 3 apart" (stream ~id_step:3 ~n:(n / 4) ())
+     >>= fun () -> case ~mask_id:true "DF on every other segment, a fixed id" (stream ~mixed_df:true ~fixed_id:true ~n:(n / 4) ())
      >>= (fun () ->
            Fake_conf.mtu := 1400;
            case "client MTU 1400, 1448-byte segments" (stream ~n:(n / 4) ()) >>= fun () ->
