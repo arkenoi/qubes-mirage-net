@@ -52,12 +52,19 @@ let our_mac = Macaddr.of_string_exn "fe:ff:ff:ff:ff:ff"
 
 type stats = { mutable writes : int; mutable write_errors : int }
 
-type client = { backend : B.t; rx : Rx_peer.t; link : Fw_utils.client_link; st : stats; budget : Large_budget.t }
+type client = {
+  backend : B.t;
+  rx : Rx_peer.t;
+  link : Fw_utils.client_link;
+  st : stats;
+  budget : Large_budget.t;
+  eth : Cstruct.t; (* the Ethernet header of every frame to it *)
+}
 
 let eth_header =
   Ethernet.Packet.make_cstruct { Ethernet.Packet.source = our_mac; destination = client_mac; ethertype = `IPv4 }
 
-let make_client ~gso n =
+let make_client ?(eth = eth_header) ~gso n =
   let tx_gref = fresh_gref () and rx_gref = fresh_gref () in
   let tx_page = Io_page.get 1 and rx_page = Io_page.get 1 in
   Hashtbl.replace Xen_os.Xen.peer_pages tx_gref tx_page;
@@ -83,21 +90,21 @@ let make_client ~gso n =
         st.writes <- st.writes + 1;
         Large_budget.write budget ~mtu:(B.mtu backend) ~size (fun () ->
             B.write_gso backend ~size:(14 + size) ~gso_size (fun b ->
-                Cstruct.blit eth_header 0 b 0 14;
+                Cstruct.blit eth 0 b 0 14;
                 14 + max 0 (fill (Cstruct.shift b 14)))
             >|= function
             | Ok () -> ()
             | Error _ -> st.write_errors <- st.write_errors + 1)
     end
   in
-  Lwt.return { backend; rx; link; st; budget }
+  Lwt.return { backend; rx; link; st; budget; eth }
 
 (* The router's plain path for one packet: Ethernet.write's MTU-sized
    buffer, Nat_packet.into_cstruct (Router.transmit_ipv4) *)
-let plain_frame packet =
+let plain_frame ?(eth = eth_header) packet =
   let mtu = !Fake_conf.mtu in
   let b = Cstruct.create (14 + mtu) in
-  Cstruct.blit eth_header 0 b 0 14;
+  Cstruct.blit eth 0 b 0 14;
   match Nat_packet.into_cstruct packet (Cstruct.sub b 14 mtu) with
   | Ok (n, []) -> Cstruct.to_string (Cstruct.sub b 0 (14 + n))
   | Ok (_, _ :: _) -> failwith "plain path fragmented"
@@ -106,7 +113,7 @@ let plain_frame packet =
 let write_plain c packet =
   c.st.writes <- c.st.writes + 1;
   B.write c.backend ~size:(14 + B.mtu c.backend) (fun b ->
-      Cstruct.blit eth_header 0 b 0 14;
+      Cstruct.blit c.eth 0 b 0 14;
       match Nat_packet.into_cstruct packet (Cstruct.sub b 14 (B.mtu c.backend)) with
       | Ok (n, _) -> 14 + n
       | Error _ -> 14 (* Ethernet.write's header, and Router.fill_packet's 0 *))
@@ -256,8 +263,12 @@ let batches segs =
   in
   go [] [] 0 segs
 
-let run ~gro ~gso n segs =
-  make_client ~gso n >>= fun c ->
+(* how many frames the client had got after each batch, in the last run *)
+let batch_ends = ref []
+
+let run ?eth ~gro ~gso n segs =
+  make_client ?eth ~gso n >>= fun c ->
+  batch_ends := [];
   let g = Gro.create () and send = gro_send c in
   let got = ref [] and frames = ref 0 and slots = ref 0 and gso_frames = ref 0 in
   let consume () =
@@ -281,7 +292,7 @@ let run ~gro ~gso n segs =
       (if gro then Gro.batch g ~send (fun () -> List.iter offer batch) else List.iter offer batch);
       secs := !secs +. (Unix.gettimeofday () -. t0);
       alloc := !alloc +. (Gc.allocated_bytes () -. a0);
-      settle 3 >|= consume)
+      settle 3 >|= consume >|= fun () -> batch_ends := !frames :: !batch_ends)
     (batches segs)
   >>= fun () ->
   settle 10 >>= fun () ->
@@ -320,8 +331,8 @@ let port_of frame =
   if String.length frame < 14 + 20 + 4 then -1 (* a header-only frame *)
   else Char.code frame.[14 + 20 + 2] * 256 + Char.code frame.[14 + 20 + 3]
 
-let compare_streams ?(mask_id = false) segs got =
-  let want = List.map (fun s -> (plain_frame s.packet, s.df)) segs in
+let compare_streams ?eth ?(mask_id = false) segs got =
+  let want = List.map (fun s -> (plain_frame ?eth s.packet, s.df)) segs in
   let ports = List.sort_uniq compare (List.map (fun (w, _) -> port_of w) want) in
   let total_got = List.length got and total_want = List.length want in
   if total_got <> total_want then Some (Printf.sprintf "%d segments where %d were sent" total_got total_want)
@@ -501,6 +512,247 @@ let stalled_case () =
        (Option.value r ~default:"same"));
   Lwt.return_unit
 
+
+(* ---- the ring as a mirage firewall's uplink netfront reads it ----
+
+   Streams sent to a client link addressed as qubes-mirage-firewall's
+   packet-path test addresses its uplink (its MAC and IPv4 address, three
+   connections to ports 40001 to 40003 from 192.0.2.10:443), through Gro
+   and the netback as the router sends them, to a client that takes GSO
+   frames. Each frame's response slots are checked against what this
+   backend promises a frontend, and with GRO_CAPTURE=FILE they are written
+   to FILE, the descriptor slots included, with the bytes each data slot's
+   response names in its page: the firewall's test replays them, byte for
+   byte, into its own netfront. The streams are fixed, so FILE is the same
+   on every run. *)
+
+let fw_ip = Ipaddr.V4.of_string_exn "10.137.0.5"
+let fw_mac = Macaddr.of_string_exn "00:16:3e:5e:6c:05"
+let fw_eth = Ethernet.Packet.make_cstruct { Ethernet.Packet.source = our_mac; destination = fw_mac; ethertype = `IPv4 }
+
+(* one connection's sender: its next sequence number, IP id and timestamp *)
+type sender = { flow : int; mutable seq : int; mutable id : int; mutable tsval : int }
+
+let sender flow = { flow; seq = 1_000_000 + (flow * 7919); id = 1 + (100 * flow); tsval = 1 }
+
+(* The sender's next segment of [len] bytes (a pure ACK for 0); [at] sends
+   from an earlier sequence number (a retransmission) without moving on *)
+let next ?(df = true) ?(ts = true) ?(sack = false) ?(psh = false) ?(fin = false) ?(id_step = 1) ?at s len =
+  let seq = match at with Some q -> q | None -> s.seq in
+  let p = Cstruct.create len in
+  for i = 0 to len - 1 do
+    Cstruct.set_char p i (payload_byte s.flow seq i)
+  done;
+  let ip =
+    { Ipv4_packet.src = server; dst = fw_ip; id = s.id land 0xffff; off = (if df then 0x4000 else 0); ttl = 52;
+      proto = 6; options = Cstruct.empty }
+  in
+  let options = if ts then Tcp.Options.[ Noop; Noop; Timestamp (Int32.of_int s.tsval, 77l) ] else [] in
+  (* two SACK blocks (the sender has data of ours out of order): options
+     a mirage firewall's fast path leaves to its slow path *)
+  let options =
+    if sack then
+      options @ Tcp.Options.[ Noop; Noop; SACK [ (9000l, 9100l); (9200l, 9300l) ] ]
+    else options
+  in
+  let tcp =
+    { Tcp.Tcp_packet.urg = false; ack = true; psh; rst = false; syn = false; fin; window = 501; options;
+      sequence = Tcp.Sequence.of_int seq; ack_number = Tcp.Sequence.of_int 5555; src_port = 443;
+      dst_port = 40001 + s.flow }
+  in
+  s.id <- s.id + id_step;
+  if at = None then s.seq <- s.seq + len + (if fin then 1 else 0);
+  { packet = `IPv4 (ip, `TCP (tcp, p)); df }
+
+let many ?df ?ts ?sack ?id_step ?(tick = 0) s n len =
+  List.init n (fun k ->
+      if tick > 0 && k > 0 && k mod tick = 0 then s.tsval <- s.tsval + 1;
+      next ?df ?ts ?sack ?id_step s len)
+
+(* a write of [bytes] in segments of [mss], PSH on the last *)
+let write_of ?ts s ~mss bytes =
+  let rec go left acc =
+    if left <= mss then List.rev (next ?ts ~psh:true s left :: acc)
+    else
+      let x = next ?ts s mss in
+      go (left - mss) (x :: acc)
+  in
+  go bytes []
+
+let swap2 i l = List.mapi (fun k x -> if k = i then List.nth l (i + 1) else if k = i + 1 then List.nth l i else x) l
+
+(* [parts] made in order, left to right (OCaml evaluates [a @ b] from the
+   right) *)
+let in_order parts = List.concat (List.rev (List.fold_left (fun acc f -> f () :: acc) [] parts))
+
+let capture_cases () =
+  let s () = sender 0 in
+  [
+    ("bulk 1448 + timestamps", (let a = s () in many ~tick:48 a 96 1448));
+    (* the same without GRO: the frames the router's plain path writes *)
+    ("bulk 1448 + timestamps, GRO off", (let a = s () in many ~tick:48 a 96 1448));
+    ("bulk 1460, no timestamps", (let a = s () in many ~ts:false a 90 1460));
+    ("path MSS 1380 + timestamps", (let a = s () in many a 64 1380));
+    ("200-byte segments, no PSH", (let a = s () in many a 64 200));
+    ( "100-byte segments, a PSH every 300 bytes",
+      let a = s () in
+      in_order (List.init 3 (fun _ () -> write_of a ~mss:100 300)) );
+    ("16 KB writes (PSH)", (let a = s () in in_order (List.init 3 (fun _ () -> write_of a ~mss:1448 16384))));
+    ( "3 flows, bursts of 5, window updates",
+      let f = Array.init 3 sender in
+      in_order
+        (List.concat
+           (List.init 6 (fun r ->
+                List.concat
+                  (List.init 3 (fun k ->
+                       (fun () -> many f.(k) 5 1448) :: (if (r + k) mod 2 = 0 then [ (fun () -> [ next f.(k) 0 ]) ] else []))))))
+    );
+    ( "a retransmitted segment",
+      let a = s () in
+      let first = many a 20 1448 in
+      let at = match List.nth first 10 with { packet = `IPv4 (_, `TCP (t, _)); _ } -> Int32.to_int (Tcp.Sequence.to_int32 t.Tcp.Tcp_packet.sequence) | _ -> assert false in
+      in_order [ (fun () -> first); (fun () -> [ next ~at a 1448 ]); (fun () -> many a 20 1448) ] );
+    ("an out-of-order segment", (let a = s () in swap2 20 (many a 40 1448)));
+    ("no DF", (let a = s () in many ~df:false a 16 1448));
+    ("ids 3 apart", (let a = s () in many ~id_step:3 a 16 1448));
+    ("200-byte writes, PSH on each", (let a = s () in in_order (List.init 16 (fun _ () -> write_of a ~mss:1448 200))));
+    ("a FIN", (let a = s () in in_order [ (fun () -> many a 9 1448); (fun () -> [ next ~fin:true a 1448 ]) ]));
+    ("timestamps that change every 4 segments", (let a = s () in many ~tick:4 a 32 1448));
+    ("path MSS 1300, two SACK blocks", (let a = s () in many ~sack:true a 24 1300));
+    ( "the longest packet (65,535 bytes)",
+      let a = s () in
+      in_order
+        [ (fun () -> many ~ts:false a 44 1460); (fun () -> [ next ~ts:false a 1255 ]); (fun () -> many ~ts:false a 2 1460) ] );
+  ]
+
+let le16 s o = Char.code s.[o] lor (Char.code s.[o + 1] lsl 8)
+
+let ipv4_sum_ok ip = Tcpip_checksum.ones_complement (Cstruct.sub ip 0 20) = 0
+
+(* the contract, for one frame: [segs] the segments it holds, as sent *)
+let frame_contract (f : Rx_peer.frame) segs =
+  let problems = ref [] in
+  let bad m = problems := m :: !problems in
+  let slots = f.raw in
+  let n = List.length slots in
+  let coalesced = List.length segs > 1 in
+  List.iteri
+    (fun k (slot, _) ->
+      let flags = le16 slot 4 in
+      let is_extra = coalesced && k = 1 in
+      if not is_extra then begin
+        if flags land Flags.to_int Flags.rx_data_validated = 0 then bad (Printf.sprintf "slot %d: no data_validated" k);
+        if flags land Flags.to_int Flags.rx_checksum_blank <> 0 then bad (Printf.sprintf "slot %d: csum_blank" k);
+        let last = k = n - 1 || (coalesced && n = 2) in
+        if (flags land Flags.to_int Flags.more_data <> 0) = last then bad (Printf.sprintf "slot %d: more_data %b" k (not last));
+        if (flags land Flags.to_int Flags.extra_info <> 0) <> (k = 0 && coalesced) then bad (Printf.sprintf "slot %d: extra_info" k);
+        if le16 slot 2 <> 0 then bad (Printf.sprintf "slot %d: offset %d" k (le16 slot 2))
+      end
+      else begin
+        if Char.code slot.[0] <> Extra.type_gso || Char.code slot.[1] <> 0 || Char.code slot.[4] <> Extra.gso_type_tcpv4
+        then bad "descriptor: not one GSO TCPv4 descriptor";
+        let mss = match segs with { packet = `IPv4 (_, `TCP (_, p)); _ } :: _ -> Cstruct.length p | _ -> 0 in
+        if le16 slot 2 <> mss then bad (Printf.sprintf "descriptor: gso_size %d, segments of %d" (le16 slot 2) mss)
+      end)
+    slots;
+  let d = Cstruct.of_string f.data in
+  let ip = Cstruct.shift d 14 in
+  if Cstruct.BE.get_uint16 ip 2 <> Cstruct.length ip then bad "IPv4 total length";
+  if not (ipv4_sum_ok ip) then bad "IPv4 header checksum";
+  if tcp_sum ip <> 0 then bad "TCP checksum not full and valid";
+  let df = Cstruct.BE.get_uint16 ip 6 land 0x4000 <> 0 in
+  if df <> coalesced then bad (Printf.sprintf "DF %b" df);
+  (match segs with
+   | { packet = `IPv4 (ip0, _); _ } :: _ when Cstruct.BE.get_uint16 ip 4 <> ip0.Ipv4_packet.id -> bad "IP id not the first's"
+   | _ -> ());
+  !problems
+
+(* The frames' segments, in the order they were offered: each frame its
+   first [segments] of what is left of its connection *)
+let capture_file = Sys.getenv_opt "GRO_CAPTURE"
+let capture = Buffer.create (1 lsl 20)
+
+let put_u16 b n = Buffer.add_char b (Char.chr (n land 0xff)); Buffer.add_char b (Char.chr ((n lsr 8) land 0xff))
+let put_u32 b n = put_u16 b (n land 0xffff); put_u16 b ((n lsr 16) land 0xffff)
+
+let capture_case (name, segs) =
+  let gro = not (String.ends_with ~suffix:"GRO off" name) in
+  run ~eth:fw_eth ~gro ~gso:true (fresh_device ()) segs >>= fun (c, frames, _) ->
+  let ends = List.rev !batch_ends in
+  (* each frame's segments: cut again at its descriptor, matched by
+     sequence number and connection to what was sent *)
+  let sent = Hashtbl.create 64 in
+  List.iter
+    (fun sg ->
+      match sg.packet with
+      | `IPv4 (_, `TCP (t, p)) ->
+          (* a retransmission is found as the last sent of its sequence
+             number and length *)
+          Hashtbl.replace sent (t.Tcp.Tcp_packet.dst_port, Int32.to_int (Tcp.Sequence.to_int32 t.sequence), Cstruct.length p) sg
+      | _ -> ())
+    segs;
+  let problems = ref [] and gso = ref 0 and slots = ref 0 and longest = ref 0 and sizes = ref [] in
+  List.iteri
+    (fun i (f : Rx_peer.frame) ->
+      let parts = match f.gso with Some (mss, _) -> cut ~mss f.data | None -> [ f.data ] in
+      let mine =
+        List.filter_map
+          (fun p ->
+            let p = Cstruct.of_string p in
+            if Cstruct.length p < 54 then None
+            else
+              let ihl = (Cstruct.get_uint8 p 14 land 0xf) * 4 in
+              let thl = (Cstruct.get_uint8 p (14 + ihl + 12) lsr 4) * 4 in
+              Hashtbl.find_opt sent
+                (Cstruct.BE.get_uint16 p 36, Int32.to_int (Cstruct.BE.get_uint32 p 38), Cstruct.length p - 14 - ihl - thl))
+          parts
+      in
+      if f.gso <> None then incr gso;
+      (match f.gso with Some (m, _) -> sizes := m :: !sizes | None -> ());
+      slots := !slots + List.length f.raw;
+      longest := max !longest (String.length f.data);
+      List.iter (fun m -> problems := Printf.sprintf "frame %d: %s" i m :: !problems) (frame_contract f mine))
+    frames;
+  let r = compare_streams ~eth:fw_eth segs (as_segments frames) in
+  let ok = !problems = [] && r = None && c.st.write_errors = 0 && c.rx.Rx_peer.id_mismatches = 0 in
+  check ok
+    (Printf.sprintf "ring contract, %s: slot flags, descriptor, IPv4 and TCP checksums as promised" name)
+    (Printf.sprintf "%d segments, %d frames (%d GSO, gso_size %s, longest %d bytes), %d slots; %s%s" (List.length segs)
+       (List.length frames) !gso
+       (String.concat "," (List.map string_of_int (List.sort_uniq compare !sizes)))
+       !longest !slots (Option.value r ~default:"same segments")
+       (match List.rev !problems with [] -> "" | p :: _ -> "; first problem: " ^ p));
+  Buffer.add_char capture 'C';
+  Buffer.add_char capture (Char.chr (String.length name));
+  Buffer.add_string capture name;
+  (* 'B' after the frames of each batch of uplink frames (the router's,
+     at most 64) *)
+  List.iteri
+    (fun i (f : Rx_peer.frame) ->
+      if List.mem i ends && i > 0 then Buffer.add_char capture 'B';
+      Buffer.add_char capture 'F';
+      put_u16 capture (List.length f.raw);
+      List.iter
+        (fun (slot, data) ->
+          Buffer.add_string capture slot;
+          put_u32 capture (String.length data);
+          Buffer.add_string capture data)
+        f.raw)
+    frames;
+  Buffer.add_char capture 'B';
+  Lwt.return_unit
+
+let capture_run () =
+  Buffer.add_string capture "GROCAP1\n";
+  Lwt_list.iter_s capture_case (capture_cases ()) >|= fun () ->
+  match capture_file with
+  | None -> ()
+  | Some path ->
+      let oc = open_out_bin path in
+      Buffer.output_buffer oc capture;
+      close_out oc;
+      Printf.printf "capture: %d bytes written to %s\n" (Buffer.length capture) path
+
 let report () =
   Printf.printf "\nCOST per MB of payload (GRO off -> on); netvm side: Gro and the netback's writes\n";
   Printf.printf "%-34s %14s %14s %14s %14s %14s %16s %14s\n" "stream" "frames/MB" "slots/MB" "copy ops/MB"
@@ -551,7 +803,8 @@ let () =
            case "client MTU 1400, 1300-byte segments" (stream ~mss:1300 ~n:(n / 4) ()) >|= fun () ->
            Fake_conf.mtu := 1500)
      >>= gso_size_case
-     >>= stalled_case);
+     >>= stalled_case
+     >>= capture_run);
   report ();
   Printf.printf "SUMMARY %d passed, %d failed\n" !passed !failed;
   exit (if !failed = 0 then 0 else 1)

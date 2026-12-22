@@ -85,6 +85,10 @@ type frame = {
   slots : int; (* data slots *)
   flags : int; (* the first slot's *)
   error : bool; (* a slot answered with an error status *)
+  raw : (string * string) list;
+      (* each response slot of the frame in ring order, the descriptor's
+         included: its 8 bytes as written, and for a data slot the bytes
+         its response names in its page ("" for the descriptor) *)
 }
 
 (* Every response written so far, as frames, in ring order. A frame cut
@@ -105,10 +109,17 @@ let frames t =
               | Some x -> x
               | None -> failwith "a response with no request posted"
             in
-            let buf = Buffer.create 2048 and error = ref false in
-            let take (r : RX.Response.t) =
+            let buf = Buffer.create 2048 and error = ref false and raw = ref [] in
+            let take slot (r : RX.Response.t) =
               let id, _gref, page = next_request () in
               if id <> r.id then t.id_mismatches <- t.id_mismatches + 1;
+              raw :=
+                ( Cstruct.to_string (Cstruct.sub slot 0 8),
+                  match r.size with
+                  | Ok n when n <= 0x7fff && r.offset + n <= Io_page.page_size ->
+                      Cstruct.to_string (Cstruct.sub (Io_page.to_cstruct page) r.offset n)
+                  | _ -> "" )
+                :: !raw;
               (* the status is an int16 on the wire (Linux's netfront reads
                  it so); RX.Response.read takes it unsigned, so an error
                  status reads as a size over 32767 *)
@@ -117,12 +128,13 @@ let frames t =
                   Buffer.add_string buf (Cstruct.to_string (Cstruct.sub (Io_page.to_cstruct page) r.offset n))
               | Ok _ | Error _ -> error := true
             in
-            take r0;
+            take first r0;
             let gso, rest =
               if Flags.mem Flags.extra_info r0.RX.Response.flags then
                 match rest with
                 | x :: rest -> (
                     ignore (next_request ());
+                    raw := (Cstruct.to_string (Cstruct.sub x 0 8), "") :: !raw;
                     match Extra.read x with
                     | Ok e -> (Some (e.Extra.gso_size, e.Extra.gso_type), rest)
                     | Error m -> failwith ("bad extra: " ^ m))
@@ -135,7 +147,7 @@ let frames t =
                 | s :: rest -> (
                     match RX.Response.read s with
                     | Ok r' ->
-                        take r';
+                        take s r';
                         more (n + 1) r' rest
                     | Error e -> failwith ("bad RX response: " ^ e))
                 | [] -> failwith "more_data set, no next slot"
@@ -143,7 +155,9 @@ let frames t =
             in
             let n, rest = more 1 r0 rest in
             go
-              ({ data = Buffer.contents buf; gso; slots = n; flags = Flags.to_int r0.flags; error = !error } :: acc)
+              ({ data = Buffer.contents buf; gso; slots = n; flags = Flags.to_int r0.flags; error = !error;
+                 raw = List.rev !raw }
+               :: acc)
               rest)
   in
   go [] slots
