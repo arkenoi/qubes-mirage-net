@@ -1,0 +1,40 @@
+#!/bin/bash
+# What a build of unikernel/ or test-virtio/ does to the generated tree
+# before dune runs: the generated dune.build cannot name local libraries,
+# so ../igc and ../netcore (symlinked there) are added to the executable's
+# libraries; and the pulled duniverse is patched, each library's patches in
+# the order they stack (see each patch's header; scripts/patch-duniverse.sh
+# applies them once and checks them on every run).
+#   prepare-build.sh unikernel|test-virtio
+# Called by each directory's Makefile.user; scripts/build.sh runs it, then
+# dune, with no make.
+set -euo pipefail
+Q="$(dirname "$(realpath "$0")")"
+dir=$1
+cd "$Q/../$dir"
+grep -q '(libraries igc netcore ' dune.build || sed -i 's/(libraries /(libraries igc netcore /' dune.build
+p() { "$Q/patch-duniverse.sh" "duniverse/$1" "${@:2}"; }
+P=../patches
+case $dir in
+  unikernel)
+    # The netback: GSO frames from clients; a stop when a client closes
+    # while a callback sleeps; an answer for every request taken.
+    p mirage-net-xen $P/mirage-net-xen-2.1.9-client-gso.patch \
+      $P/mirage-net-xen-2.1.9-close.patch \
+      $P/mirage-net-xen-2.1.9-unanswered.patch
+    # New sleeps armed on every main-loop iteration.
+    p mirage-xen $P/mirage-xen-9.0.1-sleepers.patch
+    # Bounded, wrapping ring indices.
+    p shared-memory-ring $P/shared-memory-ring-3.2.1-indices.patch
+    # charrua-client 2.1.1 named the OFFER's siaddr as the server of its
+    # DHCPREQUEST, which servers that set siaddr otherwise never answer.
+    p charrua $P/charrua-client-2.1.1-server-id.patch
+    ;;
+  test-virtio)
+    # The main-loop fix the Xen image carries, so the sleep-unit self-test
+    # runs on it; and the same charrua fix.
+    p mirage-solo5 $P/mirage-solo5-0.10.0-sleepers.patch
+    p charrua $P/charrua-client-2.1.1-server-id.patch
+    ;;
+  *) echo "prepare-build.sh: unikernel or test-virtio" >&2; exit 2 ;;
+esac

@@ -11,8 +11,8 @@ Q="$(dirname "$(realpath "$0")")"
 . "$Q/env.sh"
 W=${WORKDIR:-$(mktemp -d)}
 fail=0
-(cd "$Q/../test-virtio" && make build >"$W/build-test.log" 2>&1) || { echo "FAIL build test-virtio"; exit 1; }
-(cd "$Q/../unikernel" && make build >"$W/build-xen.log" 2>&1) || { echo "FAIL build unikernel"; exit 1; }
+"$Q/build.sh" test-virtio >"$W/build-test.log" 2>&1 || { echo "FAIL build test-virtio"; exit 1; }
+"$Q/build.sh" unikernel >"$W/build-xen.log" 2>&1 || { echo "FAIL build unikernel"; exit 1; }
 (cd "$Q/../hvmboot" && make >"$W/build-hvmboot.log" 2>&1) || { echo "FAIL build hvmboot"; exit 1; }
 suite() {  # name, command...
   local name=$1 skips; shift

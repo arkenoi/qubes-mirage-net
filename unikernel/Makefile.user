@@ -1,47 +1,9 @@
-# The generated dune.build cannot name local libraries: add ../igc and
-# ../netcore (symlinked here) to the executable's libraries.
+# Before every build: ../igc and ../netcore added to the generated
+# dune.build, and the duniverse's patches applied (once, then checked; a
+# patch that neither applies exactly nor is applied, after make pull
+# fetched another version, stops the build without touching the tree). The
+# lists and why each patch is there: scripts/prepare-build.sh and each
+# patch's header. scripts/build.sh does the same and runs dune, without
+# make.
 build::
-	@grep -q '(libraries igc netcore ' dune.build || sed -i 's/(libraries /(libraries igc netcore /' dune.build
-
-# The netback's patches, in the order they stack (see their headers): GSO
-# frames from clients; a stop when a client closes while a callback sleeps;
-# an answer for every request taken. Applied once, checked on every build. A
-# later patch's context has lines an earlier one changes, so once it is
-# applied the earlier ones no longer reverse cleanly: the list is checked
-# from its end, the last patch that reverses stands for it and all before
-# it, and only the ones after it are applied. Each is tried dry first, so
-# one that does not fit (after make pull fetched another version) stops the
-# build without touching the tree.
-NETXEN_PATCHES = ../patches/mirage-net-xen-2.1.9-client-gso.patch \
-                 ../patches/mirage-net-xen-2.1.9-close.patch \
-                 ../patches/mirage-net-xen-2.1.9-unanswered.patch
-build::
-	@d=duniverse/mirage-net-xen; rev=; for p in $(NETXEN_PATCHES); do rev="$$p $$rev"; done; \
-	k=$(words $(NETXEN_PATCHES)); \
-	for p in $$rev; do \
-	  if patch -s -f -R --dry-run -p1 -d $$d < $$p >/dev/null 2>&1; then break; fi; \
-	  k=$$((k - 1)); \
-	done; \
-	i=0; for p in $(NETXEN_PATCHES); do \
-	  i=$$((i + 1)); [ $$i -le $$k ] && continue; \
-	  echo " ↳ patch mirage-net-xen: $$p"; \
-	  { patch -s -f --dry-run -p1 -d $$d < $$p >/dev/null && patch -s -f -p1 -d $$d < $$p; } || exit 1; \
-	done
-
-# Two fixes from the 2026-12-15 audit (see each patch's header): new sleeps
-# armed on every main-loop iteration, and bounded, wrapping ring indices.
-XEN_SLEEP_PATCH = ../patches/mirage-xen-9.0.1-sleepers.patch
-RING_PATCH = ../patches/shared-memory-ring-3.2.1-indices.patch
-build::
-	@if patch -s -f -R --dry-run -p1 -d duniverse/mirage-xen < $(XEN_SLEEP_PATCH) >/dev/null 2>&1; then :; \
-	else echo " ↳ patch mirage-xen: $(XEN_SLEEP_PATCH)"; patch -s -f -p1 -d duniverse/mirage-xen < $(XEN_SLEEP_PATCH); fi
-	@if patch -s -f -R --dry-run -p1 -d duniverse/shared-memory-ring < $(RING_PATCH) >/dev/null 2>&1; then :; \
-	else echo " ↳ patch shared-memory-ring: $(RING_PATCH)"; patch -s -f -p1 -d duniverse/shared-memory-ring < $(RING_PATCH); fi
-
-# charrua-client 2.1.1 named the OFFER's siaddr as the server of its
-# DHCPREQUEST, which servers that set siaddr otherwise never answer (see
-# the patch's header).
-CHARRUA_PATCH = ../patches/charrua-client-2.1.1-server-id.patch
-build::
-	@if patch -s -f -R --dry-run -p1 -d duniverse/charrua < $(CHARRUA_PATCH) >/dev/null 2>&1; then :; \
-	else echo " ↳ patch charrua: $(CHARRUA_PATCH)"; patch -s -f -p1 -d duniverse/charrua < $(CHARRUA_PATCH); fi
+	@../scripts/prepare-build.sh unikernel

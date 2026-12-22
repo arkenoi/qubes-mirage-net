@@ -1,19 +1,6 @@
-# The generated dune.build cannot name local libraries: add ../igc and
-# ../netcore (symlinked here) to the executable's libraries.
+# Before every build: ../igc and ../netcore added to the generated
+# dune.build, and the duniverse's patches applied (see
+# scripts/prepare-build.sh). scripts/build.sh does the same and runs dune,
+# without make.
 build::
-	@grep -q '(libraries igc netcore ' dune.build || sed -i 's/(libraries /(libraries igc netcore /' dune.build
-
-# The main-loop fix the Xen image carries (see the patch's header), so the
-# sleep-unit self-test runs on it.
-SOLO5_SLEEP_PATCH = ../patches/mirage-solo5-0.10.0-sleepers.patch
-build::
-	@if patch -s -f -R --dry-run -p1 -d duniverse/mirage-solo5 < $(SOLO5_SLEEP_PATCH) >/dev/null 2>&1; then :; \
-	else echo " ↳ patch mirage-solo5: $(SOLO5_SLEEP_PATCH)"; patch -s -f -p1 -d duniverse/mirage-solo5 < $(SOLO5_SLEEP_PATCH); fi
-
-# charrua-client 2.1.1 named the OFFER's siaddr as the server of its
-# DHCPREQUEST, which servers that set siaddr otherwise never answer (see
-# the patch's header).
-CHARRUA_PATCH = ../patches/charrua-client-2.1.1-server-id.patch
-build::
-	@if patch -s -f -R --dry-run -p1 -d duniverse/charrua < $(CHARRUA_PATCH) >/dev/null 2>&1; then :; \
-	else echo " ↳ patch charrua: $(CHARRUA_PATCH)"; patch -s -f -p1 -d duniverse/charrua < $(CHARRUA_PATCH); fi
+	@../scripts/prepare-build.sh test-virtio
