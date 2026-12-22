@@ -960,9 +960,15 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   over the whole payload (a cost a Linux client throws away; a mirage
   client may not, so it stays). The netback's side, the descriptor and a
   client cutting the packet at its size, is tested natively
-  (`scripts/test-gro.sh`); a real netfront taking these packets is not
-  (QEMU's test client is virtio: it checks them and cuts them again
-  itself, at the size the router passes). Measured there (natively, per
+  (`scripts/test-gro.sh`), and so is the receive ring it writes, slot by
+  slot: with `GRO_CAPTURE=FILE` the test writes those slots and their
+  page bytes to FILE, which qubes-mirage-firewall's packet-path test
+  (`test/unit/gro_replay.ml`) replays into its real netfront, through
+  its fast and slow paths, to a client with GSO and one without, and
+  whose netback output qubes-mirage-tor's netfront test replays in turn;
+  in the image, `test-peer.sh router-gro` makes the router coalesce a
+  download with DF (QEMU's test client is virtio: it checks each packet
+  and cuts it again itself, at the size the router passes). Measured there (natively, per
   MB of payload to one client, GRO off and on, the router's Verify and
   NAT not included): 1448-byte segments with timestamps, 736 and 60
   frames, 736 and 280 ring slots and grant copies, 736 and 60 grant-copy
@@ -1305,7 +1311,22 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   the plain path. A case checks the descriptor of a 1380-byte stream says
   1380, and one that a client that stops reading has at most 4 large
   packets waiting for it, then segments as they came, and gets them all
-  in order once it reads. 54 checks; with the rules, the descriptor and
+  in order once it reads. Then the receive ring itself, for 17 streams
+  addressed as qubes-mirage-firewall's test addresses its uplink (bulk
+  1448 with timestamps with GRO and without, 1460 without, a path MSS of
+  1380, 200- and 100-byte segments: a gso_size under 536 and frames within
+  the MTU with a descriptor, PSH boundaries, three interleaved
+  connections, a retransmission, a segment out of order, no DF, ids three
+  apart, PSH on each, a FIN, timestamps that change, two SACK blocks, the
+  longest packet: 65,549 bytes in 17 data slots): every data slot
+  data_validated and not csum_blank, more_data on all but the last,
+  extra_info on the first of a coalesced one and its descriptor GSO
+  TCPv4 with the segments' size and no more extras, offsets 0, the IPv4
+  total length and checksum, the TCP checksum full and valid over the
+  whole payload, DF on a coalesced packet only and its id the first
+  segment's; with `GRO_CAPTURE=FILE` the slots, their bytes and the batch
+  boundaries are written to FILE (the same on every run). 71 checks (54
+  before the ring's 17); with the rules, the descriptor and
   DF as they were, 19 of the other 53 fail (each of the six changes,
   alone, fails its own); a packet size one short in `Gro.write` fails
   18, a descriptor of 1 there 10, and no cap in `Large_budget` (or a
@@ -1363,6 +1384,19 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   client's UDP datagram sent half-way through such a sleep gets its answer
   as fast as without it (2–6 ms here, where the sleep would hold it about
   500 ms), each write having ended one.
+- **router-gro** (`test-peer.sh router-gro`, `--client-gro=true`): the
+  igb wired to the peer as well (UQP, UHP), which plays the LAN (DHCP,
+  ARP) and a server sending a client's download with DF, its segments
+  back to back in bursts, so that a burst reaches the driver in one
+  batch. Without DF none is coalesced; 1448-byte segments with
+  timestamps in bursts of 32 go to the client as coalesced packets (27
+  packets for 767 segments here, 28 a packet), each with right IPv4 and
+  TCP checksums and a gso_size of 1448, cut again by the virtio test link
+  at it; PSH on every segment, none coalesced; 1380-byte segments, a
+  gso_size of 1380; every byte in order each time, every frame on both
+  links with right checksums and zero padding. It proves Gro, the router
+  and the driver's batching in the image, not the Xen ring (`gro` and
+  the firewall's replay of its output are that). 9 checks.
 - The idle-polling checks were also run against broken variants, and each
   failed the check aimed at it: with `--idle-poll-ms=1` (the old 1 ms
   polling) both rate checks (about 870 sleeps a second); with broadcasts

@@ -1,7 +1,8 @@
 #!/bin/bash
 # Every QEMU test in this tree, one after another (they share ports):
 # slirp (TCP/UDP/DHCP through QEMU's user network), the raw-frame driver
-# suite in each RX layout, the router suite (also under a hostile lease),
+# suite in each RX layout, the router suite (also under a hostile lease,
+# and with the uplink played too, for GRO),
 # the patched ring and netback built natively against a client the test
 # plays, the connection notifier and the memory policy against a fake clock, the boot shim, and the dom0
 # script against fake Qubes tools. Builds first.
@@ -30,6 +31,7 @@ suite router "$Q/test-peer.sh" router
 suite router-plain "$Q/test-peer.sh" router-plain
 suite router-hostile "$Q/test-peer.sh" router-hostile
 suite router-idle "$Q/test-peer.sh" router-idle
+suite router-gro "$Q/test-peer.sh" router-gro
 suite ring "$Q/test-ring.sh"
 suite netback "$Q/test-netback.sh"
 suite gro "$Q/test-gro.sh"

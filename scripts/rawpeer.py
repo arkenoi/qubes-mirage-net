@@ -1649,18 +1649,172 @@ def router_suite(a):
           "; ".join("%s [%s]" % b for b in w.bad[:3]))
 
 
+def tcp_ts(src, dst, sport, dport, seq, ack, flags, payload=b"", win=501, tsval=1, tsecr=77):
+    """A TCP segment with NOP, NOP, a timestamp: Linux's layout of a data
+    segment (a 32-byte header)."""
+    h = struct.pack("!HHIIBBHHH", sport, dport, seq & 0xFFFFFFFF, ack & 0xFFFFFFFF, 8 << 4,
+                    flags, win, 0, 0) + struct.pack("!BBBBII", 1, 1, 8, 10, tsval, tsecr)
+    c = cks(h + payload, pseudo(src, dst, 6, len(h) + len(payload)))
+    return h[:16] + struct.pack("!H", c) + h[18:] + payload
+
+
+def gro_suite(a):
+    """The router's GRO in the image (--client-gro=true): the uplink's igb
+    wired to this peer, which plays the LAN (DHCP, ARP) and a server that
+    sends a client's download in bursts, back to back, so that a burst
+    reaches the driver in one batch; the client link (virtio) played as a
+    client qube. QEMU's user network sends no DF, so the router suite
+    cannot make the router coalesce; here the server sets it. What reaches
+    the client is the router's virtio test link cutting each coalesced
+    packet again at its gso_size (test-virtio's test_client): this proves
+    Gro, the router and the driver's batching in the image, not the Xen
+    ring (scripts/test-gro.sh and the firewall's replay of its output are
+    that)."""
+    w = Wire(a.my_port, a.qemu_port, min_len=0)  # the client link
+    u = Wire(a.up_my_port, a.up_qemu_port, min_len=60)  # the uplink
+    LMAC, LGW, GUEST, GUEST2 = "02:00:00:00:00:01", "10.9.0.1", "10.9.0.15", "10.9.0.16"
+    SERVER, SPORT = "198.51.100.7", 5001
+    CMAC, CIP, GW = "00:16:3e:5e:6c:00", "10.137.0.50", "10.137.0.1"
+    Dhcp(u, LMAC, LGW, GUEST, GUEST2, lease=3600)
+
+    def arp_responder(p):  # the gateway answers for itself, and for nothing else
+        if p.arp and p.arp[0] == 1 and p.arp[4] == LGW:
+            u.send(eth(p.src, LMAC, 0x0806, arp(2, LMAC, LGW, p.src, p.arp[2])))
+            return True
+        return False
+    u.handlers.append(arp_responder)
+
+    # the server's half of each connection: its SYN-ACK, and where to send
+    conns = {}
+    def server(p):
+        if not (p.ip and p.ip["proto"] == 6 and p.ip["dst"] == SERVER and p.ip["src"] == GUEST):
+            return False
+        h = p.ip["payload"]
+        sp, dp = struct.unpack("!HH", h[0:4])
+        seq = struct.unpack("!I", h[4:8])[0]
+        if dp == SPORT and h[13] & 0x02:
+            iss = random.randint(0, 1 << 31)
+            conns[sp] = dict(seq=(iss + 1) % (1 << 32), ack=(seq + 1) % (1 << 32), mac=p.src)
+            syn_ack = tcp(SERVER, GUEST, SPORT, sp, iss, seq + 1, 0x12, win=65535)
+            u.send(eth(p.src, LMAC, 0x0800, ipv4(SERVER, GUEST, 6, syn_ack, df=True, ttl=52)))
+        return True  # the client's ACKs: nothing to do
+    u.handlers.append(server)
+
+    m = tail(a.console, r"TEST router-ready", 300)
+    if not check(m is not None, "router up (uplink lease from the peer)"):
+        return
+    w.send(eth(BCAST, CMAC, 0x0806, arp(1, CMAC, CIP, "00:00:00:00:00:00", GW)))
+    r = w.wait(lambda p: p.arp and p.arp[0] == 2 and p.arp[2] == GW, 3)
+    if not check(r is not None, "ARP: the router answers for the client gateway"):
+        return
+    gmac = r.arp[1]
+
+    def counters():
+        n0 = len(debug_lines(a.console))
+        end = time.time() + 8
+        while time.time() < end and len(debug_lines(a.console)) <= n0:
+            time.sleep(0.2)
+        last = debug_lines(a.console)[-1:]
+        return {k: counter(last[0], k) for k in ("gro_frames", "gro_segments")} if last else {}
+
+    def gro_lines():
+        with open(a.console, errors="replace") as f:
+            return re.findall(r"TEST gro-frame len=(\d+) segments=(\d+) ip=(\w+) tcp=(\w+) flags=(\w+) gso=(\d+)", f.read())
+
+    def download(bursts, per_burst, mss=1448, df=True, psh_each=False, gap=0.15):
+        """One connection: [bursts] bursts of [per_burst] segments of [mss]
+        bytes, PSH on each burst's last (or on every one); the client's
+        bytes, and the counters' and the console's changes."""
+        t = MiniTcp(w, CMAC, gmac, CIP, SERVER, random.randint(20000, 60000), SPORT)
+        p = t.connect(timeout=5)
+        if p is None or p.ip["payload"][13] & 0x12 != 0x12:
+            return None
+        nat_port = next((sp for sp in conns), None)
+        c = conns.pop(nat_port)
+        before, lines0 = counters(), len(gro_lines())
+        data = bytes(random.getrandbits(8) for _ in range(bursts * per_burst * mss))
+        ident = random.randint(0, 0xFFFF)
+        off = 0
+        for b in range(bursts):
+            frames = []
+            for k in range(per_burst):
+                chunk = data[off:off + mss]
+                last = k == per_burst - 1
+                flags = 0x18 if (last or psh_each) else 0x10
+                seg = tcp_ts(SERVER, GUEST, SPORT, nat_port, c["seq"] + off, c["ack"], flags, chunk, tsval=1000 + b)
+                frames.append(eth(c["mac"], LMAC, 0x0800, ipv4(SERVER, GUEST, 6, seg, df=df, ttl=52, ident=ident)))
+                ident = (ident + 1) & 0xFFFF
+                off += len(chunk)
+            for f in frames:
+                u.send(f)
+            # the client takes what came and acknowledges it
+            end = time.time() + gap
+            while time.time() < end:
+                q = w.wait(t.mine, max(0.01, end - time.time()))
+                if q is not None:
+                    t.handle(q)
+        end = time.time() + 20
+        while time.time() < end and len(t.received) < len(data):
+            q = w.wait(t.mine, 0.5)
+            if q is not None:
+                t.handle(q)
+        after = counters()
+        delta = {k: after[k] - before[k] for k in after if after.get(k) is not None and before.get(k) is not None}
+        return dict(ok=t.received == data, got=len(t.received), want=len(data), delta=delta,
+                    lines=gro_lines()[lines0:])
+
+    # 1. without DF: nothing coalesced, every byte there
+    r1 = download(8, 16, df=False)
+    check(r1 is not None and r1["ok"] and r1["delta"].get("gro_frames") == 0 and not r1["lines"],
+          "GRO on, the server's segments without DF: none coalesced, the client gets every byte in order",
+          "no connection" if r1 is None else "%d of %d bytes, %s, %d packets logged" % (r1["got"], r1["want"], r1["delta"], len(r1["lines"])))
+    # 2. with DF, 1448-byte segments with timestamps, in bursts of 32
+    r2 = download(24, 32)
+    ok2 = r2 is not None and r2["ok"] and (r2["delta"].get("gro_frames") or 0) > 0
+    segs = r2["delta"].get("gro_segments", 0) if r2 else 0
+    frames2 = r2["delta"].get("gro_frames", 0) if r2 else 0
+    lines_ok = r2 is not None and all(ipok == "ok" and tcpok == "ok" and gso == "1448" and int(n) >= 2
+                                      and int(ln) <= 65535 for ln, n, ipok, tcpok, fl, gso in r2["lines"])
+    check(ok2 and lines_ok and len(r2["lines"]) == frames2 and segs >= 2 * frames2,
+          "GRO on, the server's segments with DF (1448 bytes, timestamps, bursts of 32): coalesced by the router, "
+          "each packet's IPv4 and TCP checksums right and its gso_size 1448, cut again by the client link at it; "
+          "the client gets every byte in order",
+          "no connection" if r2 is None else "%d of %d bytes; gro_frames +%d, gro_segments +%d (%.1f a packet); "
+          "%d packets logged, the longest %s bytes" % (r2["got"], r2["want"], frames2, segs,
+                                                      segs / frames2 if frames2 else 0, len(r2["lines"]),
+                                                      max((int(x[0]) for x in r2["lines"]), default=0)))
+    # 3. PSH on every segment: Gro leaves them alone
+    r3 = download(8, 16, psh_each=True)
+    check(r3 is not None and r3["ok"] and r3["delta"].get("gro_frames") == 0 and not r3["lines"],
+          "GRO on, DF but PSH on every segment: none coalesced, every byte in order",
+          "no connection" if r3 is None else "%d of %d bytes, %s" % (r3["got"], r3["want"], r3["delta"]))
+    # 4. a path MSS of 1380: the descriptor carries it
+    r4 = download(16, 32, mss=1380)
+    check(r4 is not None and r4["ok"] and (r4["delta"].get("gro_frames") or 0) > 0
+          and all(x[5] == "1380" and x[2] == "ok" and x[3] == "ok" for x in r4["lines"]) and r4["lines"],
+          "GRO on, 1380-byte segments with DF: coalesced with a gso_size of 1380, every byte in order",
+          "no connection" if r4 is None else "%d of %d bytes, %s, gso sizes %s" % (r4["got"], r4["want"], r4["delta"],
+                                                                                 sorted({x[5] for x in r4["lines"]})))
+    check(not w.bad, "all %d frames to the client: valid checksums, zero padding" % w.frames,
+          "; ".join("%s [%s]" % b for b in w.bad[:3]))
+    check(not u.bad, "all %d frames on the uplink: valid checksums, zero padding" % u.frames,
+          "; ".join("%s [%s]" % b for b in u.bad[:3]))
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("suite", choices=["raw", "router", "router-plain", "router-hostile", "router-idle"])
+    ap.add_argument("suite", choices=["raw", "router", "router-plain", "router-hostile", "router-idle", "router-gro"])
     ap.add_argument("--qemu-port", type=int, required=True)
     ap.add_argument("--my-port", type=int, required=True)
     ap.add_argument("--console", required=True)
     ap.add_argument("--rx-test", default="none")
     ap.add_argument("--inbound-port", type=int, default=9208)
     ap.add_argument("--monitor", help="QEMU HMP unix socket (link-flap test)")
+    ap.add_argument("--up-qemu-port", type=int, help="router-gro: the uplink's QEMU port")
+    ap.add_argument("--up-my-port", type=int, help="router-gro: the uplink's port here")
     a = ap.parse_args()
     random.seed()
-    (raw_suite if a.suite == "raw" else router_suite)(a)
+    {"raw": raw_suite, "router-gro": gro_suite}.get(a.suite, router_suite)(a)
     # the unikernel must not have hit an exception or abort
     text = open(a.console, errors="replace").read()
     raised = len(re.findall(r"listener raised", text))

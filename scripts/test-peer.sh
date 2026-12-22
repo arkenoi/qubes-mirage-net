@@ -11,6 +11,10 @@
 #                                         could hand out)
 #   test-peer.sh router-idle              the router polling its uplink every
 #                                         1 s when idle (--idle-poll-ms)
+#   test-peer.sh router-gro               --client-gro=true, the igb wired to
+#                                         the peer too (UQP, UHP), which plays
+#                                         the LAN and a server sending a
+#                                         download with DF in bursts
 # QMN_EXTRA_ARGS: more unikernel arguments, QMN_IMG another image (for
 # negative controls).
 # Frames travel between QEMU and the peer as UDP datagrams on 127.0.0.1.
@@ -19,7 +23,7 @@ Q="$(dirname "$(realpath "$0")")"
 IMG="${QMN_IMG:-$Q/../test-virtio/dist/igc-test.virtio}"
 SUITE=${1:-raw}
 RXT=${2:-none}
-QP=${QP:-9301}; HP=${HP:-9302}; INBOUND=${INBOUND:-9208}
+QP=${QP:-9301}; HP=${HP:-9302}; INBOUND=${INBOUND:-9208}; UQP=${UQP:-9303}; UHP=${UHP:-9304}
 W="${WORKDIR:-$(mktemp -d)}"
 cd "$W" || exit 1
 echo "workdir $W"
@@ -32,6 +36,10 @@ VNET="disable-legacy=off,disable-modern=on"
 if [ "$SUITE" = raw ]; then
   NET="$PEER -device igb,netdev=peer -netdev user,id=n1,restrict=on -device virtio-net-pci,netdev=n1,$VNET"
   ARGS="--mode=raw --rx-test=$RXT"
+elif [ "$SUITE" = router-gro ]; then
+  UP="-netdev dgram,id=up,local.type=inet,local.host=127.0.0.1,local.port=$UQP,remote.type=inet,remote.host=127.0.0.1,remote.port=$UHP"
+  NET="$UP -device igb,netdev=up $PEER -device virtio-net-pci,netdev=peer,$VNET"
+  ARGS="--mode=router --logs=*:info --client-gro=true"
 else
   NET="-netdev user,id=up,hostfwd=tcp:127.0.0.1:$INBOUND-:22 -device igb,netdev=up $PEER -device virtio-net-pci,netdev=peer,$VNET"
   ARGS="--mode=router --logs=*:info,nat-trace:debug"
@@ -42,7 +50,8 @@ fi
 ARGS="$ARGS ${QMN_EXTRA_ARGS:-}"
 # the peer must be listening before the guest's first DHCP DISCOVER
 python3 "$Q/rawpeer.py" "$SUITE" --qemu-port "$QP" --my-port "$HP" --console console.log \
-  --rx-test "$RXT" --inbound-port "$INBOUND" --monitor "$PWD/mon.sock" > peer.log 2>&1 &
+  --rx-test "$RXT" --inbound-port "$INBOUND" --monitor "$PWD/mon.sock" \
+  --up-qemu-port "$UQP" --up-my-port "$UHP" > peer.log 2>&1 &
 PEERPID=$!
 sleep 0.5
 # shellcheck disable=SC2086
