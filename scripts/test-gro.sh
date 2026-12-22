@@ -3,10 +3,13 @@
 # vendored netback as patched, built natively with test-netback/'s
 # stand-ins for mirage-xen and io-page, mirage-nat's Nat_packet and the
 # build switch's tcpip, and run against a client the test plays
-# (test-netback/test_gro.ml): what reaches the client, and what it costs
-# per MB with GRO off and on. Needs unikernel/duniverse (make pull, or a
+# (test-netback/test_gro.ml), through Gro.write, the router's send of a
+# coalesced packet, and Large_budget, the client link's cap on large
+# packets waiting: what reaches the client, and what it costs per MB with
+# GRO off and on. Needs unikernel/duniverse (make pull, or a
 # build, which applies the patches). NETXEN_DIR may name another
-# mirage-net-xen tree, GRO_ML another gro.ml (mutation checks);
+# mirage-net-xen tree, GRO_ML another gro.ml and LARGE_BUDGET_ML another
+# large_budget.ml (mutation checks);
 # GRO_SEGMENTS the segments per stream (2000).
 set -euo pipefail
 Q="$(dirname "$(realpath "$0")")"
@@ -27,6 +30,7 @@ cp "$SR/lib/ring.ml" "$SR/lib/ring.mli" "$SR/lib/barrier_stubs.c" "$SR/lib/barri
    "$SR/lwt/lwt_ring.ml" "$SR/lwt/lwt_ring.mli" "$B/"
 cp "$D/mirage-nat/lib/nat_packet.ml" "$D/mirage-nat/lib/nat_packet.mli" "$B/"
 cp "${GRO_ML:-$Q/../netcore/gro.ml}" "$B/gro.ml"
+cp "${LARGE_BUDGET_ML:-$Q/../netcore/large_budget.ml}" "$B/large_budget.ml"
 cp "$T/io_page.ml" "$T/xen_os.ml" "$T/xenstore.ml" "$T/fake_conf.ml" "$T/rx_peer.ml" "$T/fw_utils.ml" \
    "$T/test_gro.ml" "$B/"
 cd "$B"

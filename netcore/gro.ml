@@ -230,6 +230,20 @@ let fill (c : coalesced) b =
         | Error e -> Error e)
   end
 
+(* What a [send]'s [many] does with [c]: one write of the whole packet to
+   [link], the segments' size in its descriptor. A packet [fill] refuses
+   ([on_error] is told why) is written empty, as the plain path writes
+   one it cannot marshal. The router's [many] and the native GRO test
+   both send with this. *)
+let write ~on_error (link : Fw_utils.client_link) (c : coalesced) =
+  let size = 20 + tcp_header_size c.tcp + c.len in
+  link#write_ipv4 ~gso_size:c.mss size (fun b ->
+      match fill c b with
+      | Ok n -> n
+      | Error e ->
+          on_error e;
+          0)
+
 let src = Logs.Src.create "gro" ~doc:"Coalescing towards client qubes"
 
 module Log = (val Logs.src_log src : Logs.LOG)

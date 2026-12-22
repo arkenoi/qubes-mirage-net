@@ -52,7 +52,7 @@ let our_mac = Macaddr.of_string_exn "fe:ff:ff:ff:ff:ff"
 
 type stats = { mutable writes : int; mutable write_errors : int }
 
-type client = { backend : B.t; rx : Rx_peer.t; link : Fw_utils.client_link; st : stats }
+type client = { backend : B.t; rx : Rx_peer.t; link : Fw_utils.client_link; st : stats; budget : Large_budget.t }
 
 let eth_header =
   Ethernet.Packet.make_cstruct { Ethernet.Packet.source = our_mac; destination = client_mac; ethertype = `IPv4 }
@@ -71,23 +71,26 @@ let make_client ~gso n =
   B.make_backend ~domid:7 ~device_id:n () >>= fun backend ->
   ignore (B.listen backend ~header_size:14 (fun _ -> Lwt.return_unit));
   let rx = Rx_peer.create ~page:rx_page in
-  let st = { writes = 0; write_errors = 0 } in
+  let st = { writes = 0; write_errors = 0 } and budget = Large_budget.create () in
+  (* as unikernel/clients.ml's client_iface, but for its cap on frames
+     pending (256) and the client's closing *)
   let link =
     object
       method mtu = B.mtu backend
-      method max_ipv4 = B.max_frame_size backend - 14
+      method max_ipv4 = Large_budget.max_ipv4 budget ~mtu:(B.mtu backend) ~max_frame_ipv4:(B.max_frame_size backend - 14)
 
       method write_ipv4 ~gso_size size fill =
         st.writes <- st.writes + 1;
-        B.write_gso backend ~size:(14 + size) ~gso_size (fun b ->
-            Cstruct.blit eth_header 0 b 0 14;
-            14 + max 0 (fill (Cstruct.shift b 14)))
-        >|= function
-        | Ok () -> ()
-        | Error _ -> st.write_errors <- st.write_errors + 1
+        Large_budget.write budget ~mtu:(B.mtu backend) ~size (fun () ->
+            B.write_gso backend ~size:(14 + size) ~gso_size (fun b ->
+                Cstruct.blit eth_header 0 b 0 14;
+                14 + max 0 (fill (Cstruct.shift b 14)))
+            >|= function
+            | Ok () -> ()
+            | Error _ -> st.write_errors <- st.write_errors + 1)
     end
   in
-  Lwt.return { backend; rx; link; st }
+  Lwt.return { backend; rx; link; st; budget }
 
 (* The router's plain path for one packet: Ethernet.write's MTU-sized
    buffer, Nat_packet.into_cstruct (Router.transmit_ipv4) *)
@@ -111,15 +114,13 @@ let write_plain c packet =
   | Ok () -> ()
   | Error _ -> c.st.write_errors <- c.st.write_errors + 1
 
-(* As Router.gro_send *)
+(* As Router.gro_send, which also counts and logs *)
+let fill_errors = ref 0
+
 let gro_send c =
   {
     Gro.one = (fun _link p -> Lwt.async (fun () -> write_plain c p));
-    many =
-      (fun link co ->
-        let size = 20 + Gro.tcp_header_size co.Gro.tcp + co.len in
-        Lwt.async (fun () ->
-            link#write_ipv4 ~gso_size:co.mss size (fun b -> match Gro.fill co b with Ok n -> n | Error _ -> 0)));
+    many = (fun link co -> Lwt.async (fun () -> Gro.write ~on_error:(fun _ -> incr fill_errors) link co));
   }
 
 (* ---- checksums and cutting, as the client sees frames ---- *)
@@ -456,6 +457,50 @@ let gso_size_case () =
     (Printf.sprintf "gso_size %s" (String.concat "," (List.map string_of_int sizes)));
   Lwt.return_unit
 
+(* A client that stops reading its ring: Gro may leave no more than
+   Large_budget.max large packets waiting for it, then sends it the
+   segments as they came, until it reads again; it then gets every one,
+   in order *)
+let stalled_case () =
+  make_client ~gso:true (fresh_device ()) >>= fun c ->
+  let g = Gro.create () and send = gro_send c in
+  let segs = stream ~n:(64 * 6) () in
+  let peak = ref 0 and max_ipv4_full = c.link#max_ipv4 in
+  Lwt_list.iter_s
+    (fun batch ->
+      let offer s = if not (Gro.offer g ~send c.link s.packet) then send.one c.link s.packet in
+      Gro.batch g ~send (fun () -> List.iter offer batch);
+      peak := max !peak (Large_budget.pending c.budget);
+      settle 3)
+    (batches segs)
+  >>= fun () ->
+  let stalled_max = c.link#max_ipv4 and stalled_pending = Large_budget.pending c.budget in
+  (* the client reads again *)
+  let got = ref [] in
+  let rec drain k idle =
+    if k = 0 || idle = 5 then Lwt.return_unit
+    else begin
+      let fs = Rx_peer.frames c.rx in
+      got := List.rev_append fs !got;
+      Rx_peer.refill c.rx ~fresh_gref ~kick ~level:256;
+      settle 5 >>= fun () -> drain (k - 1) (if fs = [] then idle + 1 else 0)
+    end
+  in
+  drain 1000 0 >>= fun () ->
+  let frames = List.rev !got in
+  let r = compare_streams segs (as_segments frames) in
+  check
+    (!peak = Large_budget.max && stalled_pending = Large_budget.max && stalled_max = c.link#mtu
+    && Large_budget.pending c.budget = 0 && c.link#max_ipv4 = max_ipv4_full && r = None && !fill_errors = 0
+    && c.st.write_errors = 0)
+    (Printf.sprintf "a client that stops reading: at most %d large packets wait for it, then segments as they came; all arrive in order once it reads"
+       Large_budget.max)
+    (Printf.sprintf "peak %d large pending, %d while stalled; max_ipv4 %d stalled, %d after (of %d); %d frames (%d GSO); %s"
+       !peak stalled_pending stalled_max c.link#max_ipv4 max_ipv4_full (List.length frames)
+       (List.length (List.filter (fun (f : Rx_peer.frame) -> f.gso <> None) frames))
+       (Option.value r ~default:"same"));
+  Lwt.return_unit
+
 let report () =
   Printf.printf "\nCOST per MB of payload (GRO off -> on); netvm side: Gro and the netback's writes\n";
   Printf.printf "%-34s %14s %14s %14s %14s %14s %16s %14s\n" "stream" "frames/MB" "slots/MB" "copy ops/MB"
@@ -505,7 +550,8 @@ let () =
            case "client MTU 1400, 1448-byte segments" (stream ~n:(n / 4) ()) >>= fun () ->
            case "client MTU 1400, 1300-byte segments" (stream ~mss:1300 ~n:(n / 4) ()) >|= fun () ->
            Fake_conf.mtu := 1500)
-     >>= gso_size_case);
+     >>= gso_size_case
+     >>= stalled_case);
   report ();
   Printf.printf "SUMMARY %d passed, %d failed\n" !passed !failed;
   exit (if !failed = 0 then 0 else 1)

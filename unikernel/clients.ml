@@ -44,7 +44,6 @@ module Log = (val Logs.src_log src : Logs.LOG)
    reading cannot fill our memory. Those still waiting when the client goes
    are dropped then ([shutdown]). *)
 let max_pending_writes = 256
-let max_large_pending = 4
 
 class client_iface eth backend ~domid ~(gateway_ip : Ipaddr.V4.t) ~client_ip client_mac =
   let log_header = Fmt.str "dom%d:%a" domid Ipaddr.V4.pp client_ip in
@@ -52,7 +51,7 @@ class client_iface eth backend ~domid ~(gateway_ip : Ipaddr.V4.t) ~client_ip cli
   object (self)
     val mutable rules = []
     val mutable pending = 0
-    val mutable large_pending = 0 (* of them, packets over the MTU (Gro's) *)
+    val large = Netcore.Large_budget.create () (* of them, packets over the MTU (Gro's) *)
     val mutable dropped = 0
     val mutable send_errors = 0 (* per packet, and a hostile client can cause them: rate-limited *)
     (* Lwt.wait, not Lwt.task: the pick in writev cancels the branch that
@@ -71,12 +70,12 @@ class client_iface eth backend ~domid ~(gateway_ip : Ipaddr.V4.t) ~client_ip cli
           ClientEth.write eth client_mac proto fillfn >|= Result.map_error (Fmt.str "%a" ClientEth.pp_error))
 
     (* 65535 once the client's netfront asked for large packets; the MTU
-       while [max_large_pending] of them wait for its ring, so a client
-       that stops reading holds 256 KB of them at most, not 256 frames of
-       64 KB (max_pending_writes counts frames) *)
+       while Large_budget.max of them wait for its ring, so a client that
+       stops reading holds 256 KB of them at most, not 256 frames of 64 KB
+       (max_pending_writes counts frames) *)
     method max_ipv4 =
-      if large_pending >= max_large_pending then Netback.mtu backend
-      else Netback.max_frame_size backend - eth_size
+      Netcore.Large_budget.max_ipv4 large ~mtu:(Netback.mtu backend)
+        ~max_frame_ipv4:(Netback.max_frame_size backend - eth_size)
 
     method mtu = Netback.mtu backend
 
@@ -86,18 +85,12 @@ class client_iface eth backend ~domid ~(gateway_ip : Ipaddr.V4.t) ~client_ip cli
         Ethernet.Packet.make_cstruct
           { Ethernet.Packet.source = ClientEth.mac eth; destination = client_mac; ethertype = `IPv4 }
       in
-      let large = size > Netback.mtu backend in
-      if large then large_pending <- large_pending + 1;
-      Lwt.finalize
-        (fun () ->
+      Netcore.Large_budget.write large ~mtu:(Netback.mtu backend) ~size (fun () ->
           self#send (fun () ->
               Netback.write_gso backend ~size:(eth_size + size) ~gso_size (fun b ->
                   Cstruct.blit header 0 b 0 eth_size;
                   eth_size + max 0 (fill (Cstruct.shift b eth_size)))
               >|= Result.map_error (Fmt.str "%a" Netback.pp_error)))
-        (fun () ->
-          if large then large_pending <- large_pending - 1;
-          Lwt.return_unit)
 
     method private send write =
       if not (Lwt.is_sleeping (fst gone)) then Lwt.return_unit

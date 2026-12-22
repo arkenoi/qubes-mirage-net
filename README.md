@@ -943,7 +943,7 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   GRO's doing. A client whose ring
   backs up (4 coalesced packets waiting) gets segments as they came until
   it catches up, so one that stops reading holds about 256 KB of them,
-  not 256 frames of 64 KB. The router reaches
+  not 256 frames of 64 KB (`netcore/large_budget.ml`). The router reaches
   the client link without yielding, so a batch is done when the driver
   polls again. `liteqube.NetStatus` counts `gro_frames` and
   `gro_segments`. A Linux client counts each such packet in its
@@ -1271,8 +1271,11 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   tested; XenStore and the real hypervisor are not; a packet whose handling raises before its
   first fragment (a failed allocation) is answered by reading the code
   only.
-- **gro** (`test-gro.sh`, a native build): Gro as the router wires it,
-  the netback as patched and mirage-nat's `Nat_packet`, with
+- **gro** (`test-gro.sh`, a native build): Gro as the router wires it
+  (the router's send of a coalesced packet is `Gro.write`, which the test
+  calls too; its link caps large packets waiting with `Large_budget`, as
+  `unikernel/clients.ml`'s does), the netback as patched and mirage-nat's
+  `Nat_packet`, with
   test-netback's stand-ins, and the test playing the client's netfront
   on its receive ring (requests posted, responses and the GSO descriptor
   read by ring position, as Linux's netfront does). Thirteen streams of
@@ -1293,9 +1296,14 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   in order, nothing it would fragment. A client that does not take GSO
   frames gets the plain path's frames byte for byte; the plain path is
   the plain path. A case checks the descriptor of a 1380-byte stream says
-  1380. 53 checks; with the rules, the descriptor and DF as they were, 19
-  fail (each of the six changes, alone, fails its own). It prints the
-  cost per MB of payload, GRO off and on.
+  1380, and one that a client that stops reading has at most 4 large
+  packets waiting for it, then segments as they came, and gets them all
+  in order once it reads. 54 checks; with the rules, the descriptor and
+  DF as they were, 19 of the other 53 fail (each of the six changes,
+  alone, fails its own); a packet size one short in `Gro.write` fails
+  18, a descriptor of 1 there 10, and no cap in `Large_budget` (or a
+  count never taken off) the stalled client's. It prints the cost per MB
+  of payload, GRO off and on.
 - **copy-batch** (`test-copy-batch.sh`, a native build): mirage-xen's
   batched grant copy stub, the C cut from the patched `gnttab.c`, against
   a stand-in hypercall that records what it is given: three copies out

@@ -280,13 +280,6 @@ let send_from_client ?gso t packet =
    a client that stops reading its ring holds up its own frames (a bounded
    number: the client link drops beyond it), not the uplink's receive
    slots, which every client shares. *)
-let fill_coalesced c ~peer b =
-  match Gro.fill c b with
-  | Ok n -> n
-  | Error e ->
-      Log.msg (level_for "marshal") (fun f -> f "Failed to write a coalesced packet to %a: %s" Ipaddr.V4.pp peer e);
-      0
-
 (* What Gro sends: a packet it held alone, or one it built *)
 let gro_send t =
   match t.gro_sink with
@@ -299,11 +292,14 @@ let gro_send t =
       (fun (link : client_link) c ->
         t.counters.gro_frames <- t.counters.gro_frames + 1;
         t.counters.gro_segments <- t.counters.gro_segments + c.Gro.segments;
-        let size = 20 + Gro.tcp_header_size c.tcp + c.len in
+        let on_error e =
+          Log.msg (level_for "marshal") (fun f ->
+              f "Failed to write a coalesced packet to %a: %s" Ipaddr.V4.pp link#other_ip e)
+        in
         (* bound: the client link's 256 pending, 4 of them large *)
         Lwt.async (fun () ->
             Lwt.catch
-              (fun () -> link#write_ipv4 ~gso_size:c.mss size (fill_coalesced c ~peer:link#other_ip))
+              (fun () -> Gro.write ~on_error link c)
               (fun ex ->
                 Log.msg (level_for "client write") (fun f ->
                     f "Failed to write a coalesced packet to %a: %s" Ipaddr.V4.pp link#other_ip
