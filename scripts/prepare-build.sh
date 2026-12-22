@@ -21,13 +21,16 @@ case $dir in
     # while a callback sleeps; an answer for every request taken; a writer
     # woken when receive requests are banked; a coalesced frame's GSO
     # descriptor with its segments' size; a frame's grant copies in one
-    # hypercall.
+    # hypercall; a client's MTU only in 576..65535; a frame that can go
+    # out at once written without Lwt.
     p mirage-net-xen $P/mirage-net-xen-2.1.9-client-gso.patch \
       $P/mirage-net-xen-2.1.9-close.patch \
       $P/mirage-net-xen-2.1.9-unanswered.patch \
       $P/mirage-net-xen-2.1.9-rx-wake.patch \
       $P/mirage-net-xen-2.1.9-gso-size.patch \
-      $P/mirage-net-xen-2.1.9-copy-batch.patch
+      $P/mirage-net-xen-2.1.9-copy-batch.patch \
+      $P/mirage-net-xen-2.1.9-mtu-range.patch \
+      $P/mirage-net-xen-2.1.9-write-now.patch
     # New sleeps armed on every main-loop iteration; several grant copies
     # in one hypercall.
     p mirage-xen $P/mirage-xen-9.0.1-sleepers.patch \

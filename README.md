@@ -188,7 +188,10 @@ when the client closes),
 `patches/mirage-net-xen-2.1.9-gso-size.patch` (a coalesced frame's GSO
 descriptor carries its segments' size; one reused scratch for large
 frames), `patches/mirage-net-xen-2.1.9-copy-batch.patch` (a frame's grant
-copies in one hypercall),
+copies in one hypercall), `patches/mirage-net-xen-2.1.9-mtu-range.patch`
+(a client's MTU only in 576..65535),
+`patches/mirage-net-xen-2.1.9-write-now.patch` (a frame that can go out at
+once does, without Lwt),
 `patches/mirage-xen-9.0.1-sleepers.patch` (new sleeps armed on every
 main-loop iteration), `patches/mirage-xen-9.0.1-copy-batch.patch`
 (`Xen.Import.copy_batch`: up to 32 grant copies in one GNTTABOP_copy
@@ -770,6 +773,18 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   Client-to-client traffic is dropped, as in Linux netvms. A spoofed source
   address is dropped. ARP is answered for anything but the client's own
   address, as qubes-mirage-firewall does.
+- **The netback's writes to clients** (patched, see *Build*): a frame of
+  one page for a client with a receive request posted goes out at once,
+  without Lwt (about 2.2 KB less allocated a frame than through the
+  write path's mutex and joins); a larger one copies all its pages in one
+  grant-copy hypercall, as does a client's packet that came in several
+  slots. A writer waiting for a client's receive requests is woken when
+  the listen loop banks them: the listen loop takes them without moving
+  `req_event`, which the writer armed, so a client that posts them while
+  the listen loop runs still notifies (ring.h's rule left that case
+  without an event, and the client's downstream stopped until the next
+  one); a writer for a client that closes ends at once. A client's MTU
+  outside 576..65535 is taken as 1500.
 - **Isolation**: forwarding is locked to direction. A client's packet goes
   only to the uplink, and only with the uplink address as its source after
   NAT; an uplink packet goes only to a client link. So neither a NAT entry
@@ -1212,7 +1227,14 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   hypercall, a client's packet in two slots read in one (both fail
   without `patches/mirage-net-xen-2.1.9-copy-batch.patch`: 3 and 2), a
   failed copy in the middle of a frame (that slot answered with an error,
-  the others and the next frame whole). 25 checks. Without the R4
+  the others and the next frame whole). A frame for a client with a
+  request posted written before the write returns, data_validated (with
+  no flags, as one port of this path had, it fails), and one written while
+  another waits for requests going after it; a client's MTU of 48, 575,
+  576, 9000 and 70000 taken as 1500, 1500, 576, 9000 and 1500 (without
+  `patches/mirage-net-xen-2.1.9-mtu-range.patch` it fails). 28 checks.
+  With `NETBACK_COST` set it prints the bytes allocated, copies and
+  hypercalls per client packet. Without the R4
   patch 11 fail (after the 300 bad requests the client has 0 of its 256
   slots; after the cancel nothing is pushed); with only the GSO patch 14
   fail (also: after the close the netback writes the TX ring and handles

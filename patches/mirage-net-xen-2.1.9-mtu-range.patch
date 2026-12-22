@@ -1,0 +1,37 @@
+mirage-net-xen 2.1.9 (as patched by the client-gso, close, unanswered,
+rx-wake, gso-size and copy-batch patches): a backend takes its client's
+MTU only in 576..65535.
+
+For qubes-mirage-net (EXPERIMENTAL), applied by unikernel/Makefile.user
+after those six. The mtu key is in the frontend's own XenStore directory,
+so the client chooses it. One below IPv4's 576-byte minimum datagram had
+the router fragment every larger packet for that client into pieces of a
+few bytes, and one smaller than a packet's headers failed an assertion in
+mirage-nat's fragmenter (Nat_packet.into_cstruct). Outside 576..65535 (an
+IPv4 total length is 16 bits) the MTU is the default, 1500, with a
+warning. The same check as qubes-mirage-firewall's, made where the
+backend is created, so scripts/test-netback.sh can check it.
+
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -954,6 +954,20 @@
+     C.init_backend id backend_features >>= fun _backend_configuration ->
+     C.read_frontend_configuration id >>= fun f ->
+     C.read_mtu id >>= fun mtu ->
++    (* Patched for qubes-mirage-net: the mtu key is in the frontend's own
++       directory, so the client chooses it. One below IPv4's 576-byte
++       minimum datagram had the router fragment every larger packet for
++       that client into pieces of a few bytes, and one smaller than a
++       packet's headers failed an assertion in mirage-nat's fragmenter
++       (Nat_packet.into_cstruct). Outside 576..65535 (an IPv4 total length
++       is 16 bits) the MTU is the default, 1500. *)
++    let mtu =
++      if mtu >= 576 && mtu <= 65535 then mtu
++      else begin
++        Log.warn (fun f -> f "[Backend] dom%d: mtu %d is not in 576..65535; using 1500" domid mtu);
++        1500
++      end
++    in
+     create_backend ~cleanup ~domid ~device_id ~frontend_mac ~mac ~mtu
+       ~tx_ring_ref:f.S.tx_ring_ref
+       ~rx_ring_ref:f.S.rx_ring_ref

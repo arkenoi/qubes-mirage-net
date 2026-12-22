@@ -1,0 +1,90 @@
+mirage-net-xen 2.1.9 (as patched by the client-gso, close, unanswered,
+rx-wake, gso-size, copy-batch and mtu-range patches): a backend frame
+that can go out at once does, without Lwt.
+
+For qubes-mirage-net (EXPERIMENTAL), applied by unikernel/Makefile.user
+after those seven. Ported from qubes-mirage-firewall. A frame of one page
+that needs no GSO descriptor, written while no other write holds the
+device's tx_mutex and with a receive request banked (or taken from the
+ring then, without arming req_event, as post_receive takes them), goes
+through the same steps write_locked and fragment_data take, in the same
+order and with the same flags (data_validated): clear the scratch, fill,
+take the request, copy, respond, push and notify, count. A frame that
+finds the mutex held, or no request, takes the usual path and so waits
+its turn behind the writer that holds it. Every forwarded frame of the
+download direction at an MTU of 1500 goes this way. The mutex, the
+fragment list and the joins around write_locked allocated about 2.2 KB a
+frame (scripts/test-gro.sh, GRO off: 3189 KB per MB of payload before,
+1534 after). scripts/test-netback.sh checks the frame, its flags, and
+that one written while another waits goes after it.
+
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -1051,8 +1051,67 @@
+       Stats.tx nf.t.stats (Int64.of_int total_size);
+       Lwt.join (List.map snd fragments))
+ 
++  (* Patched for qubes-mirage-net: whether a backend frame of [size] bytes
++     can go out at once, without Lwt: it fits in one page, needs no GSO
++     descriptor, nobody else is writing (so it cannot overtake a frame that
++     waits), and the client has posted a receive request for it, taken from
++     the ring if need be without arming req_event, as post_receive takes
++     them: when there are none, write_locked's backend_get_n_grefs arms the
++     event and looks again before it waits. *)
++  let backend_can_write_now nf ~size =
++    match nf.t.ending with
++    | Front _ -> false
++    | Back { rx_grants ; rx_ring ; _ } ->
++      not nf.t.closed && size <= Io_page.page_size
++      && not (Lwt_mutex.is_locked nf.t.tx_mutex)
++      && not (may_aggregate nf.t && size > nf.t.mtu + Unified_TX_Ops.ethernet_header_size)
++      && (not (Lwt_dllist.is_empty rx_grants)
++          || begin
++            Ring.Rpc.Back.take_requests rx_ring (fun slot ->
++                ignore (Lwt_dllist.add_r (RX.Request.read slot) rx_grants));
++            not (Lwt_dllist.is_empty rx_grants)
++          end)
++
++  let ok_unit = Lwt.return (Ok ())
++
++  (* Patched for qubes-mirage-net: the steps write_locked and fragment_data
++     take for such a frame, in the same order and with the same flags:
++     clear the scratch, fillf, take the request, copy, respond, push and
++     notify, count. Every forwarded frame of the download direction (at an
++     MTU of 1500) goes here; the mutex, the fragment list and the joins
++     around write_locked allocated more per frame than the rest. *)
++  let backend_write_now nf ~size fillf =
++    match nf.t.ending with
++    | Front _ -> assert false
++    | Back { rx_grants ; rx_ring ; tx_scratch ; _ } ->
++      let cs = Cstruct.sub (Io_page.to_cstruct tx_scratch) 0 size in
++      Cstruct.memset cs 0;
++      match fillf cs with
++      | exception ex -> Lwt.fail ex
++      | len when len > size -> Lwt.fail (Failure "length exceeds total size")
++      | len when len <= 0 -> Lwt.fail (Failure "Netif: an empty frame")
++      | len ->
++        let req = Lwt_dllist.take_l rx_grants in
++        let resp_size =
++          match
++            Xen_os.Xen.Import.copy_to ~src:tx_scratch ~src_off:0 ~domid:nf.t.peer_domid
++              ~gref:(Xen_os.Xen.Gntref.of_int32 req.RX.Request.gref) ~dst_off:0 ~len
++          with
++          | Ok () -> Ok len
++          | Error (`Msg m) ->
++            Log.err (fun f -> f "[Backend-TX] grant copy failed for id %d: %s" req.RX.Request.id m);
++            Error netif_rsp_error
++        in
++        let slot = Ring.Rpc.Back.(slot rx_ring (next_res_id rx_ring)) in
++        RX.Response.write { RX.Response.id = req.RX.Request.id; offset = 0; flags = Flags.rx_data_validated;
++                            size = resp_size; extras = [] } slot;
++        Unified_TX_Ops.notify_if_needed nf.t;
++        Stats.tx nf.t.stats (Int64.of_int len);
++        ok_unit
++
+   let rec write nf ~size fillf =
+     match nf.t.ending with
++    | Back _ when backend_can_write_now nf ~size -> backend_write_now nf ~size fillf
+     | Back _ ->
+       (* The backend has already answered its peer by the time write_locked
+          returns, so there is nothing to wait for. *)

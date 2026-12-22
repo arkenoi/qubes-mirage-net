@@ -583,6 +583,66 @@ let batched_copies () =
     (Printf.sprintf "%d hypercalls; responses %s" (h1 - h0) (summary rs));
   Lwt.return_unit
 
+(* A frame to a client that has posted receive requests goes out at once,
+   without Lwt (patches/mirage-net-xen-2.1.9-write-now.patch), as the
+   slow path writes it; one that comes while another waits for requests
+   goes after it *)
+let write_now () =
+  device 33 >>= fun d ->
+  let rx = rx_peer d in
+  Rx_peer.post rx ~fresh_gref ~kick:Xen_os.Activations.kick 4;
+  settle () >>= fun () ->
+  let frame = payload 1500 40 in
+  let w = B.write d.backend ~size:1500 (fun b -> Cstruct.blit_from_string frame 0 b 0 1500; 1500) in
+  let at_once = Lwt.state w = Lwt.Return (Ok ()) in
+  let fs = Rx_peer.frames rx in
+  check
+    (at_once
+     && List.map (fun f -> (f.Rx_peer.data, f.Rx_peer.slots, f.Rx_peer.flags, f.Rx_peer.error)) fs
+        = [ (frame, 1, Flags.to_int Flags.rx_data_validated, false) ])
+    "a frame for a client with a request posted: written before the write returns, data_validated, whole"
+    (Printf.sprintf "write %s at once; %s" (if at_once then "done" else "NOT done")
+       (String.concat "; " (List.map (fun f -> Printf.sprintf "%d bytes, flags %#x" (String.length f.Rx_peer.data) f.Rx_peer.flags) fs)));
+  (* use up the rest; a writer then waits; a second frame must not
+     overtake it *)
+  ignore (Rx_peer.frames rx);
+  let rest = Rx_peer.outstanding rx in
+  let fill k b = Cstruct.blit_from_string (payload 100 k) 0 b 0 100; 100 in
+  Lwt_list.iter_s (fun k -> B.write d.backend ~size:100 (fill k) >|= ignore) (List.init rest (fun k -> 50 + k)) >>= fun () ->
+  ignore (Rx_peer.frames rx);
+  let w1 = B.write d.backend ~size:100 (fill 60) in
+  settle () >>= fun () ->
+  let w2 = B.write d.backend ~size:100 (fill 61) in
+  let parked = Lwt.is_sleeping w1 && Lwt.is_sleeping w2 in
+  Rx_peer.post rx ~fresh_gref ~kick:Xen_os.Activations.kick 2;
+  settle () >>= fun () ->
+  let fs = List.map (fun f -> f.Rx_peer.data) (Rx_peer.frames rx) in
+  check
+    (parked && fs = [ payload 100 60; payload 100 61 ] && state_name w1 = "written" && state_name w2 = "written")
+    "a frame that comes while another waits for receive requests goes after it"
+    (Printf.sprintf "both waiting: %b; then %d frame(s), in order: %b" parked (List.length fs)
+       (fs = [ payload 100 60; payload 100 61 ]));
+  Lwt.return_unit
+
+(* The client chooses its MTU (its own XenStore directory): outside
+   576..65535 it is 1500 *)
+let mtu_range () =
+  let mtu_of m =
+    Fake_conf.mtu := m;
+    device (40 + (m mod 7)) >|= fun d -> B.mtu d.backend
+  in
+  mtu_of 48 >>= fun a ->
+  mtu_of 575 >>= fun b ->
+  mtu_of 576 >>= fun c ->
+  mtu_of 9000 >>= fun e ->
+  mtu_of 70000 >>= fun f ->
+  Fake_conf.mtu := 1500;
+  check
+    ((a, b, c, e, f) = (1500, 1500, 576, 9000, 1500))
+    "a client's MTU of 48, 575, 576, 9000, 70000: 1500, 1500, 576, 9000, 1500"
+    (Printf.sprintf "%d, %d, %d, %d, %d" a b c e f);
+  Lwt.return_unit
+
 (* With NETBACK_COST set: the cost of the client's packets as the listen
    loop reads them, per packet: bytes allocated, grant copy operations and
    hypercalls, for packets in one slot and in two *)
@@ -631,6 +691,6 @@ let () =
                 fmt)) };
   Lwt_main.run
     (honest () >>= bad_offset >>= failed_copy >>= first_fails >>= bad_sizes >>= many_bad >>= close_while_held
-     >>= close_at_batch_end >>= cancel_while_held >>= rx_refill_race >>= rx_close_wakes >>= batched_copies >>= cost);
+     >>= close_at_batch_end >>= cancel_while_held >>= rx_refill_race >>= rx_close_wakes >>= batched_copies >>= write_now >>= mtu_range >>= cost);
   Printf.printf "SUMMARY %d passed, %d failed\n" !passed !failed;
   exit (if !failed = 0 then 0 else 1)
