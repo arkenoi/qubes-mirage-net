@@ -48,6 +48,11 @@ let write_requests t ~fresh_gref n =
     RX.Request.write { RX.Request.id; gref = Int32.of_int gref } slot
   done
 
+(* The grant of the [i]th request posted and not answered yet *)
+let nth_gref t i =
+  let _, g, _ = List.nth (List.of_seq (Queue.to_seq t.posted)) i in
+  g
+
 (* The store of req_prod alone; returns the old value, for [decide] *)
 let store t =
   let old = req_prod t in

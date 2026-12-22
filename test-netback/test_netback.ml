@@ -536,6 +536,53 @@ let rx_close_wakes () =
     (Printf.sprintf "parked first: %b; after the close: %s" parked (state_name w));
   Lwt.return_unit
 
+(* The grant copies of a frame go to Xen in one hypercall (patches
+   mirage-xen-9.0.1-copy-batch and mirage-net-xen-2.1.9-copy-batch), each
+   answered by its own status *)
+let batched_copies () =
+  device 32 >>= fun d ->
+  let p = d.peer in
+  let rx = rx_peer d in
+  Rx_peer.post rx ~fresh_gref ~kick:Xen_os.Activations.kick 32;
+  settle () >>= fun () ->
+  let frame = payload 10000 30 in
+  let c0 = !Xen_os.Xen.copies and h0 = !Xen_os.Xen.hypercalls in
+  B.write d.backend ~size:10000 (fun b -> Cstruct.blit_from_string frame 0 b 0 10000; 10000) >>= fun r1 ->
+  let c1 = !Xen_os.Xen.copies and h1 = !Xen_os.Xen.hypercalls in
+  let fs = Rx_peer.frames rx in
+  check
+    (r1 = Ok () && c1 - c0 = 3 && h1 - h0 = 1
+     && List.map (fun f -> (f.Rx_peer.data, f.Rx_peer.slots, f.Rx_peer.error)) fs = [ (frame, 3, false) ])
+    "a frame of three pages to the client: three copies in one hypercall, the frame whole"
+    (Printf.sprintf "%d copies, %d hypercalls; %d frame(s)" (c1 - c0) (h1 - h0) (List.length fs));
+  (* the second page's copy fails: its slot answered ERROR, the others
+     OKAY, in order; the next frame goes through *)
+  let bad = Rx_peer.nth_gref rx 1 in
+  Xen_os.Xen.fail_copy := (fun g -> g = bad);
+  B.write d.backend ~size:10000 (fun b -> Cstruct.blit_from_string frame 0 b 0 10000; 10000) >>= fun _ ->
+  Xen_os.Xen.fail_copy := (fun _ -> false);
+  B.write d.backend ~size:200 (fun b -> Cstruct.blit_from_string frame 0 b 0 200; 200) >>= fun _ ->
+  let fs = Rx_peer.frames rx in
+  check
+    (List.map (fun f -> (f.Rx_peer.slots, f.Rx_peer.error)) fs = [ (3, true); (1, false) ]
+     && (List.nth fs 1).Rx_peer.data = String.sub frame 0 200 && rx.Rx_peer.id_mismatches = 0)
+    "a failed copy in the middle of a frame: that slot answered with an error, the frame's other slots answered, the next frame whole"
+    (String.concat "; " (List.map (fun f -> Printf.sprintf "%d slots, error %b" f.Rx_peer.slots f.Rx_peer.error) fs));
+  (* from the client: a packet in two slots (a frame that crossed a page in
+     its memory) is read in one hypercall *)
+  let h0 = !Xen_os.Xen.hypercalls in
+  let slots, ids = packet p (payload 1500 31) [ 1000; 500 ] in
+  push p slots;
+  settle () >>= fun () ->
+  let h1 = !Xen_os.Xen.hypercalls in
+  let rs = responses p in
+  check
+    (h1 - h0 = 1 && List.map (fun r -> (r.TX.Response.id, r.TX.Response.status)) rs = List.map (fun i -> (i, TX.Response.OKAY)) ids
+     && List.mem (payload 1500 31, None) (got d))
+    "a client's packet in two slots: read in one hypercall, both answered OKAY, delivered whole"
+    (Printf.sprintf "%d hypercalls; responses %s" (h1 - h0) (summary rs));
+  Lwt.return_unit
+
 let () =
   let quiet = Sys.getenv_opt "NETBACK_LOG" = None in
   Logs.set_level (Some Logs.Info);
@@ -551,6 +598,6 @@ let () =
                 fmt)) };
   Lwt_main.run
     (honest () >>= bad_offset >>= failed_copy >>= first_fails >>= bad_sizes >>= many_bad >>= close_while_held
-     >>= close_at_batch_end >>= cancel_while_held >>= rx_refill_race >>= rx_close_wakes);
+     >>= close_at_batch_end >>= cancel_while_held >>= rx_refill_race >>= rx_close_wakes >>= batched_copies);
   Printf.printf "SUMMARY %d passed, %d failed\n" !passed !failed;
   exit (if !failed = 0 then 0 else 1)

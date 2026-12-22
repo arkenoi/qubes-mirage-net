@@ -185,8 +185,14 @@ longer costs the client a ring slot for good),
 `patches/mirage-net-xen-2.1.9-rx-wake.patch` (a writer waiting for a
 client's receive requests is woken when the listen loop banks them, and
 when the client closes),
+`patches/mirage-net-xen-2.1.9-gso-size.patch` (a coalesced frame's GSO
+descriptor carries its segments' size; one reused scratch for large
+frames), `patches/mirage-net-xen-2.1.9-copy-batch.patch` (a frame's grant
+copies in one hypercall),
 `patches/mirage-xen-9.0.1-sleepers.patch` (new sleeps armed on every
-main-loop iteration), `patches/shared-memory-ring-3.2.1-indices.patch`
+main-loop iteration), `patches/mirage-xen-9.0.1-copy-batch.patch`
+(`Xen.Import.copy_batch`: up to 32 grant copies in one GNTTABOP_copy
+hypercall, a status each), `patches/shared-memory-ring-3.2.1-indices.patch`
 (ring indices bounded and wrapped) and
 `patches/shared-memory-ring-3.2.1-take-requests.patch` (requests taken
 without re-arming req_event); `test-virtio/Makefile.user` applies
@@ -1202,7 +1208,11 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   (3 checks fail, and a writer parked for a client that closes stays
   parked: a fourth); with only its `take_requests` half, the wake by the
   bank and the close fail; with only its condition, the notification
-  check. 22 checks. Without the R4
+  check. Batched grant copies: a three-page frame to the client in one
+  hypercall, a client's packet in two slots read in one (both fail
+  without `patches/mirage-net-xen-2.1.9-copy-batch.patch`: 3 and 2), a
+  failed copy in the middle of a frame (that slot answered with an error,
+  the others and the next frame whole). 25 checks. Without the R4
   patch 11 fail (after the 300 bad requests the client has 0 of its 256
   slots; after the cancel nothing is pushed); with only the GSO patch 14
   fail (also: after the close the netback writes the TX ring and handles
@@ -1237,6 +1247,17 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   the rules and the descriptor as they were, 7 fail (each of the four
   changes, alone, fails its own). It prints the cost per MB of payload,
   GRO off and on.
+- **copy-batch** (`test-copy-batch.sh`, a native build): mirage-xen's
+  batched grant copy stub, the C cut from the patched `gnttab.c`, against
+  a stand-in hypercall that records what it is given: three copies out
+  and two in, each in one call; the single copy's rules applied to each
+  operation (across a local page, past the remote page, over a page, past
+  the buffer, negative: refused alone, the rest submitted, every status
+  where it belongs); Xen's own status per operation; the hypercall
+  failing; 33 operations, short arrays and a negative count refused with
+  nothing submitted; 32 in one call. 8 checks; with the statuses stored
+  in submission order instead of by operation, 2 fail. The stub has not
+  run on Xen.
 - **router-plain** (`test-peer.sh router-plain`): the router suite in the
   default configuration, `--client-gro` off, since the suite above runs
   with it on: the same checks, with GRO's replaced by one that nothing was

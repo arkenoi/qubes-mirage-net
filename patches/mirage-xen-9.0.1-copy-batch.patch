@@ -1,0 +1,184 @@
+mirage-xen 9.0.1 (as patched by mirage-xen-9.0.1-sleepers.patch):
+Xen.Import.copy_batch, several grant copies in one GNTTABOP_copy hypercall.
+
+For qubes-mirage-net (EXPERIMENTAL), applied by unikernel/Makefile.user
+after the sleepers patch. copy_from and copy_to make one hypercall per
+copy, and a copy stays within a page, so the netback made one hypercall
+per page of every frame it moved (17 for a 64 KB GSO frame). copy_batch
+takes up to 32 copies between one local buffer and one domain's grants,
+in one direction, as quadruples in an int array; each is checked as the
+single-copy stub checks its own (one that breaks the rules is not
+submitted and gets GNTST_bad_copy_arg), the rest go to Xen in one
+hypercall, and each one's own status comes back in a second array, since
+the hypercall succeeding says only that the batch was accepted. The batch
+is on the C stack (32 operations of 24 bytes). Used by
+mirage-net-xen-2.1.9-copy-batch.patch. Not run on Xen: the QEMU tests
+cannot run the Xen image, and the native netback tests use a stand-in.
+
+--- a/lib/bindings/gnttab.c
++++ b/lib/bindings/gnttab.c
+@@ -529,3 +529,109 @@
+ 
+     CAMLreturn(Val_bool(rc));
+ }
++
++/*
++ * Patched for qubes-mirage-net: several copies in one hypercall.
++ *
++ * external copy_batch:
++ *     Io_page.t -> int -> int array -> int -> bool -> int array -> int
++ *     local -> domid -> ops -> n -> to_remote -> status -> rc
++ *
++ * [ops] holds [n] quadruples (local_off, gref, remote_off, len), all between
++ * [local] and pages [domid] granted, in the direction [to_remote] gives. Each
++ * one is checked as mirage_xen_gnttab_copy_native checks its single copy; one
++ * that fails gets GNTST_bad_copy_arg in [status] and is not submitted. The
++ * others go to Xen in one GNTTABOP_copy hypercall, and each one's own status
++ * lands in [status] (0, or a negative GNTST_*): the hypercall succeeding says
++ * only that the batch was accepted. Returns 0; or the hypercall's error, which
++ * every submitted copy then carries as its status too; or GNTST_bad_copy_arg,
++ * with nothing submitted, for [n] outside 0..MIRAGE_XEN_COPY_BATCH_MAX or
++ * arrays too short for it. Bound: the batch is on the C stack, at most
++ * MIRAGE_XEN_COPY_BATCH_MAX (32) operations of 24 bytes.
++ *
++ * Caller: OS.Xen.Import.copy_batch
++ */
++#define MIRAGE_XEN_COPY_BATCH_MAX 32
++
++CAMLprim value
++mirage_xen_gnttab_copy_batch(value v_local, value v_domid, value v_ops,
++        value v_n, value v_to_remote, value v_status)
++{
++    CAMLparam5(v_local, v_domid, v_ops, v_n, v_to_remote);
++    CAMLxparam1(v_status);
++
++    intnat n = Long_val(v_n);
++    if (n < 0 || n > MIRAGE_XEN_COPY_BATCH_MAX
++        || (intnat)Wosize_val(v_ops) < 4 * n
++        || (intnat)Wosize_val(v_status) < n)
++        CAMLreturn(Val_int(GNTST_bad_copy_arg));
++
++    gnttab_copy_t ops[MIRAGE_XEN_COPY_BATCH_MAX];
++    int which[MIRAGE_XEN_COPY_BATCH_MAX];
++    int k = 0;
++    intnat local_size = Caml_ba_array_val(v_local)->dim[0];
++    uint64_t base = (uint64_t)Caml_ba_data_val(v_local);
++    int domid = Int_val(v_domid);
++    int to_remote = Bool_val(v_to_remote);
++
++    for (intnat i = 0; i < n; i++) {
++        intnat local_off = Long_val(Field(v_ops, 4 * i));
++        intnat gref = Long_val(Field(v_ops, 4 * i + 1));
++        intnat remote_off = Long_val(Field(v_ops, 4 * i + 2));
++        intnat len = Long_val(Field(v_ops, 4 * i + 3));
++        /* As in mirage_xen_gnttab_copy_native: every value non-negative, the
++           length at most a page, the remote side inside its page, the local
++           side inside the buffer and not across a page boundary. */
++        if (len < 0 || remote_off < 0 || local_off < 0 || gref < 0
++            || len > PAGE_SIZE || remote_off + len > PAGE_SIZE
++            || local_off + len > local_size) {
++            Store_field(v_status, i, Val_int(GNTST_bad_copy_arg));
++            continue;
++        }
++        uint64_t addr = base + local_off;
++        if ((addr & (PAGE_SIZE - 1)) + len > PAGE_SIZE) {
++            Store_field(v_status, i, Val_int(GNTST_bad_copy_arg));
++            continue;
++        }
++        gnttab_copy_t *op = &ops[k];
++        memset(op, 0, sizeof(*op));
++        if (to_remote) {
++            op->source.u.gmfn = addr >> PAGE_SHIFT;
++            op->source.domid = DOMID_SELF;
++            op->source.offset = addr & (PAGE_SIZE - 1);
++            op->dest.u.ref = gref;
++            op->dest.domid = domid;
++            op->dest.offset = remote_off;
++            op->flags = GNTCOPY_dest_gref;
++        } else {
++            op->source.u.ref = gref;
++            op->source.domid = domid;
++            op->source.offset = remote_off;
++            op->dest.u.gmfn = addr >> PAGE_SHIFT;
++            op->dest.domid = DOMID_SELF;
++            op->dest.offset = addr & (PAGE_SIZE - 1);
++            op->flags = GNTCOPY_source_gref;
++        }
++        op->len = len;
++        which[k] = i;
++        k++;
++    }
++
++    long rc = 0;
++    if (k > 0) {
++        rc = hypercall__grant_table_op(GNTTABOP_copy, ops, k);
++        for (int j = 0; j < k; j++)
++            Store_field(v_status, which[j],
++                    Val_int(rc < 0 ? (int)rc : ops[j].status));
++    }
++    DPRINTF(2, "(copy batch n = %ld submitted = %d rc = %ld)\n", (long)n, k, rc);
++    CAMLreturn(Val_int(rc < 0 ? (int)rc : 0));
++}
++
++CAMLprim value
++mirage_xen_gnttab_copy_batch_bytecode(value *argv, int argn)
++{
++    assert(argn == 6);
++    return mirage_xen_gnttab_copy_batch(argv[0], argv[1], argv[2], argv[3],
++            argv[4], argv[5]);
++}
+--- a/lib/xen.ml
++++ b/lib/xen.ml
+@@ -136,6 +136,20 @@
+ 
+   let copy_to ~src ~src_off ~domid ~gref ~dst_off ~len =
+     copy_result (copy_stub src src_off domid gref dst_off len true)
++
++  (* Patched for qubes-mirage-net: see xen_os.mli. *)
++  external copy_batch_stub :
++    Io_page.t -> int -> int array -> int -> bool -> int array -> int
++    = "mirage_xen_gnttab_copy_batch_bytecode" "mirage_xen_gnttab_copy_batch"
++
++  let copy_batch_max = 32
++
++  let copy_batch ~local ~domid ~to_remote ~ops ~n ~status =
++    match copy_batch_stub local domid ops n to_remote status with
++    | 0 -> Ok ()
++    | rc ->
++        Error
++          (`Msg (Printf.sprintf "grant copy batch failed: %d" rc))
+ end
+ 
+ module Export = struct
+--- a/lib/xen_os.mli
++++ b/lib/xen_os.mli
+@@ -318,6 +318,29 @@
+         Only those [len] bytes reach the foreign page; the rest of it is left as
+         it was. The same alignment and page-crossing rules as {!copy_from}
+         apply. *)
++
++    val copy_batch_max : int
++    (** Patched for qubes-mirage-net: the most operations {!copy_batch}
++        takes (32). *)
++
++    val copy_batch :
++      local:Io_page.t ->
++      domid:int ->
++      to_remote:bool ->
++      ops:int array ->
++      n:int ->
++      status:int array ->
++      (unit, [> `Msg of string ]) result
++    (** Patched for qubes-mirage-net: [n] copies (at most {!copy_batch_max})
++        between [local] and pages [domid] granted, in one GNTTABOP_copy
++        hypercall: {!copy_to} for each when [to_remote], else {!copy_from}.
++        [ops] holds [n] quadruples [local_off; gref; remote_off; len], each
++        under the rules of {!copy_from}. Each copy's own result lands in
++        [status]: 0, or a negative Xen GNTST_* status (GNTST_bad_copy_arg,
++        -10, for one that breaks those rules, which is not submitted).
++        [Error] when the hypercall itself failed (every submitted copy then
++        has that error as its status) or [n] or the arrays do not fit,
++        when nothing was submitted. *)
+   end
+ 
+   (** {2 Offering pages to foreign domains} *)

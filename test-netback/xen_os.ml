@@ -84,6 +84,39 @@ module Xen = struct
             Cstruct.blit (Io_page.to_cstruct src) src_off (Io_page.to_cstruct p) dst_off len;
             Ok ()
 
+    (* As mirage-xen's copy_batch (patches/mirage-xen-9.0.1-copy-batch.patch):
+       each operation checked and done as copy_from or copy_to does it, one
+       hypercall for all of them; GNTST_bad_copy_arg (-10) for one that
+       breaks the rules, the stand-in's own failures as -3 (GNTST_bad_gntref
+       stands in for any refusal). *)
+    let copy_batch_max = 32
+
+    let copy_batch ~local ~domid:_ ~to_remote ~ops ~n ~status =
+      if n < 0 || n > copy_batch_max || Array.length ops < 4 * n || Array.length status < n then
+        Error (`Msg "grant copy batch failed: -10")
+      else begin
+        let submitted = ref 0 in
+        for i = 0 to n - 1 do
+          let local_off = ops.(4 * i) and gref = ops.(4 * i + 1) and remote_off = ops.(4 * i + 2)
+          and len = ops.(4 * i + 3) in
+          if local_bad local local_off len || remote_off < 0 || remote_off + len > Io_page.page_size then
+            status.(i) <- -10
+          else begin
+            incr submitted;
+            incr copies;
+            status.(i) <-
+              (match check ~gref ~off:remote_off ~len with
+               | Error _ -> -3
+               | Ok p ->
+                   if to_remote then
+                     Cstruct.blit (Io_page.to_cstruct local) local_off (Io_page.to_cstruct p) remote_off len
+                   else Cstruct.blit (Io_page.to_cstruct p) remote_off (Io_page.to_cstruct local) local_off len;
+                   0)
+          end
+        done;
+        if !submitted > 0 then incr hypercalls;
+        Ok ()
+      end
   end
 
   module Export = struct
