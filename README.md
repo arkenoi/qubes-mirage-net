@@ -223,6 +223,13 @@ runs `sudo dnf`. `make build` in `unikernel/` alone gives
 `-device igb`; tested with 10.2), Python 3 and socat; `kernel-dir` needs
 `mkfs.ext4` with `-d` (e2fsprogs; `MKFS_EXT4=` if it is not in `/usr/sbin`).
 
+The image's debug information names the directory it was built in (the
+C stubs' compilation directories under `unikernel/_build/solo5`), so the
+same commit built in two checkouts gives two images whose sha256
+differs, and copies stripped of it (`strip -o`) that are identical. To
+check a build against an image built elsewhere, compare the sha256 of
+stripped copies.
+
 ## Try it in dom0 (first run on real Qubes 2026-12-17)
 
 This trusts the qube that built it (`BUILDQUBE` below) with dom0: the
