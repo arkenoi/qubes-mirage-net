@@ -583,6 +583,39 @@ let batched_copies () =
     (Printf.sprintf "%d hypercalls; responses %s" (h1 - h0) (summary rs));
   Lwt.return_unit
 
+(* With NETBACK_COST set: the cost of the client's packets as the listen
+   loop reads them, per packet: bytes allocated, grant copy operations and
+   hypercalls, for packets in one slot and in two *)
+let cost () =
+  if Sys.getenv_opt "NETBACK_COST" = None then Lwt.return_unit
+  else
+    device 40 >>= fun d ->
+    let p = d.peer in
+    let one sizes =
+      let rounds = 100 and per = 50 in
+      let total = List.fold_left ( + ) 0 sizes in
+      let batch = List.concat (List.init per (fun k -> fst (packet p (payload total k) sizes))) in
+      ignore batch;
+      let built = List.init rounds (fun _ -> List.concat (List.init per (fun k -> fst (packet p (payload total k) sizes)))) in
+      let rec pause n = if n = 0 then Lwt.return_unit else Lwt.pause () >>= fun () -> pause (n - 1) in
+      let a = ref 0. and c0 = !Xen_os.Xen.copies and h0 = !Xen_os.Xen.hypercalls in
+      Lwt_list.iter_s
+        (fun slots ->
+          let a0 = Gc.allocated_bytes () in
+          push p slots;
+          pause 3 >|= fun () ->
+          a := !a +. (Gc.allocated_bytes () -. a0);
+          ignore (responses p))
+        built
+      >|= fun () ->
+      let n = float (rounds * per) in
+      Printf.printf "COST %s: %.0f bytes allocated, %.2f copy ops, %.2f hypercalls a packet (%d delivered)\n"
+        (String.concat "+" (List.map string_of_int sizes)) (!a /. n)
+        (float (!Xen_os.Xen.copies - c0) /. n)
+        (float (!Xen_os.Xen.hypercalls - h0) /. n) (List.length (got d))
+    in
+    one [ 1500 ] >>= fun () -> one [ 1000; 500 ]
+
 let () =
   let quiet = Sys.getenv_opt "NETBACK_LOG" = None in
   Logs.set_level (Some Logs.Info);
@@ -598,6 +631,6 @@ let () =
                 fmt)) };
   Lwt_main.run
     (honest () >>= bad_offset >>= failed_copy >>= first_fails >>= bad_sizes >>= many_bad >>= close_while_held
-     >>= close_at_batch_end >>= cancel_while_held >>= rx_refill_race >>= rx_close_wakes >>= batched_copies);
+     >>= close_at_batch_end >>= cancel_while_held >>= rx_refill_race >>= rx_close_wakes >>= batched_copies >>= cost);
   Printf.printf "SUMMARY %d passed, %d failed\n" !passed !failed;
   exit (if !failed = 0 then 0 else 1)

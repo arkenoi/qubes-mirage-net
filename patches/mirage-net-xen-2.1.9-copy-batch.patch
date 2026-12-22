@@ -10,7 +10,8 @@ after those five; needs mirage-xen-9.0.1-copy-batch.patch.
   hypercalls.
 - From a client: a packet's fragment and the ones after it are copied in
   one call, one scratch page each, and handed to the reader as it reaches
-  them, each answered with its own status as before. The receive scratch
+  them, each answered with its own status as before; a packet's only
+  fragment is copied as it was. The receive scratch
   is two pages (a frame that crossed a page in the client's memory comes
   in two slots, and took two hypercalls), and a device that takes GSO
   frames gets one of 32 pages on its first packet of more than two
@@ -63,7 +64,28 @@ copies in GSO packets from the client still hold.
      }
  
  type transport = {
-@@ -360,7 +381,7 @@
+@@ -268,6 +289,20 @@
+           let mss = mtu - ip_header_size - tcp_header_size in
+           if mss <= 0 then None else Some mss
+ 
++  (* Patched for qubes-mirage-net: the operations of one copy_batch for the
++     next requests of a frame going out (at most copy_batch_max), page by
++     page from [offset]; returns how many. *)
++  let rec fill_rx_copy_ops ops ~src_off ~size offset reqs i =
++    match reqs with
++    | req :: rest when i < Xen_os.Xen.Import.copy_batch_max ->
++        let to_copy = min Io_page.page_size (size - offset) in
++        ops.(4 * i) <- src_off + offset;
++        ops.(4 * i + 1) <- Int32.to_int req.RX.Request.gref land 0xffff_ffff;
++        ops.(4 * i + 2) <- 0;
++        ops.(4 * i + 3) <- to_copy;
++        fill_rx_copy_ops ops ~src_off ~size (offset + to_copy) rest (i + 1)
++    | _ -> i
++
+   (* Claim the next slot and put a GSO descriptor in it. Nothing is pushed here:
+      the caller pushes once the whole frame is on the ring, and claiming the slot
+      has already moved the producer index. No wakener is registered either, the
+@@ -360,7 +395,7 @@
          in
          copy_to_pages [data] true [] nfrags
  
@@ -72,30 +94,32 @@ copies in GSO packets from the client still hold.
          let src_page =
            match src_page with
            | Some page -> page
-@@ -390,57 +411,77 @@
+@@ -390,33 +425,38 @@
            else reqs
          in
  
+-        let rec copy_to_peer offset acc_frags = function
 +        (* Patched for qubes-mirage-net: the frame's copies go to Xen in one
 +           GNTTABOP_copy hypercall (copy_batch_max pages at a time, more than
 +           a frame of 64 KB takes), each answered by its own status, where
 +           there was one hypercall a page. Both endpoints of each stay inside
 +           one page: the source is aligned and offset advances a page at a
 +           time. *)
-+        let rec fill_ops i offset = function
-+          | req :: rest when i < Xen_os.Xen.Import.copy_batch_max ->
-+              let to_copy = min Io_page.page_size (size - offset) in
-+              ops.(4 * i) <- data.Cstruct.off + offset;
-+              ops.(4 * i + 1) <- Int32.to_int req.RX.Request.gref land 0xffff_ffff;
-+              ops.(4 * i + 2) <- 0;
-+              ops.(4 * i + 3) <- to_copy;
-+              fill_ops (i + 1) (offset + to_copy) rest
-+          | _ -> i
-+        in
-         let rec copy_to_peer offset acc_frags = function
++        let rec copy_to_peer k offset acc_frags = function
            | [] -> Lwt.return (List.rev acc_frags)
 -          | req :: rest ->
--              let to_copy = min Io_page.page_size (size - offset) in
++          | req :: rest as reqs ->
++              let i = k mod Xen_os.Xen.Import.copy_batch_max in
++              if i = 0 then begin
++                let n = fill_rx_copy_ops ops ~src_off:data.Cstruct.off ~size offset reqs 0 in
++                match
++                  Xen_os.Xen.Import.copy_batch ~local:src_page ~domid:t.peer_domid
++                    ~to_remote:true ~ops ~n ~status
++                with
++                | Ok () -> ()
++                | Error _ -> Array.fill status 0 n (-1)
++              end;
+               let to_copy = min Io_page.page_size (size - offset) in
 -              (* One hypercall where map, copy and unmap took two plus the page
 -                 table work. Both endpoints stay inside one page: the source is
 -                 aligned and offset advances a page at a time. *)
@@ -105,16 +129,11 @@ copies in GSO packets from the client still hold.
 -                  ~domid:t.peer_domid
 -                  ~gref:(Xen_os.Xen.Gntref.of_int32 req.RX.Request.gref)
 -                  ~dst_off:0 ~len:to_copy
-+          | reqs ->
-+              let n = fill_ops 0 offset reqs in
-+              let batch =
-+                Xen_os.Xen.Import.copy_batch ~local:src_page ~domid:t.peer_domid
-+                  ~to_remote:true ~ops ~n ~status
-               in
--              (* A refused copy leaves the peer's page holding whatever was
--                 there, so announcing to_copy bytes would hand it a stale frame.
--                 Report the failure instead. *)
--              let resp_size =
+-              in
+               (* A refused copy leaves the peer's page holding whatever was
+                  there, so announcing to_copy bytes would hand it a stale frame.
+                  Report the failure instead. *)
+               let resp_size =
 -                match copied with
 -                | Ok () -> Ok to_copy
 -                | Error (`Msg m) ->
@@ -122,91 +141,63 @@ copies in GSO packets from the client still hold.
 -                        f "[Backend-TX] grant copy failed for id %d: %s"
 -                          req.RX.Request.id m);
 -                    Error netif_rsp_error
--              in
--
--              let frag = Assemble.{
--                id = req.RX.Request.id; offset = 0; size = to_copy;
--                gref = req.RX.Request.gref;
--              } in
--              let has_more = (rest <> []) in
--              let is_first = (offset = 0) in
--              (* Convention for for the library: the data_validated flag is passed
--                 so the checksums should be correctly set in [data]. *)
--              let flags =
--                Flags.(rx_data_validated
--                       ++ (if has_more then more_data else empty)
--                       ++ (if is_first && use_gso then extra_info else empty))
-+              let rec respond i offset acc_frags = function
-+                | req :: rest when i < n ->
-+                    let to_copy = min Io_page.page_size (size - offset) in
-+                    (* A refused copy leaves the peer's page holding whatever
-+                       was there, so announcing to_copy bytes would hand it a
-+                       stale frame. Report the failure instead. *)
-+                    let resp_size =
-+                      match batch with
-+                      | Ok () when status.(i) = 0 -> Ok to_copy
-+                      | Ok () ->
-+                          Log.err (fun f ->
-+                              f "[Backend-TX] grant copy failed for id %d: status %d"
-+                                req.RX.Request.id status.(i));
-+                          Error netif_rsp_error
-+                      | Error (`Msg m) ->
-+                          Log.err (fun f ->
-+                              f "[Backend-TX] grant copy failed for id %d: %s"
-+                                req.RX.Request.id m);
-+                          Error netif_rsp_error
-+                    in
-+                    let frag = Assemble.{
-+                      id = req.RX.Request.id; offset = 0; size = to_copy;
-+                      gref = req.RX.Request.gref;
-+                    } in
-+                    let has_more = (rest <> []) in
-+                    let is_first = (offset = 0) in
-+                    (* Convention for for the library: the data_validated flag is passed
-+                       so the checksums should be correctly set in [data]. *)
-+                    let flags =
-+                      Flags.(rx_data_validated
-+                             ++ (if has_more then more_data else empty)
-+                             ++ (if is_first && use_gso then extra_info else empty))
-+                    in
-+                    let slot = Ring.Rpc.Back.(slot rx_ring (next_res_id rx_ring)) in
-+                    (* Each RX response carries the size of its own fragment. *)
-+                    let resp = { RX.Response.id = req.RX.Request.id; offset = 0;
-+                                 flags; size = resp_size; extras = [] } in
-+                    RX.Response.write resp slot;
-+                    (match (if is_first then gso_mss else None) with
-+                     | None -> ()
-+                     | Some mss ->
-+                         write_gso_extra t.ending mss Extra.gso_type_tcpv4);
-+                    respond (i + 1) (offset + to_copy) ((frag, Lwt.return_unit) :: acc_frags) rest
-+                | rest -> (offset, acc_frags, rest)
++                if status.(i) = 0 then Ok to_copy
++                else begin
++                  Log.err (fun f ->
++                      f "[Backend-TX] grant copy failed for id %d: status %d"
++                        req.RX.Request.id status.(i));
++                  Error netif_rsp_error
++                end
                in
--              let slot = Ring.Rpc.Back.(slot rx_ring (next_res_id rx_ring)) in
--              (* Each RX response carries the size of its own fragment. *)
--              let resp = { RX.Response.id = req.RX.Request.id; offset = 0;
--                           flags; size = resp_size; extras = [] } in
--              RX.Response.write resp slot;
--              (match (if is_first then gso_mss else None) with
--               | None -> ()
--               | Some mss ->
--                   write_gso_extra t.ending mss Extra.gso_type_tcpv4);
+-
+               let frag = Assemble.{
+                 id = req.RX.Request.id; offset = 0; size = to_copy;
+                 gref = req.RX.Request.gref;
+@@ -439,10 +479,10 @@
+                | None -> ()
+                | Some mss ->
+                    write_gso_extra t.ending mss Extra.gso_type_tcpv4);
 -              copy_to_peer (offset + to_copy)
--                ((frag, Lwt.return_unit) :: acc_frags) rest
-+              let offset, acc_frags, rest = respond 0 offset acc_frags reqs in
-+              copy_to_peer offset acc_frags rest
++              copy_to_peer (k + 1) (offset + to_copy)
+                 ((frag, Lwt.return_unit) :: acc_frags) rest
          in
-         copy_to_peer 0 [] reqs
+-        copy_to_peer 0 [] reqs
++        copy_to_peer 0 0 [] reqs
  
-@@ -609,7 +650,7 @@
+   (* Fast path for a frame that fits in a single pool block: let the caller fill
+      the shared block rather than fill a private buffer and copy it in. At an
+@@ -609,7 +649,29 @@
       before this returns, since the page goes back to the pool or the mapping is
       torn down straight after. That is what keeps the fragment from having to be
       copied to a buffer of its own first. *)
 -  let with_page nf frag read =
-+  let with_page ?(rest = []) nf frag read =
++  (* Patched for qubes-mirage-net: for [with_page]'s batches, the
++     operations for up to [pages] fragments from [i] on, fragment j in
++     scratch page j at its own offset; returns how many. *)
++  let rec fill_tx_copy_ops ops ~pages i = function
++    | f :: more when i < pages && i < Xen_os.Xen.Import.copy_batch_max ->
++      ops.(4 * i) <- (i * Io_page.page_size) + f.Assemble.offset;
++      ops.(4 * i + 1) <- Int32.to_int f.Assemble.gref land 0xffff_ffff;
++      ops.(4 * i + 2) <- f.Assemble.offset;
++      ops.(4 * i + 3) <- f.Assemble.size;
++      fill_tx_copy_ops ops ~pages (i + 1) more
++    | _ -> i
++
++  (* The fragments from [i] to [n] - 1 of a batch, each with its scratch
++     page and its status *)
++  let rec stash_of cs status i n = function
++    | f :: more when i < n ->
++      (f, Cstruct.sub cs (i * Io_page.page_size) Io_page.page_size, status.(i))
++      :: stash_of cs status (i + 1) n more
++    | _ -> []
++
++  let read_if_copied st read page = if st = 0 then read page; st
++
++  let with_page nf rest frag read =
      match nf.t.ending with
      | Front { rx_map ; _ } -> (* Frontend: the page is ours, found from the id *)
        let id = frag.Assemble.id in
-@@ -623,27 +664,71 @@
+@@ -623,27 +685,67 @@
           Xen_os.Xen.Export.end_access ~release_ref:true gref >|= fun () ->
           return_page nf page)
  
@@ -221,64 +212,60 @@ copies in GSO packets from the client still hold.
 -          ~src_off:frag.Assemble.offset ~dst:rx_scratch
 -          ~dst_off:frag.Assemble.offset ~len:frag.Assemble.size
 +         the caller reads it exactly where it would have.
-+         Patched for qubes-mirage-net: this fragment and the packet's next
-+         ones ([rest]) are copied in one GNTTABOP_copy hypercall, as many as
-+         the scratch has pages for (one page each), and handed on from
-+         [rx_stash] as the caller reaches them, each answered with its own
-+         copy's status, in order, as before. *)
-+      let take () =
++         Patched for qubes-mirage-net: a fragment with others after it
++         ([rest]) is copied with them in one GNTTABOP_copy hypercall, as many
++         as the scratch has pages for (one page each), and they are handed on
++         from [rx_stash] as the caller reaches them, each answered with its
++         own copy's status, in order, as before. A packet's only fragment is
++         copied alone, as it was. *)
++      let st =
 +        match b.rx_stash with
 +        | (f, page, st) :: more when f == frag ->
 +          b.rx_stash <- more;
-+          Some (page, st)
-+        | _ -> None
-+      in
-+      let page, st =
-+        match take () with
-+        | Some x -> x
-+        | None ->
-+          let frags = frag :: rest in
-+          let scratch, pages =
-+            match frags with
-+            | _ :: _ :: _ :: _ when nf.t.accepts_gso_v4 ->
-+              let big =
-+                match b.rx_big with
-+                | Some p -> p
-+                | None ->
-+                  let p = Io_page.get Xen_os.Xen.Import.copy_batch_max in
-+                  b.rx_big <- Some p;
-+                  p
-+              in
-+              (big, Xen_os.Xen.Import.copy_batch_max)
-+            | _ -> (b.rx_scratch, Io_page.length b.rx_scratch / Io_page.page_size)
-+          in
-+          let ops = b.rx_copy_ops and status = b.rx_copy_status in
-+          let rec fill i = function
-+            | f :: more when i < pages ->
-+              ops.(4 * i) <- (i * Io_page.page_size) + f.Assemble.offset;
-+              ops.(4 * i + 1) <- Int32.to_int f.Assemble.gref land 0xffff_ffff;
-+              ops.(4 * i + 2) <- f.Assemble.offset;
-+              ops.(4 * i + 3) <- f.Assemble.size;
-+              f :: fill (i + 1) more
-+            | _ -> []
-+          in
-+          let batch = fill 0 frags in
-+          let n = List.length batch in
-+          (match
-+             Xen_os.Xen.Import.copy_batch ~local:scratch ~domid:nf.t.peer_domid
-+               ~to_remote:false ~ops ~n ~status
-+           with
-+           | Ok () -> ()
-+           | Error _ -> Array.fill status 0 n (-1));
-+          let cs = Io_page.to_cstruct scratch in
-+          b.rx_stash <-
-+            List.mapi (fun i f -> (f, Cstruct.sub cs (i * Io_page.page_size) Io_page.page_size, status.(i))) batch;
-+          (match take () with Some x -> x | None -> assert false)
++          read_if_copied st read page
++        | _ ->
++          b.rx_stash <- [];
++          match rest with
++          | [] ->
++            let copied =
++              Xen_os.Xen.Import.copy_from ~domid:nf.t.peer_domid
++                ~gref:(Xen_os.Xen.Gntref.of_int32 frag.Assemble.gref)
++                ~src_off:frag.Assemble.offset ~dst:b.rx_scratch
++                ~dst_off:frag.Assemble.offset ~len:frag.Assemble.size
++            in
++            (match copied with
++             | Ok () -> read (Io_page.to_cstruct b.rx_scratch); 0
++             | Error _ -> -1)
++          | _ :: more_after ->
++            let scratch, pages =
++              match more_after with
++              | _ :: _ when nf.t.accepts_gso_v4 ->
++                let big =
++                  match b.rx_big with
++                  | Some p -> p
++                  | None ->
++                    let p = Io_page.get Xen_os.Xen.Import.copy_batch_max in
++                    b.rx_big <- Some p;
++                    p
++                in
++                (big, Xen_os.Xen.Import.copy_batch_max)
++              | _ -> (b.rx_scratch, Io_page.length b.rx_scratch / Io_page.page_size)
++            in
++            let ops = b.rx_copy_ops and status = b.rx_copy_status in
++            let n = fill_tx_copy_ops ops ~pages 0 (frag :: rest) in
++            (match
++               Xen_os.Xen.Import.copy_batch ~local:scratch ~domid:nf.t.peer_domid
++                 ~to_remote:false ~ops ~n ~status
++             with
++             | Ok () -> ()
++             | Error _ -> Array.fill status 0 n (-1));
++            let cs = Io_page.to_cstruct scratch in
++            b.rx_stash <- stash_of cs status 1 n rest;
++            read_if_copied status.(0) read (Cstruct.sub cs 0 Io_page.page_size)
        in
 -      (match copied with
 -        | Ok () -> read (Io_page.to_cstruct rx_scratch)
 -        | Error _ -> ());
-+      if st = 0 then read page;
        (* Answer either way, so the peer can reuse the block whether or not we
           managed to read it. *)
 -      let status =
@@ -293,7 +280,7 @@ copies in GSO packets from the client still hold.
  
    let notify_if_needed nf =
      match nf.t.ending with
-@@ -750,8 +835,13 @@
+@@ -750,8 +852,13 @@
      Log.info (fun f -> f "[Backend] Bound to event channel: %s" event_channel);
      Xen_os.Eventchn.unmask h channel;
      let ending = Back { peer_mac = frontend_mac ; rx_grants = Lwt_dllist.create () ; tx_ring ; rx_ring ;
@@ -309,12 +296,12 @@ copies in GSO packets from the client still hold.
      Lwt.return {
        vif_id = device_id; peer_domid = domid;
        mac; mtu;
-@@ -1038,7 +1128,7 @@
+@@ -1038,7 +1145,7 @@
          in
          let with_page frag read =
            (match !todo with _ :: rest -> todo := rest | [] -> ());
 -          Lwt.catch (fun () -> Unified_RX_Ops.with_page nf frag read)
-+          Lwt.catch (fun () -> Unified_RX_Ops.with_page ~rest:!todo nf frag read)
++          Lwt.catch (fun () -> Unified_RX_Ops.with_page nf !todo frag read)
              (function
                | (Netback_shutdown | Lwt.Canceled) as ex -> Lwt.fail ex
                | ex ->
