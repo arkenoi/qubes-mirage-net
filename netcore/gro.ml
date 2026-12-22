@@ -148,6 +148,7 @@ let offer t ~send (link : Fw_utils.client_link) packet =
         match List.find_opt (fun f -> same_connection f ip tcp) t.flows with
         | Some f when ok && continues f ip tcp len ->
             if f.segments = 1 then f.fixed_id <- Some (ip.id = f.ip.id);
+            (* bound: one batch's frames at most (see max_flows) *)
             f.packets <- packet :: f.packets;
             f.segments <- f.segments + 1;
             f.len <- f.len + len;

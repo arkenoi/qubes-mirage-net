@@ -293,12 +293,14 @@ let gro_send t =
   | Some s -> s
   | None ->
   let s = {
+    (* bound: as the plain path's writes, the client link's 256 pending *)
     Gro.one = (fun link packet -> Lwt.async (fun () -> transmit_ipv4 packet (link :> interface)));
     many =
       (fun (link : client_link) c ->
         t.counters.gro_frames <- t.counters.gro_frames + 1;
         t.counters.gro_segments <- t.counters.gro_segments + c.Gro.segments;
         let size = 20 + Gro.tcp_header_size c.tcp + c.len in
+        (* bound: the client link's 256 pending, 4 of them large *)
         Lwt.async (fun () ->
             Lwt.catch
               (fun () -> link#write_ipv4 ~gso_size:c.mss size (fill_coalesced c ~peer:link#other_ip))

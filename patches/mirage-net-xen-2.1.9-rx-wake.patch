@@ -73,19 +73,21 @@ half alone has a check that fails without it.
    (* Bind the head before recursing. OCaml evaluates the arguments of a
       constructor right to left, so [take_l seq :: take seq (n - 1)] drains the
       queue from the far end first and hands the requests back reversed. The peer
-@@ -195,7 +220,10 @@
+@@ -195,7 +220,12 @@
        );
        if Lwt_dllist.length rx_grants <> n'
        then loop after
 -      else Xen_os.Activations.after t.evtchn after >>= loop
 +      else
++        (* bound: one wait per writer, and one writer at a time (tx_mutex);
++           the branch that loses is cancelled *)
 +        Lwt.pick [ Xen_os.Activations.after t.evtchn after;
 +                   (Lwt_condition.wait rx_banked >|= fun () -> after) ]
 +        >>= loop
      end
    in
    loop Xen_os.Activations.program_start
-@@ -311,7 +339,7 @@
+@@ -311,7 +341,7 @@
          in
          copy_to_pages [data] true [] nfrags
  
@@ -94,7 +96,7 @@ half alone has a check that fails without it.
          let src_page =
            match src_page with
            | Some page -> page
-@@ -330,7 +358,7 @@
+@@ -330,7 +360,7 @@
             Writing one more response than we consume requests is what puts the
             two streams permanently out of step. *)
          let slots_needed = if use_gso then pages_needed + 1 else pages_needed in
@@ -103,7 +105,7 @@ half alone has a check that fails without it.
          (* The descriptor follows the first response, so the second consumed
             request is the one spent on it. *)
          let reqs =
-@@ -631,13 +659,19 @@
+@@ -631,13 +661,20 @@
          if Ring.Rpc.Front.push_requests_and_check_notify ring then
            Xen_os.Eventchn.notify h nf.t.evtchn;
          Lwt.return_unit
@@ -117,6 +119,7 @@ half alone has a check that fails without it.
 +         Patched for qubes-mirage-net: taken without re-arming req_event,
 +         and a waiting writer woken (see backend_get_n_grefs). *)
 +      let before = Lwt_dllist.length rx_grants in
++      (* bound: the ring's slots (taken and not answered) *)
 +      Ring.Rpc.Back.take_requests rx_ring (fun slot ->
          let req = RX.Request.read slot in
          ignore(Lwt_dllist.add_r req rx_grants)
@@ -126,7 +129,7 @@ half alone has a check that fails without it.
        Lwt.return_unit
  end
  
-@@ -695,7 +729,8 @@
+@@ -695,7 +732,8 @@
      Log.info (fun f -> f "[Backend] Bound to event channel: %s" event_channel);
      Xen_os.Eventchn.unmask h channel;
      let ending = Back { peer_mac = frontend_mac ; rx_grants = Lwt_dllist.create () ; tx_ring ; rx_ring ;
@@ -136,7 +139,7 @@ half alone has a check that fails without it.
      Lwt.return {
        vif_id = device_id; peer_domid = domid;
        mac; mtu;
-@@ -810,7 +845,7 @@
+@@ -810,7 +848,7 @@
      } in
      (* Last pushed, first performed: stop anyone touching the rings before they
         are unmapped. *)
@@ -145,7 +148,7 @@ half alone has a check that fails without it.
      Lwt.async (fun () ->
        C.wait_for_frontend_closing id >>= fun () ->
        Log.info (fun f -> f "Frontend asked to close network device dom:%d/vif:%d"
-@@ -1088,7 +1123,7 @@
+@@ -1088,7 +1126,7 @@
        Lwt.return_unit
      | Back _ ->
        (* The switch created by [make_backend] performs the teardown. *)

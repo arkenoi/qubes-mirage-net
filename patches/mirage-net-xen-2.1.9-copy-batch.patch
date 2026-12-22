@@ -64,7 +64,7 @@ copies in GSO packets from the client still hold.
      }
  
  type transport = {
-@@ -268,6 +289,20 @@
+@@ -270,6 +291,20 @@
            let mss = mtu - ip_header_size - tcp_header_size in
            if mss <= 0 then None else Some mss
  
@@ -85,7 +85,7 @@ copies in GSO packets from the client still hold.
    (* Claim the next slot and put a GSO descriptor in it. Nothing is pushed here:
       the caller pushes once the whole frame is on the ring, and claiming the slot
       has already moved the producer index. No wakener is registered either, the
-@@ -360,7 +395,7 @@
+@@ -362,7 +397,7 @@
          in
          copy_to_pages [data] true [] nfrags
  
@@ -94,7 +94,7 @@ copies in GSO packets from the client still hold.
          let src_page =
            match src_page with
            | Some page -> page
-@@ -390,33 +425,38 @@
+@@ -392,33 +427,38 @@
            else reqs
          in
  
@@ -153,7 +153,7 @@ copies in GSO packets from the client still hold.
                let frag = Assemble.{
                  id = req.RX.Request.id; offset = 0; size = to_copy;
                  gref = req.RX.Request.gref;
-@@ -439,10 +479,10 @@
+@@ -441,10 +481,10 @@
                 | None -> ()
                 | Some mss ->
                     write_gso_extra t.ending mss Extra.gso_type_tcpv4);
@@ -166,7 +166,7 @@ copies in GSO packets from the client still hold.
  
    (* Fast path for a frame that fits in a single pool block: let the caller fill
       the shared block rather than fill a private buffer and copy it in. At an
-@@ -609,7 +649,29 @@
+@@ -611,7 +651,29 @@
       before this returns, since the page goes back to the pool or the mapping is
       torn down straight after. That is what keeps the fragment from having to be
       copied to a buffer of its own first. *)
@@ -197,7 +197,7 @@ copies in GSO packets from the client still hold.
      match nf.t.ending with
      | Front { rx_map ; _ } -> (* Frontend: the page is ours, found from the id *)
        let id = frag.Assemble.id in
-@@ -623,27 +685,67 @@
+@@ -625,27 +687,68 @@
           Xen_os.Xen.Export.end_access ~release_ref:true gref >|= fun () ->
           return_page nf page)
  
@@ -244,6 +244,7 @@ copies in GSO packets from the client still hold.
 +                  match b.rx_big with
 +                  | Some p -> p
 +                  | None ->
++                    (* bound: once per device, copy_batch_max pages *)
 +                    let p = Io_page.get Xen_os.Xen.Import.copy_batch_max in
 +                    b.rx_big <- Some p;
 +                    p
@@ -280,7 +281,7 @@ copies in GSO packets from the client still hold.
  
    let notify_if_needed nf =
      match nf.t.ending with
-@@ -750,8 +852,13 @@
+@@ -753,8 +856,15 @@
      Log.info (fun f -> f "[Backend] Bound to event channel: %s" event_channel);
      Xen_os.Eventchn.unmask h channel;
      let ending = Back { peer_mac = frontend_mac ; rx_grants = Lwt_dllist.create () ; tx_ring ; rx_ring ;
@@ -289,14 +290,16 @@ copies in GSO packets from the client still hold.
 +                        tx_scratch = Io_page.get 1 ; rx_scratch = Io_page.get 2 ; tx_owed = 0 ;
 +                        rx_big = None ; rx_stash = [] ;
 +                        rx_banked = Lwt_condition.create () ; tx_big = None ;
++                        (* bound: the four arrays once per device *)
 +                        tx_copy_ops = Array.make (4 * Xen_os.Xen.Import.copy_batch_max) 0 ;
 +                        tx_copy_status = Array.make Xen_os.Xen.Import.copy_batch_max 0 ;
++                        (* bound: as above *)
 +                        rx_copy_ops = Array.make (4 * Xen_os.Xen.Import.copy_batch_max) 0 ;
 +                        rx_copy_status = Array.make Xen_os.Xen.Import.copy_batch_max 0 } in
      Lwt.return {
        vif_id = device_id; peer_domid = domid;
        mac; mtu;
-@@ -1038,7 +1145,7 @@
+@@ -1042,7 +1152,7 @@
          in
          let with_page frag read =
            (match !todo with _ :: rest -> todo := rest | [] -> ());

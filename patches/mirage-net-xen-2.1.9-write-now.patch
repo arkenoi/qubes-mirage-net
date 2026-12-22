@@ -20,7 +20,7 @@ that one written while another waits goes after it.
 
 --- a/lib/netif.ml
 +++ b/lib/netif.ml
-@@ -1051,8 +1051,67 @@
+@@ -1058,8 +1058,68 @@
        Stats.tx nf.t.stats (Int64.of_int total_size);
        Lwt.join (List.map snd fragments))
  
@@ -40,6 +40,7 @@ that one written while another waits goes after it.
 +      && not (may_aggregate nf.t && size > nf.t.mtu + Unified_TX_Ops.ethernet_header_size)
 +      && (not (Lwt_dllist.is_empty rx_grants)
 +          || begin
++            (* bound: the ring's slots, as in post_receive *)
 +            Ring.Rpc.Back.take_requests rx_ring (fun slot ->
 +                ignore (Lwt_dllist.add_r (RX.Request.read slot) rx_grants));
 +            not (Lwt_dllist.is_empty rx_grants)
