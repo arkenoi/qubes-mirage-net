@@ -78,8 +78,10 @@ class client_iface eth backend ~domid ~(gateway_ip : Ipaddr.V4.t) ~client_ip cli
       if large_pending >= max_large_pending then Netback.mtu backend
       else Netback.max_frame_size backend - eth_size
 
+    method mtu = Netback.mtu backend
+
     (* Ethernet.write takes no more than the MTU: the header is ours here *)
-    method write_ipv4 size fill =
+    method write_ipv4 ~gso_size size fill =
       let header =
         Ethernet.Packet.make_cstruct
           { Ethernet.Packet.source = ClientEth.mac eth; destination = client_mac; ethertype = `IPv4 }
@@ -89,7 +91,7 @@ class client_iface eth backend ~domid ~(gateway_ip : Ipaddr.V4.t) ~client_ip cli
       Lwt.finalize
         (fun () ->
           self#send (fun () ->
-              Netback.write backend ~size:(eth_size + size) (fun b ->
+              Netback.write_gso backend ~size:(eth_size + size) ~gso_size (fun b ->
                   Cstruct.blit header 0 b 0 eth_size;
                   eth_size + max 0 (fill (Cstruct.shift b eth_size)))
               >|= Result.map_error (Fmt.str "%a" Netback.pp_error)))

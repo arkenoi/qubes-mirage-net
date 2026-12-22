@@ -1,0 +1,174 @@
+mirage-net-xen 2.1.9 (as patched by the client-gso, close, unanswered and
+rx-wake patches): a backend writes a coalesced frame's GSO descriptor with
+the size of the segments it was built of; large frames reuse one scratch.
+
+For qubes-mirage-net (EXPERIMENTAL), applied by unikernel/Makefile.user
+after those four.
+
+- Netif.Make.write_gso: write, for a TCP/IPv4 frame coalesced from
+  segments of gso_size payload bytes (the router's software GRO towards
+  client qubes). The descriptor carried the MTU less the frame's headers,
+  which is the segments' size only when the sender's segments were as
+  large as the link allows (a path MSS of 1380, say, gave 1448), so a
+  client that cut the frame again (forwarding it, or a mirage firewall
+  segmenting for its own clients) cut it where its sender had not.
+  Linux's netback passes on the gso_size its GRO measured. With write_gso
+  the descriptor carries gso_size whatever the frame's length; a gso_size
+  outside 1..65535 or a frame that is not TCP/IPv4 gets what write gives.
+- A frame over a page went into a fresh Io_page of up to 17 pages per
+  frame, which only the collector freed: at GRO's frame rate up to 68 KB
+  a frame waited for it. Each device now keeps one such scratch, made on
+  its first large frame and reused under tx_mutex as the one-page scratch
+  is (cleared the same way).
+
+scripts/test-gro.sh checks the descriptor, and that a client cutting the
+frame at its size gets the segments back.
+
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -73,6 +73,13 @@
+          [backend_get_n_grefs] waits on it as well as on the event
+          channel. *)
+       rx_banked : unit Lwt_condition.t ;
++      (* Patched for qubes-mirage-net: the transmit scratch for a frame over
++         a page (a GSO frame for a peer that takes them), allocated on the
++         first such frame and reused, as [tx_scratch] is, under tx_mutex.
++         bound: one per device, [max_aggregated_frame] rounded up to pages
++         (17 pages). A fresh Io_page per large frame left up to 68 KB per
++         frame for the collector to find, at the frame rate. *)
++      mutable tx_big : Io_page.t option ;
+     }
+ 
+ type transport = {
+@@ -232,6 +239,11 @@
+   (* Frame lengths count this, mtu does not. The two are not interchangeable. *)
+   let ethernet_header_size = 14
+ 
++  (* Patched for qubes-mirage-net: the pages of the largest frame a peer
++     can be asked to segment (65535 + the header: 17). *)
++  let max_aggregated_pages =
++    Io_page.round_to_page_size (65535 + ethernet_header_size) / Io_page.page_size
++
+   (* The mss a GSO descriptor carries is the MTU less the headers the peer will
+      repeat on every segment, and both lengths are in the frame itself. Assuming
+      mtu - 40 is right only for option free headers. Returning None also answers
+@@ -286,7 +298,7 @@
+   (* Split [data] over as many ring slots as it needs, and describe each one to
+      the peer. Returns the fragments, each paired with a thread that completes
+      once the peer has answered for it. *)
+-  let fragment_data t ?src_page data =
++  let fragment_data t ?src_page ?gso_size data =
+     let size = Cstruct.length data in
+     (* Decide once whether this frame goes out aggregated and with what mss, so
+        that the decision and the descriptor cannot disagree. The threshold is the
+@@ -298,10 +310,19 @@
+        claims a request slot and the peer answers by skipping the matching
+        response slot; Lwt_ring, which owns the waker table, would read that stale
+        slot as a response. Filtering it out needs a waker table of our own. *)
++    (* Patched for qubes-mirage-net: a caller that built the frame from
++       segments it received ([write_gso]) names their size, which the
++       descriptor then carries, as Linux's netback passes on the gso_size
++       its GRO measured; the size derived from the MTU is right only when
++       the sender's segments were as large as this link allows. Given, it
++       is used whatever the frame's length (a frame of two short segments
++       fits the MTU and is still two segments). *)
+     let gso_mss =
+-      if may_aggregate t && size > t.mtu + ethernet_header_size then
+-        tcpv4_mss ~mtu:t.mtu data
+-      else None
++      if not (may_aggregate t) then None
++      else
++        match gso_size with
++        | Some mss when mss > 0 && mss <= 0xffff && tcpv4_mss ~mtu:t.mtu data <> None -> Some mss
++        | _ -> if size > t.mtu + ethernet_header_size then tcpv4_mss ~mtu:t.mtu data else None
+     in
+     let use_gso = gso_mss <> None in
+     match t.ending with
+@@ -730,7 +751,7 @@
+     Xen_os.Eventchn.unmask h channel;
+     let ending = Back { peer_mac = frontend_mac ; rx_grants = Lwt_dllist.create () ; tx_ring ; rx_ring ;
+                         tx_scratch = Io_page.get 1 ; rx_scratch = Io_page.get 1 ; tx_owed = 0 ;
+-                        rx_banked = Lwt_condition.create () } in
++                        rx_banked = Lwt_condition.create () ; tx_big = None } in
+     Lwt.return {
+       vif_id = device_id; peer_domid = domid;
+       mac; mtu;
+@@ -862,7 +883,7 @@
+ 
+   (* Returns a thread that completes once the peer has answered for every
+      fragment. Nothing waits on it here: the caller decides. *)
+-  let write_locked nf ~size fillf =
++  let write_locked ?gso_size nf ~size fillf =
+     Lwt_mutex.with_lock nf.t.tx_mutex (fun () ->
+       check_open nf.t;
+       (match nf.t.ending with
+@@ -884,16 +905,26 @@
+                let cs = Cstruct.sub (Io_page.to_cstruct tx_scratch) 0 size in
+                Cstruct.memset cs 0;
+                (cs, Some tx_scratch)
+-           | Back _ ->
+-               (* Larger than the scratch, which needs an MTU above 4 kB. A
+-                  fresh Io_page is aligned and comes zeroed. *)
++           | Back b ->
++               (* Larger than the scratch: a GSO frame, or an MTU above 4 kB.
++                  Patched for qubes-mirage-net: a second scratch, reused (see
++                  [tx_big]); cleared like the first. *)
+                let pages = Io_page.round_to_page_size size / Io_page.page_size in
+-               let page = Io_page.get pages in
+-               (Cstruct.sub (Io_page.to_cstruct page) 0 size, Some page)
++               let page =
++                 match b.tx_big with
++                 | Some p when Io_page.length p >= size -> p
++                 | _ ->
++                     let p = Io_page.get (max pages Unified_TX_Ops.max_aggregated_pages) in
++                     b.tx_big <- Some p;
++                     p
++               in
++               let cs = Cstruct.sub (Io_page.to_cstruct page) 0 size in
++               Cstruct.memset cs 0;
++               (cs, Some page)
+          in
+          let len = fillf data in
+          if len > size then failwith "length exceeds total size";
+-         Unified_TX_Ops.fragment_data nf.t ?src_page (Cstruct.sub data 0 len)
++         Unified_TX_Ops.fragment_data nf.t ?src_page ?gso_size (Cstruct.sub data 0 len)
+          >|= fun fragments -> (len, fragments)) >|= fun (total_size, fragments) ->
+       Unified_TX_Ops.notify_if_needed nf.t;
+       Stats.tx nf.t.stats (Int64.of_int total_size);
+@@ -922,6 +953,17 @@
+         );
+       Lwt.return (Ok ())
+ 
++  (* Patched for qubes-mirage-net: see netif.mli. *)
++  let write_gso nf ~size ~gso_size fillf =
++    match nf.t.ending with
++    | Back _ ->
++      Lwt.catch
++        (fun () -> write_locked ~gso_size nf ~size fillf >|= fun _released -> Ok ())
++        (function
++          | Netback_shutdown -> Lwt.return (Error `Disconnected)
++          | ex -> Lwt.fail ex)
++    | Front _ -> write nf ~size fillf
++
+   let assemble_packet packet with_page_fn =
+     let open Assemble in
+     let data = Cstruct.create packet.total_size in
+--- a/lib/netif.mli
++++ b/lib/netif.mli
+@@ -22,6 +22,16 @@
+   (** [listen], also handing the callback the frame's GSO segment size (the
+       payload per TCP segment) if the peer sent it as a GSO frame. *)
+   val frontend_mac : t -> Macaddr.t
++
++  val write_gso :
++    t -> size:int -> gso_size:int -> (Cstruct.t -> int) -> (unit, error) result Lwt.t
++  (** Patched for qubes-mirage-net: [write], for a TCP/IPv4 frame a backend
++      built from segments of [gso_size] payload bytes each (the last may be
++      shorter), coalesced on their way to this peer. If the peer takes GSO
++      frames (feature-gso-tcpv4) the frame's GSO descriptor carries
++      [gso_size], whatever the frame's length, instead of the size the MTU
++      allows; otherwise, or if [gso_size] is not in 1..65535 or the frame
++      not TCP/IPv4, it is [write]. On a frontend it is [write]. *)
+ end
+ 
+ type t

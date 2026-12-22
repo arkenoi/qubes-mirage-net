@@ -19,11 +19,13 @@ case $dir in
   unikernel)
     # The netback: GSO frames from clients; a stop when a client closes
     # while a callback sleeps; an answer for every request taken; a writer
-    # woken when receive requests are banked.
+    # woken when receive requests are banked; a coalesced frame's GSO
+    # descriptor with its segments' size.
     p mirage-net-xen $P/mirage-net-xen-2.1.9-client-gso.patch \
       $P/mirage-net-xen-2.1.9-close.patch \
       $P/mirage-net-xen-2.1.9-unanswered.patch \
-      $P/mirage-net-xen-2.1.9-rx-wake.patch
+      $P/mirage-net-xen-2.1.9-rx-wake.patch \
+      $P/mirage-net-xen-2.1.9-gso-size.patch
     # New sleeps armed on every main-loop iteration.
     p mirage-xen $P/mirage-xen-9.0.1-sleepers.patch
     # Bounded, wrapping ring indices; requests taken without re-arming

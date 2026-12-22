@@ -1,0 +1,449 @@
+(* New for qubes-mirage-net (scripts/test-gro.sh): the router's software GRO
+   towards client qubes (netcore/gro.ml, as the router wires it) and the
+   vendored netback's writes to a client, built natively with
+   test-netback's stand-ins for mirage-xen and io-page, and the test
+   playing the client's netfront on its receive ring (Rx_peer).
+
+   Streams of TCP segments, as they arrive from the uplink after NAT, go
+   through Gro in batches of up to 64 (the driver's batch) and through the
+   netback, as the router sends them; the client reads what reaches its
+   ring. A client that takes GSO frames (feature-gso-tcpv4) cuts each GSO
+   frame again at the descriptor's gso_size, as Linux's stack, or a mirage
+   firewall forwarding the frame to its own clients, does: what it gets
+   must be the segments the router's plain path would have written, byte
+   for byte (with DF, the IP id aside: a DF sender's ids need not count
+   up, and a frame cut again numbers them from the first; and its IP
+   checksum with it). A client that does not take them gets exactly the
+   plain path's frames. Every frame's IP and TCP checksums are checked.
+
+   Then the cost of each stream with GRO off and on: frames written to
+   the client, ring slots, grant copy operations and hypercalls, events to
+   the client, bytes allocated, and time, per MB of payload. *)
+open Lwt.Infix
+module B = Netif.Make (Fake_conf)
+
+let passed = ref 0
+let failed = ref 0
+
+let check ok what detail =
+  if ok then incr passed else incr failed;
+  Printf.printf "%s %s: %s\n%!" (if ok then "PASS" else "FAIL") what detail
+
+let next_gref = ref 5000
+
+let fresh_gref () =
+  incr next_gref;
+  !next_gref
+
+let kick () = Xen_os.Activations.kick ()
+
+let rec settle n = if n = 0 then Lwt.return_unit else Lwt.pause () >>= fun () -> settle (n - 1)
+
+(* ---- a client: its rings, a backend device, the link the router sees ---- *)
+
+let server = Ipaddr.V4.of_string_exn "192.0.2.10"
+let client_ip = Ipaddr.V4.of_string_exn "10.137.0.50"
+let client_mac = Macaddr.of_string_exn "00:16:3e:5e:6c:01"
+let our_mac = Macaddr.of_string_exn "fe:ff:ff:ff:ff:ff"
+
+type stats = { mutable writes : int; mutable write_errors : int }
+
+type client = { backend : B.t; rx : Rx_peer.t; link : Fw_utils.client_link; st : stats }
+
+let eth_header =
+  Ethernet.Packet.make_cstruct { Ethernet.Packet.source = our_mac; destination = client_mac; ethertype = `IPv4 }
+
+let make_client ~gso n =
+  let tx_gref = fresh_gref () and rx_gref = fresh_gref () in
+  let tx_page = Io_page.get 1 and rx_page = Io_page.get 1 in
+  Hashtbl.replace Xen_os.Xen.peer_pages tx_gref tx_page;
+  Hashtbl.replace Xen_os.Xen.peer_pages rx_gref rx_page;
+  ignore (Ring.Rpc.of_buf ~buf:(Io_page.to_cstruct tx_page) ~idx_size:TX.total_size ~name:"gro.TX");
+  ignore (Ring.Rpc.of_buf ~buf:(Io_page.to_cstruct rx_page) ~idx_size:RX.total_size ~name:"gro.RX");
+  Fake_conf.frontend :=
+    Some
+      { S.tx_ring_ref = Int32.of_int tx_gref; rx_ring_ref = Int32.of_int rx_gref; event_channel = "5";
+        feature_requests = { Features.supported with gso_tcpv4 = gso } };
+  B.make_backend ~domid:7 ~device_id:n () >>= fun backend ->
+  ignore (B.listen backend ~header_size:14 (fun _ -> Lwt.return_unit));
+  let rx = Rx_peer.create ~page:rx_page in
+  let st = { writes = 0; write_errors = 0 } in
+  let link =
+    object
+      method mtu = B.mtu backend
+      method max_ipv4 = B.max_frame_size backend - 14
+
+      method write_ipv4 ~gso_size size fill =
+        st.writes <- st.writes + 1;
+        B.write_gso backend ~size:(14 + size) ~gso_size (fun b ->
+            Cstruct.blit eth_header 0 b 0 14;
+            14 + max 0 (fill (Cstruct.shift b 14)))
+        >|= function
+        | Ok () -> ()
+        | Error _ -> st.write_errors <- st.write_errors + 1
+    end
+  in
+  Lwt.return { backend; rx; link; st }
+
+(* The router's plain path for one packet: Ethernet.write's MTU-sized
+   buffer, Nat_packet.into_cstruct (Router.transmit_ipv4) *)
+let plain_frame packet =
+  let mtu = !Fake_conf.mtu in
+  let b = Cstruct.create (14 + mtu) in
+  Cstruct.blit eth_header 0 b 0 14;
+  match Nat_packet.into_cstruct packet (Cstruct.sub b 14 mtu) with
+  | Ok (n, []) -> Cstruct.to_string (Cstruct.sub b 0 (14 + n))
+  | Ok (_, _ :: _) -> failwith "plain path fragmented"
+  | Error _ -> Cstruct.to_string (Cstruct.sub b 0 14) (* what Router.fill_packet's 0 leaves *)
+
+let write_plain c packet =
+  c.st.writes <- c.st.writes + 1;
+  B.write c.backend ~size:(14 + B.mtu c.backend) (fun b ->
+      Cstruct.blit eth_header 0 b 0 14;
+      match Nat_packet.into_cstruct packet (Cstruct.sub b 14 (B.mtu c.backend)) with
+      | Ok (n, _) -> 14 + n
+      | Error _ -> 14 (* Ethernet.write's header, and Router.fill_packet's 0 *))
+  >|= function
+  | Ok () -> ()
+  | Error _ -> c.st.write_errors <- c.st.write_errors + 1
+
+(* As Router.gro_send *)
+let gro_send c =
+  {
+    Gro.one = (fun _link p -> Lwt.async (fun () -> write_plain c p));
+    many =
+      (fun link co ->
+        let size = 20 + Gro.tcp_header_size co.Gro.tcp + co.len in
+        Lwt.async (fun () ->
+            link#write_ipv4 ~gso_size:co.mss size (fun b -> match Gro.fill co b with Ok n -> n | Error _ -> 0)));
+  }
+
+(* ---- checksums and cutting, as the client sees frames ---- *)
+
+let ip_ok f =
+  let ip = Cstruct.shift f 14 in
+  let ihl = (Cstruct.get_uint8 ip 0 land 0xf) * 4 in
+  Tcpip_checksum.ones_complement (Cstruct.sub ip 0 ihl) = 0 && Cstruct.BE.get_uint16 ip 2 = Cstruct.length ip
+
+let tcp_sum ip =
+  let ihl = (Cstruct.get_uint8 ip 0 land 0xf) * 4 in
+  let ph = Cstruct.create 12 in
+  Cstruct.blit ip 12 ph 0 8;
+  Cstruct.set_uint8 ph 9 6;
+  Cstruct.BE.set_uint16 ph 10 (Cstruct.length ip - ihl);
+  Tcpip_checksum.ones_complement_list [ ph; Cstruct.shift ip ihl ]
+
+let tcp_ok f = tcp_sum (Cstruct.shift f 14) = 0
+
+(* Linux's tcp_gso_segment, for TCPv4 without FIXEDID: each segment the
+   headers again, its sequence number, IP id first + i, PSH and FIN on
+   the last only, both checksums anew *)
+let cut ~mss data =
+  let f = Cstruct.of_string data in
+  let ip = Cstruct.shift f 14 in
+  let ihl = (Cstruct.get_uint8 ip 0 land 0xf) * 4 in
+  let thl = (Cstruct.get_uint8 ip (ihl + 12) lsr 4) * 4 in
+  let hl = 14 + ihl + thl in
+  let total = Cstruct.length f - hl in
+  let id0 = Cstruct.BE.get_uint16 ip 4 and seq0 = Cstruct.BE.get_uint32 ip (ihl + 4) in
+  let flags = Cstruct.get_uint8 ip (ihl + 13) in
+  let rec go i off acc =
+    if off >= total then List.rev acc
+    else
+      let len = min mss (total - off) in
+      let s = Cstruct.create (hl + len) in
+      Cstruct.blit f 0 s 0 hl;
+      Cstruct.blit f (hl + off) s hl len;
+      let sip = Cstruct.shift s 14 in
+      Cstruct.BE.set_uint16 sip 2 (ihl + thl + len);
+      Cstruct.BE.set_uint16 sip 4 ((id0 + i) land 0xffff);
+      Cstruct.BE.set_uint16 sip 10 0;
+      Cstruct.BE.set_uint16 sip 10 (Tcpip_checksum.ones_complement (Cstruct.sub sip 0 ihl));
+      Cstruct.BE.set_uint32 sip (ihl + 4) (Int32.add seq0 (Int32.of_int off));
+      let last = off + len >= total in
+      Cstruct.set_uint8 sip (ihl + 13) (if last then flags else flags land lnot 0x09);
+      Cstruct.BE.set_uint16 sip (ihl + 16) 0;
+      Cstruct.BE.set_uint16 sip (ihl + 16) (tcp_sum sip);
+      go (i + 1) (off + len) (Cstruct.to_string s :: acc)
+  in
+  go 0 0 []
+
+(* ---- streams of segments ---- *)
+
+type seg = { packet : Nat_packet.t; df : bool }
+
+let payload_byte flow seq i = Char.chr ((seq + i + (flow * 31)) mod 251)
+
+(* [n] data segments of each of [flows] connections, as a sender writes
+   them: [mss] bytes each, a write of [write] bytes ending short with PSH,
+   timestamps that tick every [tick] segments (or none), DF and ids that
+   count up (or a fixed id, or no DF), interleaved [burst] segments at a
+   time, a pure ACK (a window update) every [acks] segments *)
+let stream ?(flows = 1) ?(mss = 1448) ?(ts = true) ?(tick = 16) ?(write = 65536) ?(df = true) ?(fixed_id = false)
+    ?(id_step = 1) ?(mixed_df = false) ?(burst = 64) ?(acks = 0) ~n () =
+  let segs = Array.make flows [] in
+  for fl = 0 to flows - 1 do
+    let seq = ref (1000 + (fl * 7919)) and id = ref (100 * fl) and in_write = ref 0 and k = ref 0 in
+    let acc = ref [] in
+    while !k < n do
+      let len = min mss (write - !in_write) in
+      let psh = !in_write + len >= write in
+      let options = if ts then Tcp.Options.[ Noop; Noop; Timestamp (Int32.of_int (1 + (!k / tick)), 77l) ] else [] in
+      let df = if mixed_df then !k mod 2 = 0 else df in
+      let mk ~len ~psh =
+        let p = Cstruct.create len in
+        for i = 0 to len - 1 do
+          Cstruct.set_char p i (payload_byte fl !seq i)
+        done;
+        let ip =
+          { Ipv4_packet.src = server; dst = client_ip; id = (if fixed_id then 0 else !id land 0xffff);
+            off = (if df then 0x4000 else 0); ttl = 52; proto = 6; options = Cstruct.empty }
+        in
+        let tcp =
+          { Tcp.Tcp_packet.urg = false; ack = true; psh; rst = false; syn = false; fin = false; window = 501; options;
+            sequence = Tcp.Sequence.of_int !seq; ack_number = Tcp.Sequence.of_int 5555; src_port = 443;
+            dst_port = 40000 + fl }
+        in
+        id := !id + id_step;
+        { packet = `IPv4 (ip, `TCP (tcp, p)); df }
+      in
+      acc := mk ~len ~psh :: !acc;
+      seq := !seq + len;
+      in_write := if psh then 0 else !in_write + len;
+      incr k;
+      if acks > 0 && !k mod acks = 0 then acc := mk ~len:0 ~psh:false :: !acc
+    done;
+    segs.(fl) <- List.rev !acc
+  done;
+  (* interleave [burst] at a time *)
+  let out = ref [] and left = Array.copy segs and any = ref true in
+  while !any do
+    any := false;
+    Array.iteri
+      (fun i l ->
+        let rec take k l = if k = 0 then l else match l with [] -> [] | x :: r -> out := x :: !out; take (k - 1) r in
+        if l <> [] then any := true;
+        left.(i) <- take burst l)
+      left
+  done;
+  List.rev !out
+
+let payload_bytes segs =
+  List.fold_left (fun a s -> match s.packet with `IPv4 (_, `TCP (_, p)) -> a + Cstruct.length p | _ -> a) 0 segs
+
+(* ---- one run: a stream to a client, through Gro or not ---- *)
+
+type counts = {
+  frames : int; (* frames on the client's ring *)
+  slots : int; (* data slots they took *)
+  gso_frames : int;
+  copies : int; (* grant copy operations *)
+  hypercalls : int; (* grant copy hypercalls *)
+  events : int; (* events the netback sent *)
+  alloc : float; (* bytes allocated on the netvm's side *)
+  secs : float; (* the netvm's side *)
+}
+
+let batches segs =
+  let rec go acc cur n = function
+    | [] -> List.rev (if cur = [] then acc else List.rev cur :: acc)
+    | s :: r -> if n = 64 then go (List.rev cur :: acc) [ s ] 1 r else go acc (s :: cur) (n + 1) r
+  in
+  go [] [] 0 segs
+
+let run ~gro ~gso n segs =
+  make_client ~gso n >>= fun c ->
+  let g = Gro.create () and send = gro_send c in
+  let got = ref [] and frames = ref 0 and slots = ref 0 and gso_frames = ref 0 in
+  let consume () =
+    List.iter
+      (fun (f : Rx_peer.frame) ->
+        incr frames;
+        slots := !slots + f.slots;
+        if f.gso <> None then incr gso_frames;
+        got := f :: !got)
+      (Rx_peer.frames c.rx);
+    Rx_peer.refill c.rx ~fresh_gref ~kick ~level:256
+  in
+  consume ();
+  settle 5 >>= fun () ->
+  let c0 = !Xen_os.Xen.copies and h0 = !Xen_os.Xen.hypercalls and e0 = !Xen_os.Eventchn.notifications in
+  let secs = ref 0. and alloc = ref 0. in
+  Lwt_list.iter_s
+    (fun batch ->
+      let a0 = Gc.allocated_bytes () and t0 = Unix.gettimeofday () in
+      let offer s = if not (Gro.offer g ~send c.link s.packet) then send.one c.link s.packet in
+      (if gro then Gro.batch g ~send (fun () -> List.iter offer batch) else List.iter offer batch);
+      secs := !secs +. (Unix.gettimeofday () -. t0);
+      alloc := !alloc +. (Gc.allocated_bytes () -. a0);
+      settle 3 >|= consume)
+    (batches segs)
+  >>= fun () ->
+  settle 10 >>= fun () ->
+  consume ();
+  let counts =
+    { frames = !frames; slots = !slots; gso_frames = !gso_frames; copies = !Xen_os.Xen.copies - c0;
+      hypercalls = !Xen_os.Xen.hypercalls - h0; events = !Xen_os.Eventchn.notifications - e0; alloc = !alloc;
+      secs = !secs }
+  in
+  Lwt.return (c, List.rev !got, counts)
+
+(* what the client makes of what it got: each GSO frame cut again *)
+let as_segments frames =
+  List.concat_map
+    (fun (f : Rx_peer.frame) -> match f.gso with Some (mss, _) -> cut ~mss f.data | None -> [ f.data ])
+    frames
+
+(* with DF, the IP id and the IP checksum aside *)
+let same ~df got want =
+  got = want
+  || df
+     && String.length got = String.length want
+     &&
+     let mask s = String.mapi (fun i ch -> if i = 18 || i = 19 || i = 24 || i = 25 then '\000' else ch) s in
+     mask got = mask want
+
+(* Per connection (the client's port): GRO keeps each connection's order,
+   not the order between connections, as Linux's does *)
+let port_of frame =
+  if String.length frame < 14 + 20 + 4 then -1 (* a header-only frame *)
+  else Char.code frame.[14 + 20 + 2] * 256 + Char.code frame.[14 + 20 + 3]
+
+let compare_streams segs got =
+  let want = List.map (fun s -> (plain_frame s.packet, s.df)) segs in
+  let ports = List.sort_uniq compare (List.map (fun (w, _) -> port_of w) want) in
+  let total_got = List.length got and total_want = List.length want in
+  if total_got <> total_want then Some (Printf.sprintf "%d segments where %d were sent" total_got total_want)
+  else
+    List.fold_left
+      (fun acc port ->
+        match acc with
+        | Some _ -> acc
+        | None ->
+            let w = List.filter (fun (f, _) -> port_of f = port) want and g = List.filter (fun f -> port_of f = port) got in
+            let rec go i = function
+              | [], [] -> None
+              | (w, df) :: wr, g :: gr ->
+                  if same ~df g w then go (i + 1) (wr, gr) else Some (Printf.sprintf "port %d: segment %d differs" port i)
+              | _ -> Some (Printf.sprintf "port %d: %d segments where %d were sent" port (List.length g) (List.length w))
+            in
+            go 0 (w, g))
+      None ports
+
+let device_no = ref 100
+
+let fresh_device () =
+  incr device_no;
+  !device_no
+
+let rows = ref []
+
+let case name segs =
+  let mb = float (payload_bytes segs) /. 1048576. in
+  run ~gro:false ~gso:true (fresh_device ()) segs >>= fun (_, off_frames, off) ->
+  run ~gro:true ~gso:true (fresh_device ()) segs >>= fun (con, on_frames, on) ->
+  run ~gro:true ~gso:false (fresh_device ()) segs >>= fun (_, nogso_frames, nogso) ->
+  let bad_sum =
+    List.filter
+      (fun (f : Rx_peer.frame) ->
+        let cs = Cstruct.of_string f.data in
+        f.error || (Cstruct.length cs <> 14 && (Cstruct.length cs < 54 || not (ip_ok cs && tcp_ok cs))))
+      on_frames
+  in
+  (* the plain path writes a packet over the client's MTU with DF as an
+     Ethernet header alone (Router.fill_packet's 0); GRO must not change
+     that either *)
+  let header_only = List.length (List.filter (fun (f : Rx_peer.frame) -> String.length f.data = 14) on_frames) in
+  let gso_ok =
+    List.for_all
+      (fun (f : Rx_peer.frame) ->
+        match f.gso with None -> true | Some (_, typ) -> typ = Extra.gso_type_tcpv4 && f.slots <= 18)
+      on_frames
+  in
+  let on_segs = as_segments on_frames in
+  let r_on = compare_streams segs on_segs in
+  let r_off = compare_streams segs (List.map (fun (f : Rx_peer.frame) -> f.data) off_frames) in
+  let r_nogso = compare_streams segs (List.map (fun (f : Rx_peer.frame) -> f.data) nogso_frames) in
+  let exact_nogso =
+    List.map (fun (f : Rx_peer.frame) -> f.data) nogso_frames = List.map (fun s -> plain_frame s.packet) segs
+  in
+  check
+    (r_on = None && bad_sum = [] && gso_ok && con.st.write_errors = 0 && con.rx.Rx_peer.id_mismatches = 0)
+    (name ^ ": with GRO, a client that cuts GSO frames at their gso_size gets the segments as sent")
+    (Printf.sprintf "%d segments, %d frames (%d GSO, %d header-only); %s; %d bad checksums; descriptors %s"
+       (List.length segs) on.frames on.gso_frames header_only (Option.value r_on ~default:"same")
+       (List.length bad_sum)
+       (if gso_ok then "TCPv4, <= 18 slots" else "BAD")
+     ^ match bad_sum with
+       | f :: _ -> Printf.sprintf " (first bad: %d bytes, %d slots, error %b)" (String.length f.data) f.slots f.error
+       | [] -> "");
+  check
+    (r_nogso = None && exact_nogso && nogso.gso_frames = 0)
+    (name ^ ": with GRO, a client without GSO gets the plain path's frames, byte for byte")
+    (Printf.sprintf "%d frames, %d GSO; %s" nogso.frames nogso.gso_frames (Option.value r_nogso ~default:"same"));
+  check (r_off = None) (name ^ ": without GRO, the plain path") (Option.value r_off ~default:"same");
+  rows := (name, mb, off, on) :: !rows;
+  Lwt.return_unit
+
+(* The descriptor's size, the case that the MTU's size got wrong *)
+let gso_size_case () =
+  let segs = stream ~mss:1380 ~n:64 () in
+  run ~gro:true ~gso:true (fresh_device ()) segs >>= fun (_, frames, _) ->
+  let sizes = List.sort_uniq compare (List.filter_map (fun (f : Rx_peer.frame) -> Option.map fst f.gso) frames) in
+  check (sizes = [ 1380 ]) "a path MSS of 1380 with timestamps: the descriptor says 1380 (the MTU gives 1448)"
+    (Printf.sprintf "gso_size %s" (String.concat "," (List.map string_of_int sizes)));
+  Lwt.return_unit
+
+let report () =
+  Printf.printf "\nCOST per MB of payload (GRO off -> on); netvm side: Gro and the netback's writes\n";
+  Printf.printf "%-34s %14s %14s %14s %14s %14s %16s %14s\n" "stream" "frames/MB" "slots/MB" "copy ops/MB"
+    "copy calls/MB" "events/MB" "alloc KB/MB" "us/MB";
+  List.iter
+    (fun (name, mb, off, on) ->
+      let pm x = float x /. mb in
+      let pair a b = Printf.sprintf "%.0f->%.0f" a b in
+      Printf.printf "%-34s %14s %14s %14s %14s %14s %16s %14s\n" name
+        (pair (pm off.frames) (pm on.frames))
+        (pair (pm off.slots) (pm on.slots))
+        (pair (pm off.copies) (pm on.copies))
+        (pair (pm off.hypercalls) (pm on.hypercalls))
+        (pair (pm off.events) (pm on.events))
+        (pair (off.alloc /. 1024. /. mb) (on.alloc /. 1024. /. mb))
+        (pair (off.secs *. 1e6 /. mb) (on.secs *. 1e6 /. mb)))
+    (List.rev !rows)
+
+let () =
+  let quiet = Sys.getenv_opt "NETBACK_LOG" = None in
+  Logs.set_level (Some Logs.Info);
+  Logs.set_reporter
+    { Logs.report =
+        (fun src level ~over k msgf ->
+          msgf (fun ?header:_ ?tags:_ fmt ->
+              Format.kasprintf
+                (fun s ->
+                  if not quiet then Printf.eprintf "[%s] %s: %s\n%!" (Logs.level_to_string (Some level)) (Logs.Src.name src) s;
+                  over ();
+                  k ())
+                fmt)) };
+  let n = try int_of_string (Sys.getenv "GRO_SEGMENTS") with Not_found -> 2000 in
+  Lwt_main.run
+    (case "bulk, 1448 + timestamps" (stream ~n ())
+     >>= fun () -> case "bulk, 1460, no timestamps" (stream ~ts:false ~mss:1460 ~n ())
+     >>= fun () -> case "path MSS 1380 + timestamps" (stream ~mss:1380 ~n ())
+     >>= fun () -> case "1000-byte segments" (stream ~mss:1000 ~ts:false ~n ())
+     >>= fun () -> case "16 KB writes (PSH), ts tick 4" (stream ~write:16384 ~tick:4 ~n ())
+     >>= fun () -> case "3 flows, bursts of 5, window updates" (stream ~flows:3 ~burst:5 ~acks:7 ~n:(n / 3) ())
+     >>= fun () -> case "no DF, ids counting up" (stream ~df:false ~n ())
+     >>= fun () -> case "DF, a fixed id" (stream ~fixed_id:true ~n ())
+     >>= fun () -> case "interactive: 200-byte PSH writes" (stream ~mss:1448 ~write:200 ~n:(n / 4) ())
+     >>= fun () -> case "no DF, ids 3 apart" (stream ~df:false ~id_step:3 ~n:(n / 4) ())
+     >>= fun () -> case "DF on every other segment, a fixed id" (stream ~mixed_df:true ~fixed_id:true ~n:(n / 4) ())
+     >>= (fun () ->
+           Fake_conf.mtu := 1400;
+           case "client MTU 1400, 1448-byte segments" (stream ~n:(n / 4) ()) >>= fun () ->
+           case "client MTU 1400, 1300-byte segments" (stream ~mss:1300 ~n:(n / 4) ()) >|= fun () ->
+           Fake_conf.mtu := 1500)
+     >>= gso_size_case);
+  report ();
+  Printf.printf "SUMMARY %d passed, %d failed\n" !passed !failed;
+  exit (if !failed = 0 then 0 else 1)

@@ -32,6 +32,7 @@ suite router-hostile "$Q/test-peer.sh" router-hostile
 suite router-idle "$Q/test-peer.sh" router-idle
 suite ring "$Q/test-ring.sh"
 suite netback "$Q/test-netback.sh"
+suite gro "$Q/test-gro.sh"
 suite notify "$Q/test-notify.sh"
 suite memory "$Q/test-memory.sh"
 suite hvmboot "$Q/../hvmboot/test/run.sh" "$Q/../unikernel/dist/qubes-net.xen"

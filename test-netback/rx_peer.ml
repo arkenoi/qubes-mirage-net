@@ -9,12 +9,15 @@
    notifies in cases ring.h does not. It reads responses back as frames:
    the slots of one frame (NETRXF_more_data), the GSO descriptor that
    follows a first slot with NETRXF_extra_info, each slot's data from its
-   page. *)
+   page. Like Linux's netfront it pairs responses with requests by ring
+   position (each response slot, a GSO descriptor's too, answers the next
+   request posted) and checks the response's id against that request's. *)
 
 type t = {
   ring : (RX.Response.t, int) Ring.Rpc.Front.t;
   page : Io_page.t; (* the shared ring page *)
-  posted : (int, int * Io_page.t) Hashtbl.t; (* id -> gref, page *)
+  posted : (int * int * Io_page.t) Queue.t; (* id, gref, page; in ring order *)
+  mutable id_mismatches : int; (* responses whose id is not their request's *)
   mutable next_id : int;
   mutable notifies : int; (* events this frontend sent for its refills *)
   mutable pushes : int;
@@ -26,24 +29,21 @@ let req_event t = Cstruct.LE.get_uint32 (Io_page.to_cstruct t.page) 4 |> Int32.t
 
 let create ~page =
   let sring = Ring.Rpc.of_buf_no_init ~buf:(Io_page.to_cstruct page) ~idx_size:RX.total_size ~name:"test.RX" in
-  { ring = Ring.Rpc.Front.init ~sring; page; posted = Hashtbl.create 256; next_id = 0; notifies = 0; pushes = 0 }
+  { ring = Ring.Rpc.Front.init ~sring; page; posted = Queue.create (); id_mismatches = 0; next_id = 0; notifies = 0;
+    pushes = 0 }
 
 let free t = Ring.Rpc.Front.get_free_requests t.ring
-let outstanding t = Hashtbl.length t.posted
+let outstanding t = Queue.length t.posted
 
 (* [n] requests written to the ring, not pushed *)
 let write_requests t ~fresh_gref n =
   for _ = 1 to n do
-    let rec next () =
-      let id = t.next_id in
-      t.next_id <- (t.next_id + 1) land 0xffff;
-      if Hashtbl.mem t.posted id then next () else id
-    in
-    let id = next () in
+    let id = t.next_id in
+    t.next_id <- (t.next_id + 1) land 0xffff;
     let gref = fresh_gref () in
     let page = Io_page.get 1 in
     Hashtbl.replace Xen_os.Xen.peer_pages gref page;
-    Hashtbl.replace t.posted id (gref, page);
+    Queue.push (id, gref, page) t.posted;
     let slot = Ring.Rpc.Front.slot t.ring (Ring.Rpc.Front.next_req_id t.ring) in
     RX.Request.write { RX.Request.id; gref = Int32.of_int gref } slot
   done
@@ -95,29 +95,37 @@ let frames t =
         match RX.Response.read first with
         | Error e -> failwith ("bad RX response: " ^ e)
         | Ok r0 ->
+            let next_request () =
+              match Queue.take_opt t.posted with
+              | Some x -> x
+              | None -> failwith "a response with no request posted"
+            in
+            let buf = Buffer.create 2048 and error = ref false in
+            let take (r : RX.Response.t) =
+              let id, _gref, page = next_request () in
+              if id <> r.id then t.id_mismatches <- t.id_mismatches + 1;
+              (* the status is an int16 on the wire (Linux's netfront reads
+                 it so); RX.Response.read takes it unsigned, so an error
+                 status reads as a size over 32767 *)
+              match r.size with
+              | Ok n when n <= 0x7fff ->
+                  Buffer.add_string buf (Cstruct.to_string (Cstruct.sub (Io_page.to_cstruct page) r.offset n))
+              | Ok _ | Error _ -> error := true
+            in
+            take r0;
             let gso, rest =
-              if Flags.mem r0.RX.Response.flags Flags.extra_info then
+              if Flags.mem Flags.extra_info r0.RX.Response.flags then
                 match rest with
                 | x :: rest -> (
+                    ignore (next_request ());
                     match Extra.read x with
                     | Ok e -> (Some (e.Extra.gso_size, e.Extra.gso_type), rest)
                     | Error m -> failwith ("bad extra: " ^ m))
                 | [] -> failwith "extra_info set, no descriptor"
               else (None, rest)
             in
-            let buf = Buffer.create 2048 and error = ref false in
-            let take (r : RX.Response.t) =
-              match Hashtbl.find_opt t.posted r.id with
-              | None -> failwith (Printf.sprintf "response for id %d, never posted" r.id)
-              | Some (_gref, page) -> (
-                  Hashtbl.remove t.posted r.id;
-                  match r.size with
-                  | Ok n -> Buffer.add_string buf (Cstruct.to_string (Cstruct.sub (Io_page.to_cstruct page) r.offset n))
-                  | Error _ -> error := true)
-            in
-            take r0;
             let rec more n (r : RX.Response.t) rest =
-              if Flags.mem r.flags Flags.more_data then
+              if Flags.mem Flags.more_data r.flags then
                 match rest with
                 | s :: rest -> (
                     match RX.Response.read s with

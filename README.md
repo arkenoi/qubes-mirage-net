@@ -887,12 +887,25 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   packet of up to 64 KB, if its netfront asked for such packets
   (`feature-gso-tcpv4`, as Linux's does; mirage-net-xen's backend has
   sent them with the GSO descriptor since 2.1.8): one netback write and
-  one set of ring slots where there were dozens. Only plain data segments
-  merge (ACK, PSH on the last; no SYN, FIN, RST or URG; no IP options;
-  not a fragment), each continuing the last with the same acknowledgement,
-  window, TTL and TCP options byte for byte, none longer than the first;
+  one set of ring slots where there were dozens. The rules are Linux's
+  tcp_gro_receive and inet_gro_receive as far as the parsed packet shows
+  them: only plain data segments merge (ACK, PSH on the last; no SYN,
+  FIN, RST or URG; no IP options; not a fragment), each continuing the
+  last with the same acknowledgement, window, TTL, DF bit and TCP options
+  byte for byte, none longer than the first, the IP id counting up by one
+  a segment (with DF it may also stay the first's, for the whole packet);
+  the first segment, headers included, within the client's MTU;
   anything else of the connection first sends what is held of it, and
-  nothing is held past its batch (`netcore/gro.ml`). A client whose ring
+  nothing is held past its batch (`netcore/gro.ml`). The GSO descriptor
+  carries the segments' own size (`patches/mirage-net-xen-2.1.9-gso-size.patch`;
+  it carried the MTU less the headers, which differs from the sender's
+  segments behind a smaller path MSS, so a client that cut the packet again
+  cut it elsewhere). The payloads are copied once, from the frames they
+  came in, into the netback's scratch (one per client, reused) and summed
+  there. What mirage-tcpip's records do not hold, the IP TOS/ECN byte and
+  TCP's ECE and CWR, the router's plain path already writes as zero, and
+  it clears DF on every packet it forwards (mirage-nat 3.0.2's
+  `Nat_packet.into_cstruct`); neither is GRO's doing. A client whose ring
   backs up (4 coalesced packets waiting) gets segments as they came until
   it catches up, so one that stops reading holds about 256 KB of them,
   not 256 frames of 64 KB. The router reaches
@@ -901,9 +914,13 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   `gro_segments`. A Linux client counts each such packet in its
   `rx_gso_checksum_fixup` (`ethtool -S`): the backend marks them
   data_validated, not csum_blank, so the netfront sets the checksum up
-  again itself. Untested where it matters: the netback's GSO
-  descriptor and a real netfront taking these packets (QEMU's test client
-  is virtio: it checks them and cuts them again itself).
+  again itself, and so overwrites the full checksum the router computed
+  over the whole payload (a cost a Linux client throws away; a mirage
+  client may not, so it stays). The netback's side, the descriptor and a
+  client cutting the packet at its size, is tested natively
+  (`scripts/test-gro.sh`); a real netfront taking these packets is not
+  (QEMU's test client is virtio: it checks them and cuts them again
+  itself, at the size the router passes).
 - **Polling** (no interrupts): back-to-back while frames come; after
   traffic (a unicast frame received, any frame sent) every 50 µs for 8
   rounds, as an answer is likely, then every 1 ms; from a second after the
@@ -1082,14 +1099,19 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
     wants one of 4 segments or more); the test client checks each one's
     IP and TCP checksums, cuts it again, and the echoes arrive whole. A
     self-test in the guest runs Gro's rules on packets it builds, a batch
-    a case (27): what merges; two connections on the same ports but
+    a case (35): what merges; two connections on the same ports but
     another server or another client, not merged; what each of a gap,
     another acknowledgement, window or TTL, other TCP options, a longer or
     shorter segment, PSH, FIN, RST, SYN, URG, no ACK, IP options, a
     fragment, the 64 KB cap and a ninth connection sends, in order; a
     link backed up mid-batch or at the batch's end gets the segments as
     they came, in order; nothing held for a link without large packets,
-    outside a batch, or past a poll that raises; every payload intact.
+    outside a batch, or past a poll that raises; every payload intact;
+    the size each coalesced packet is cut at (1000-byte segments: 1000);
+    DF on one segment and not the next, not merged; without DF, ids one
+    apart merged, the same id or a gap not; with DF, a fixed id merged
+    until another id comes, ids one apart until one repeats; a first
+    segment over the client's MTU not held.
   - Bad UDP, TCP and IP-header checksums dropped, not forwarded with fresh
     ones; a datagram with a spoofed source address dropped (judged at the
     host, which gets the genuine datagram sent just before it, not the
@@ -1194,6 +1216,27 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   tested; XenStore and the real hypervisor are not; a packet whose handling raises before its
   first fragment (a failed allocation) is answered by reading the code
   only.
+- **gro** (`test-gro.sh`, a native build): Gro as the router wires it,
+  the netback as patched and mirage-nat's `Nat_packet`, with
+  test-netback's stand-ins, and the test playing the client's netfront
+  on its receive ring (requests posted, responses and the GSO descriptor
+  read by ring position, as Linux's netfront does). Thirteen streams of
+  segments as they arrive after NAT (1448 bytes with timestamps, 1460
+  without, a path MSS of 1380, 1000-byte segments, 16 KB writes with PSH,
+  three connections interleaved with window updates, no DF with ids one
+  and three apart, DF with a fixed id and on every other segment, 200-byte
+  interactive writes, a client MTU of 1400 under 1448- and 1300-byte
+  segments) go through Gro in batches of 64 and the netback: a client
+  that takes GSO frames and cuts each at its descriptor's size, as
+  Linux's stack or a mirage firewall does, gets each connection's
+  segments exactly as the plain path writes them (with DF, the IP id and
+  checksum aside), every frame's checksums right, descriptors TCPv4 and
+  at most 18 slots; a client that does not take them gets the plain
+  path's frames byte for byte; the plain path is the plain path. A case
+  checks the descriptor of a 1380-byte stream says 1380. 40 checks; with
+  the rules and the descriptor as they were, 7 fail (each of the four
+  changes, alone, fails its own). It prints the cost per MB of payload,
+  GRO off and on.
 - **router-plain** (`test-peer.sh router-plain`): the router suite in the
   default configuration, `--client-gro` off, since the suite above runs
   with it on: the same checks, with GRO's replaced by one that nothing was

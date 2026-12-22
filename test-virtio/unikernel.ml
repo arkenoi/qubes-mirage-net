@@ -602,17 +602,17 @@ module Main (Client : Mirage_net.S) = struct
      netfront that asked for such (feature-gso-tcpv4). This link is virtio
      without offloads, so it is checked here, then cut into 1500-byte
      packets (as a forwarding client's stack cuts it), PSH on the last. *)
-  let cut_coalesced write p =
+  let cut_coalesced ~gso_size write p =
     let ihl = (Cstruct.get_uint8 p 0 land 0xf) * 4 in
     let thl = (Cstruct.get_uint8 p (ihl + 12) lsr 4) * 4 in
     let hl = ihl + thl in
-    let total = Cstruct.length p - hl and mss = 1500 - hl in
+    let total = Cstruct.length p - hl and mss = gso_size in
     let ip_ok = Cstruct.BE.get_uint16 p 2 = Cstruct.length p && Tcpip_checksum.ones_complement (Cstruct.sub p 0 ihl) = 0 in
     let tcp_ok = tcp_sum p ~ihl = 0 in
     let flags = Cstruct.get_uint8 p (ihl + 13) and seq0 = Cstruct.BE.get_uint32 p (ihl + 4) in
     Log.info (fun m ->
-        m "TEST gro-frame len=%d segments=%d ip=%s tcp=%s flags=%#x" (Cstruct.length p) ((total + mss - 1) / mss)
-          (if ip_ok then "ok" else "BAD") (if tcp_ok then "ok" else "BAD") flags);
+        m "TEST gro-frame len=%d segments=%d ip=%s tcp=%s flags=%#x gso=%d" (Cstruct.length p) ((total + mss - 1) / mss)
+          (if ip_ok then "ok" else "BAD") (if tcp_ok then "ok" else "BAD") flags mss);
     let rec go off =
       if off >= total then Lwt.return_unit
       else begin
@@ -649,8 +649,9 @@ module Main (Client : Mirage_net.S) = struct
 
       (* as a netfront with feature-gso-tcpv4 *)
       method max_ipv4 = 0xffff
+      method mtu = 1500
 
-      method write_ipv4 size fill =
+      method write_ipv4 ~gso_size size fill =
         let b = Cstruct.create size in
         let n = fill b in
         let copy p d =
@@ -659,7 +660,7 @@ module Main (Client : Mirage_net.S) = struct
         in
         if n <= 0 then Lwt.return_unit
         else if n <= 1500 then self#writev `IPv4 (copy (Cstruct.sub b 0 n))
-        else cut_coalesced (fun s -> self#writev `IPv4 (copy s)) (Cstruct.sub b 0 n)
+        else cut_coalesced ~gso_size (fun s -> self#writev `IPv4 (copy s)) (Cstruct.sub b 0 n)
     end
 
   (* A second client with no link: it logs what the router hands it, so a
@@ -683,7 +684,8 @@ module Main (Client : Mirage_net.S) = struct
         Lwt.return_unit
 
       method max_ipv4 = 1500
-      method write_ipv4 _size fill = self#writev `IPv4 fill
+      method mtu = 1500
+      method write_ipv4 ~gso_size:_ _size fill = self#writev `IPv4 fill
     end
 
   (* Gro's rules on packets built here, without the router: one case a
@@ -1098,7 +1100,7 @@ module Main (Client : Mirage_net.S) = struct
     let src1 = Ipaddr.V4.of_string_exn "192.0.2.2" and dst1 = Ipaddr.V4.of_string_exn "10.137.0.51" in
     let pkt ?(src = src0) ?(dst = dst) ?(port = 40000) ?(ack = 1) ?(window = 1000) ?(ttl = 63) ?(psh = false)
         ?(fin = false) ?(rst = false) ?(syn = false) ?(urg = false) ?(has_ack = true) ?(ip_options = false)
-        ?(off = 0x4000) ?ts seq len =
+        ?(off = 0x4000) ?(id = 0) ?ts seq len =
       let payload = Cstruct.create len in
       for i = 0 to len - 1 do
         Cstruct.set_uint8 payload i ((seq + i) mod 251)
@@ -1107,7 +1109,7 @@ module Main (Client : Mirage_net.S) = struct
       let ip_opts = if ip_options then Cstruct.of_string "\x01\x01\x01\x00" else Cstruct.empty in
       `P
         (`IPv4
-          ( { Ipv4_packet.src; dst; id = 0; off; ttl; proto = 6; options = ip_opts },
+          ( { Ipv4_packet.src; dst; id; off; ttl; proto = 6; options = ip_opts },
             `TCP
               ( { Tcp.Tcp_packet.urg; ack = has_ack; psh; rst; syn; fin; window; options;
                   sequence = Tcp.Sequence.of_int seq; ack_number = Tcp.Sequence.of_int ack; src_port = 8003;
@@ -1125,11 +1127,12 @@ module Main (Client : Mirage_net.S) = struct
         method log_header = "gro-unit"
         method writev _ _ = Lwt.return_unit
         method max_ipv4 = !max
-        method write_ipv4 _ _ = Lwt.return_unit
+        method mtu = 1500
+        method write_ipv4 ~gso_size:_ _ _ = Lwt.return_unit
       end
     in
     let sent = ref [] in
-    let note p ~segments =
+    let note ?mss p ~segments =
       match p with
       | `IPv4 (_, `TCP (tcp, payload)) ->
           let seq = Tcp.Sequence.to_int tcp.Tcp.Tcp_packet.sequence in
@@ -1138,16 +1141,27 @@ module Main (Client : Mirage_net.S) = struct
             if Cstruct.get_uint8 payload i <> (seq + i) mod 251 then intact := false
           done;
           sent :=
-            Fmt.str "%d/%d/%d/%d/%b/%b" tcp.dst_port seq (Cstruct.length payload) segments tcp.psh !intact :: !sent
+            (Fmt.str "%d/%d/%d/%d/%b/%b" tcp.dst_port seq (Cstruct.length payload) segments tcp.psh !intact
+            ^ match mss with Some m -> Fmt.str "/%d" m | None -> "")
+            :: !sent
       | _ -> ()
     in
-    let send _link p ~segments = note p ~segments in
+    let send =
+      {
+        Gro.one = (fun _link p -> note p ~segments:1);
+        many =
+          (fun _link c ->
+            note ~mss:c.Gro.mss (`IPv4 (c.ip, `TCP (c.tcp, Cstruct.concat c.payloads))) ~segments:c.segments);
+      }
+    in
     let run g steps =
       List.iter
         (function `P p -> if not (Gro.offer g ~send link p) then note p ~segments:0 | `Max m -> max := m)
         steps
     in
-    let s ?(port = 40000) ?(psh = false) seq len segments = Fmt.str "%d/%d/%d/%d/%b/true" port seq len segments psh in
+    let s ?(port = 40000) ?(psh = false) ?(mss = 1460) seq len segments =
+      Fmt.str "%d/%d/%d/%d/%b/true" port seq len segments psh ^ if segments > 1 then Fmt.str "/%d" mss else ""
+    in
     let full = List.init 45 (fun i -> pkt (1000 + (i * 1460)) 1460) in
     let nine = List.init 9 (fun i -> pkt ~port:(40000 + i) 1000 100) @ [ pkt 1100 100 ] in
     let cases =
@@ -1195,7 +1209,25 @@ module Main (Client : Mirage_net.S) = struct
         ("backed up at the end", `Batch, [ pkt 1000 1460; pkt 2460 1460; `Max 1500 ], [ s 1000 1460 1; s 2460 1460 1 ]);
         ("no large packets", `Batch, [ `Max 1500; pkt 1 100; pkt 101 100 ], [ s 1 100 0; s 101 100 0 ]);
         ("outside a batch", `Outside, [ pkt 1000 1460; pkt 2460 1460 ], [ s 1000 1460 0; s 2460 1460 0 ]);
-        ("poll raises", `Raises, [ pkt 1000 1460; pkt 2460 1460 ], [ s 1000 2920 2 ]) ]
+        ("poll raises", `Raises, [ pkt 1000 1460; pkt 2460 1460 ], [ s 1000 2920 2 ]);
+        (* the descriptor's size is the segments' own, not the MTU's *)
+        ("1000-byte segments", `Batch, [ pkt 1000 1000; pkt 2000 1000; pkt 3000 1000 ], [ s ~mss:1000 1000 3000 3 ]);
+        ("DF differs", `Batch, [ pkt 1000 1460; pkt ~off:0 2460 1460 ], [ s 1000 1460 1; s 2460 1460 1 ]);
+        ( "no DF, ids one apart",
+          `Batch,
+          [ pkt ~off:0 ~id:7 1000 1460; pkt ~off:0 ~id:8 2460 1460; pkt ~off:0 ~id:9 3920 1460 ],
+          [ s 1000 4380 3 ] );
+        ("no DF, the same id", `Batch, [ pkt ~off:0 ~id:7 1000 1460; pkt ~off:0 ~id:7 2460 1460 ], [ s 1000 1460 1; s 2460 1460 1 ]);
+        ("no DF, an id gap", `Batch, [ pkt ~off:0 ~id:7 1000 1460; pkt ~off:0 ~id:9 2460 1460 ], [ s 1000 1460 1; s 2460 1460 1 ]);
+        ( "DF, a fixed id, then another",
+          `Batch,
+          [ pkt ~id:5 1000 1460; pkt ~id:5 2460 1460; pkt ~id:7 3920 1460 ],
+          [ s 1000 2920 2; s 3920 1460 1 ] );
+        ( "DF, ids one apart, then a repeat",
+          `Batch,
+          [ pkt ~id:5 1000 1460; pkt ~id:6 2460 1460; pkt ~id:6 3920 1460 ],
+          [ s 1000 2920 2; s 3920 1460 1 ] );
+        ("over the client's MTU", `Batch, [ pkt 1000 1461; pkt 2461 1461 ], [ s 1000 1461 0; s 2461 1461 0 ]) ]
     in
     let failed =
       List.filter_map

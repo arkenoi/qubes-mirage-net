@@ -17,3 +17,5 @@ let to_pages (t : t) =
   List.init (Bigarray.Array1.dim t / page_size) (fun i -> Bigarray.Array1.sub t (i * page_size) page_size)
 
 let round_to_page_size n = (n + page_size - 1) / page_size * page_size
+
+let length (t : t) = Bigarray.Array1.dim t

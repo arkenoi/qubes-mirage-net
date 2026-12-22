@@ -19,7 +19,8 @@ module Xen = struct
 
   let peer_pages : (int, Io_page.t) Hashtbl.t = Hashtbl.create 64
   let fail_copy : (int -> bool) ref = ref (fun _ -> false)
-  let copies = ref 0
+  let copies = ref 0 (* grant copy operations *)
+  let hypercalls = ref 0 (* grant copy hypercalls *)
 
   (* What the backend's mappings of the peer's ring pages are doing. *)
   let mapped = ref 0
@@ -55,9 +56,16 @@ module Xen = struct
         | None -> Error (`Msg "grant copy failed with status 4")
         | Some p -> Ok p
 
+    (* the local side as mirage-xen's stub checks it: inside the buffer,
+       not across a page *)
+    let local_bad page off len =
+      off < 0 || len < 0 || len > Io_page.page_size || off + len > Io_page.length page
+      || (off land (Io_page.page_size - 1)) + len > Io_page.page_size
+
     let copy_from ~domid:_ ~gref ~src_off ~dst ~dst_off ~len =
       incr copies;
-      if dst_off < 0 || dst_off + len > Io_page.page_size then Error (`Msg "grant copy failed with status 8")
+      incr hypercalls;
+      if local_bad dst dst_off len then Error (`Msg "grant copy failed with status 8")
       else
         match check ~gref ~off:src_off ~len with
         | Error e -> Error e
@@ -67,13 +75,15 @@ module Xen = struct
 
     let copy_to ~src ~src_off ~domid:_ ~gref ~dst_off ~len =
       incr copies;
-      if src_off < 0 || src_off + len > Io_page.page_size then Error (`Msg "grant copy failed with status 8")
+      incr hypercalls;
+      if local_bad src src_off len then Error (`Msg "grant copy failed with status 8")
       else
         match check ~gref ~off:dst_off ~len with
         | Error e -> Error e
         | Ok p ->
             Cstruct.blit (Io_page.to_cstruct src) src_off (Io_page.to_cstruct p) dst_off len;
             Ok ()
+
   end
 
   module Export = struct

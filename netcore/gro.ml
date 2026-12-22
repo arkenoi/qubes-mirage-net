@@ -5,23 +5,52 @@
    client's netfront agreed to take such packets (feature-gso-tcpv4, which
    mirage-net-xen's backend answers with the GSO descriptor since 2.1.8):
    one netback write, one set of ring slots and one notification where
-   there were dozens. A Linux client takes them as it takes what its own
-   GRO builds.
+   there were dozens. The descriptor carries the segments' own size
+   ([write_ipv4 ~gso_size]), so a client that forwards the packet, or cuts
+   it again in its stack, gets the segments its sender sent. A Linux
+   client takes them as it takes what its own GRO builds.
 
-   Only plain data segments merge: no IP options, not a fragment, ACK set
-   and no SYN, FIN, RST or URG, a payload. Each one has to continue the
-   last (its sequence number), with the same acknowledgement, window, TTL
-   and TCP options, byte for byte (timestamps included), and be no longer
-   than the first. A shorter one, or one with PSH, ends the packet (PSH
-   carried over). Anything else of the connection first sends what is held
-   of it, so the connection's order holds.
+   The rules are Linux's tcp_gro_receive and inet_gro_receive, as far as
+   the parsed packet shows them:
+   - only plain data segments merge: no IP options, not a fragment, ACK set
+     and no SYN, FIN, RST or URG, a payload;
+   - each one continues the last (its sequence number), with the same
+     acknowledgement, window, TTL, DF bit and TCP options, byte for byte
+     (timestamps included), and is no longer than the first; its IP id is
+     the first's plus the segments before it (with DF also the first's
+     own, all of them: an atomic flow, RFC 6864);
+   - a shorter one, or one with PSH, ends the packet (PSH carried over);
+   - the first segment, headers included, must fit the client's MTU, the
+     size it would have got without coalescing;
+   - anything else of the connection first sends what is held of it, so
+     the connection's order holds.
+   What the parsed packet cannot show, it cannot compare: the IP TOS/ECN
+   byte and TCP's ECE and CWR flags are not in mirage-tcpip's records, so
+   the router's plain path writes them as zero already, coalesced or not.
+   Checksums are checked before NAT (Verify), so only good segments get
+   here; the packet sent gets a fresh one over the whole payload.
 
    Nothing is held past a batch. The driver hands each batch of received
    frames (at most 64) to the router before it polls again; the router
    reaches the client link without yielding; [batch] sends what is held as
    soon as the batch is done. A packet met outside a batch goes at once. *)
 
-type send = Fw_utils.client_link -> Nat_packet.t -> segments:int -> unit
+(* A packet built of [segments] segments: [ip] and [tcp] the first's (PSH
+   the last's), [payloads] in order, [len] their total, [mss] the first's
+   payload size *)
+type coalesced = {
+  ip : Ipv4_packet.t;
+  tcp : Tcp.Tcp_packet.t;
+  payloads : Cstruct.t list;
+  len : int;
+  mss : int;
+  segments : int;
+}
+
+type send = {
+  one : Fw_utils.client_link -> Nat_packet.t -> unit; (* as it came *)
+  many : Fw_utils.client_link -> coalesced -> unit;
+}
 
 type flow = {
   link : Fw_utils.client_link;
@@ -31,20 +60,26 @@ type flow = {
   mutable room : int; (* payload bytes the packet can still take *)
   mutable packets : Nat_packet.t list; (* as offered, newest first *)
   mutable segments : int;
+  mutable len : int;
   mutable next_seq : Tcp.Sequence.t;
   mutable psh : bool;
   mutable closed : bool; (* a short or PSH segment ended it *)
+  mutable fixed_id : bool option; (* the second segment decides, with DF *)
 }
 
 type t = {
   mutable in_batch : bool;
-  mutable flows : flow list; (* newest first, at most [max_flows] *)
+  mutable flows : flow list; (* newest first *)
 }
 
+(* bound: at most [max_flows] flows, and in all of them no more segments
+   than one batch of uplink frames (at most 64, the driver's batch), each
+   one a frame the driver already holds; all sent when the batch ends *)
 let max_flows = 8
 let max_ipv4 = 0xffff
 let create () = { in_batch = false; flows = [] }
 let tcp_header_size (tcp : Tcp.Tcp_packet.t) = 20 + ((Tcp.Options.lenv tcp.options + 3) land lnot 3)
+let df (ip : Ipv4_packet.t) = ip.off land 0x4000 <> 0
 
 let mergeable (ip : Ipv4_packet.t) (tcp : Tcp.Tcp_packet.t) payload =
   Cstruct.length ip.options = 0
@@ -59,12 +94,24 @@ let same_connection f (ip : Ipv4_packet.t) (tcp : Tcp.Tcp_packet.t) =
   && Ipaddr.V4.compare ip.src f.ip.src = 0
   && Ipaddr.V4.compare ip.dst f.ip.dst = 0
 
+(* inet_gro_receive's flush_id: the id goes up by one a segment; with DF
+   it may instead stay the first's, for the whole flow *)
+let id_follows f (ip : Ipv4_packet.t) =
+  let incrementing = ip.id = (f.ip.id + f.segments) land 0xffff in
+  let fixed = ip.id = f.ip.id in
+  match f.fixed_id with
+  | None -> incrementing || (df f.ip && fixed)
+  | Some true -> fixed
+  | Some false -> incrementing
+
 let continues f (ip : Ipv4_packet.t) (tcp : Tcp.Tcp_packet.t) len =
   (not f.closed)
   && Tcp.Sequence.compare tcp.sequence f.next_seq = 0
   && Tcp.Sequence.compare tcp.ack_number f.tcp.ack_number = 0
   && tcp.window = f.tcp.window
   && ip.ttl = f.ip.ttl
+  && df ip = df f.ip
+  && id_follows f ip
   && tcp.options = f.tcp.options
   && len <= f.mss
   && len <= f.room
@@ -77,11 +124,11 @@ let takes_large (link : Fw_utils.client_link) = link#max_ipv4 >= max_ipv4
 (* One packet, or, for a link that takes none now, the segments as they
    came *)
 let send_flow ~(send : send) f =
-  if f.segments = 1 || not (takes_large f.link) then
-    List.iter (fun p -> send f.link p ~segments:1) (List.rev f.packets)
+  if f.segments = 1 || not (takes_large f.link) then List.iter (send.one f.link) (List.rev f.packets)
   else
     let payloads = List.rev_map (function `IPv4 (_, `TCP (_, p)) -> p | `IPv4 _ -> Cstruct.empty) f.packets in
-    send f.link (`IPv4 (f.ip, `TCP ({ f.tcp with psh = f.psh }, Cstruct.concat payloads))) ~segments:f.segments
+    send.many f.link
+      { ip = f.ip; tcp = { f.tcp with psh = f.psh }; payloads; len = f.len; mss = f.mss; segments = f.segments }
 
 let drop t f = t.flows <- List.filter (fun g -> g != f) t.flows
 
@@ -100,8 +147,10 @@ let offer t ~send (link : Fw_utils.client_link) packet =
         let ok = mergeable ip tcp payload && takes_large link in
         match List.find_opt (fun f -> same_connection f ip tcp) t.flows with
         | Some f when ok && continues f ip tcp len ->
+            if f.segments = 1 then f.fixed_id <- Some (ip.id = f.ip.id);
             f.packets <- packet :: f.packets;
             f.segments <- f.segments + 1;
+            f.len <- f.len + len;
             f.next_seq <- Tcp.Sequence.add f.next_seq (Tcp.Sequence.of_int len);
             f.room <- f.room - len;
             f.psh <- tcp.psh;
@@ -113,7 +162,9 @@ let offer t ~send (link : Fw_utils.client_link) packet =
                 drop t f;
                 send_flow ~send f)
               held;
-            if ok && not tcp.psh then begin
+            (* the first segment as the client would get it alone: within
+               its MTU *)
+            if ok && (not tcp.psh) && 20 + tcp_header_size tcp + len <= link#mtu then begin
               (if List.length t.flows >= max_flows then
                  match List.rev t.flows with
                  | oldest :: _ ->
@@ -130,15 +181,48 @@ let offer t ~send (link : Fw_utils.client_link) packet =
                   room;
                   packets = [ packet ];
                   segments = 1;
+                  len;
                   next_seq = Tcp.Sequence.add tcp.sequence (Tcp.Sequence.of_int len);
                   psh = false;
                   closed = false;
+                  fixed_id = None;
                 }
                 :: t.flows;
               true
             end
             else false)
     | _ -> false
+
+(* [c] into [b] (which holds at least the packet): the payloads copied
+   once, straight from the frames they came in, and the TCP checksum
+   computed over them there. As Nat_packet.into_cstruct writes a packet it
+   does not fragment, but for the copy of the payloads into one buffer
+   first. *)
+let fill (c : coalesced) b =
+  let thl = tcp_header_size c.tcp in
+  if 20 + thl + c.len > Cstruct.length b then Error "buffer too small"
+  else begin
+    ignore
+      (List.fold_left
+         (fun off p ->
+           Cstruct.blit p 0 b off (Cstruct.length p);
+           off + Cstruct.length p)
+         (20 + thl) c.payloads);
+    let pseudoheader =
+      Ipv4_packet.Marshal.pseudoheader ~src:c.ip.Ipv4_packet.src ~dst:c.ip.Ipv4_packet.dst ~proto:`TCP (thl + c.len)
+    in
+    match
+      Tcp.Tcp_packet.Marshal.into_cstruct ~pseudoheader ~payload:(Cstruct.sub b (20 + thl) c.len) c.tcp
+        (Cstruct.shift b 20)
+    with
+    | Error e -> Error e
+    | Ok _ -> (
+        (* off 0, as Nat_packet.into_cstruct writes a packet it does not
+           fragment *)
+        match Ipv4_packet.Marshal.into_cstruct ~payload_len:(thl + c.len) { c.ip with Ipv4_packet.off = 0 } b with
+        | Ok () -> Ok (20 + thl + c.len)
+        | Error e -> Error e)
+  end
 
 let src = Logs.Src.create "gro" ~doc:"Coalescing towards client qubes"
 

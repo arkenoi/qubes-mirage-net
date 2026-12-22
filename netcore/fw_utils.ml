@@ -19,13 +19,19 @@ class type client_link = object
   method log_header : string (* For log messages *)
   method get_rules : Pf_qubes.Parse_qubes.rule list
 
+  method mtu : int
+  (** The largest IPv4 packet the link carries as one frame. *)
+
   method max_ipv4 : int
   (** The largest IPv4 packet [write_ipv4] takes: the MTU, or 65535 for a
       client that agreed to take large TCP packets (feature-gso-tcpv4). *)
 
-  method write_ipv4 : int -> (Cstruct.t -> int) -> unit Lwt.t
-  (** [write_ipv4 size fill]: one IPv4 packet of at most [size] bytes (at
-      most [max_ipv4]), which [fill] writes and measures. *)
+  method write_ipv4 : gso_size:int -> int -> (Cstruct.t -> int) -> unit Lwt.t
+  (** [write_ipv4 ~gso_size size fill]: one IPv4 packet of at most [size]
+      bytes (at most [max_ipv4]), which [fill] writes and measures: TCP
+      coalesced from segments of [gso_size] payload bytes (the last may be
+      shorter), which a client taking large packets is told, so that it
+      cuts the packet where its sender did. *)
 end
 
 (** An Ethernet header from [src]'s MAC address to [dst]'s with an IPv4 payload.
