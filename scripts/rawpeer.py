@@ -1485,13 +1485,15 @@ def router_suite(a):
               "without --client-gro nothing is coalesced (the default configuration)",
               "gro_frames=%s gro_segments=%s, %d packets logged" % (gf, gs, len(frames)))
     else:
-        check(bool(gf) and bool(gs) and gs >= 2 * gf and bool(frames)
-              and max(int(f[1]) for f in frames) >= 4
-              and all(i == "ok" and t == "ok" for _, _, i, t in frames),
-              "GRO: the echoes from the uplink coalesced for the test client, each packet's IP and TCP "
-              "checksums right (the client cuts them again; the echoes above came back whole)",
-              "gro_frames=%s gro_segments=%s, %d packets logged, largest %d B" % (
-                  gf, gs, len(frames), max((int(f[0]) for f in frames), default=0)))
+        # QEMU's user network sends its TCP segments without DF, and Gro
+        # merges only DF segments (a hop fragments a large packet without
+        # DF), so with --client-gro the echoes above still came back
+        # whole and uncoalesced; coalescing itself, through the netback to
+        # a client, is scripts/test-gro.sh's
+        check(gf == 0 and gs == 0 and not frames,
+              "GRO on: the uplink's TCP segments without DF (QEMU's user network sends no DF) are not "
+              "coalesced, and the echoes above came back whole",
+              "gro_frames=%s gro_segments=%s, %d packets logged" % (gf, gs, len(frames)))
     # and the replies from the uplink (over 200 segments of the two echoes):
     # TCP checksums the NIC checked, so the router skips its own pass
     by_nic = counter(last[0], "csum_by_nic") if last else None

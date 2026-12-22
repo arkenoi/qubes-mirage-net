@@ -1136,11 +1136,12 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
     options to mirage-nat. (QEMU ignores the checksum seed, as it ignores
     the context's header lengths, so the seed itself is checked on the
     I226 only.)
-  - GRO (this suite runs with `--client-gro=true`): the echoes come back
-    from QEMU in bursts, which the router coalesces (two runs: 30 and 31
-    packets of 230 and 209 segments, the largest 44 and 31 KB; the check
-    wants one of 4 segments or more); the test client checks each one's
-    IP and TCP checksums, cuts it again, and the echoes arrive whole. A
+  - GRO (this suite runs with `--client-gro=true`): QEMU's user network
+    sends its TCP segments without DF, which Gro leaves alone, so nothing
+    is coalesced and the echoes arrive whole (before Gro required DF, the
+    echoes came back coalesced, 30 and 31 packets of 230 and 209 segments
+    in two runs, and the test client checked and cut each; coalescing
+    through the netback is now `test-gro.sh`'s). A
     self-test in the guest runs Gro's rules on packets it builds, a batch
     a case (35): what merges; two connections on the same ports but
     another server or another client, not merged; what each of a gap,
