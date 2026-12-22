@@ -1,0 +1,156 @@
+mirage-net-xen 2.1.9 (as patched by the client-gso, close and unanswered
+patches): a backend writer waiting for receive requests is woken when the
+listen loop banks them, and when the device closes.
+
+For qubes-mirage-net (EXPERIMENTAL), applied by unikernel/Makefile.user
+after those three; needs shared-memory-ring-3.2.1-take-requests.patch.
+A frame for a client whose receive ring is empty parks the writer in
+backend_get_n_grefs, which arms req_event and waits on the event channel.
+The listen loop banks receive requests too (post_receive). When it took a
+refill between the frontend's store of req_prod and its load of req_event,
+its ack_requests re-armed req_event past the push, the frontend (Linux's
+netfront, or a mirage frontend that compares modulo 2^32 as ring.h does)
+sent no event, and the writer slept with the requests banked: that
+client's downstream stopped until the next event on its port. Now
+post_receive takes the requests without re-arming (the event the writer
+armed still covers the push) and broadcasts a condition the writer waits
+on as well as the event channel; the device's close broadcasts it too, so
+a writer parked for a client that went away ends at once with
+Netback_shutdown instead of at the next event on that port.
+scripts/test-netback.sh replays the interleaving (a listen-loop callback
+held while the client posts): unpatched the write never completes; each
+half alone has a check that fails without it.
+
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -68,6 +68,11 @@
+          written goes through [Unified_RX_Ops.respond_tx], so the count is
+          the ring's own req_cons - rsp_prod_pvt. *)
+       mutable tx_owed : int ;
++      (* Patched for qubes-mirage-net: broadcast when [post_receive] banks
++         receive requests and when the device closes; a writer waiting in
++         [backend_get_n_grefs] waits on it as well as on the event
++         channel. *)
++      rx_banked : unit Lwt_condition.t ;
+     }
+ 
+ type transport = {
+@@ -117,6 +122,14 @@
+ 
+ let check_open t = if t.closed then raise Netback_shutdown
+ 
++(* Patched for qubes-mirage-net: a writer waiting for receive requests
++   (backend_get_n_grefs) is woken, to find the device closed. *)
++let mark_closed t =
++  t.closed <- true;
++  match t.ending with
++  | Back { rx_banked ; _ } -> Lwt_condition.broadcast rx_banked ()
++  | Front _ -> ()
++
+ module Cleanup : sig
+   type t
+   (** A stack of (cleanup) actions to perform.
+@@ -171,8 +184,20 @@
+   Lwt.return (bring, mapping)
+ 
+ (* Collect [n] receive requests the peer has posted, waiting on the event
+-   channel for more if it has not posted enough yet. *)
+-let backend_get_n_grefs t rx_ring rx_grants n =
++   channel for more if it has not posted enough yet.
++
++   Patched for qubes-mirage-net: the listen loop banks requests too
++   ([post_receive]), and a frontend that finds req_event already past what
++   it pushed sends no event (ring.h's rule, which Linux's netfront and a
++   masked compare follow): when the listen loop took that push between the
++   frontend's store of req_prod and its load of req_event, this loop slept
++   with the requests banked until some later event. Two changes close it:
++   [post_receive] takes requests without moving req_event (so the event
++   armed here, right before the wait, still covers the push), and it wakes
++   this loop through [rx_banked]. A close wakes it too, so a writer that
++   waits for a client gone away ends at once with [Netback_shutdown]
++   instead of at the next event on that port. *)
++let backend_get_n_grefs t rx_ring rx_grants rx_banked n =
+   (* Bind the head before recursing. OCaml evaluates the arguments of a
+      constructor right to left, so [take_l seq :: take seq (n - 1)] drains the
+      queue from the far end first and hands the requests back reversed. The peer
+@@ -195,7 +220,10 @@
+       );
+       if Lwt_dllist.length rx_grants <> n'
+       then loop after
+-      else Xen_os.Activations.after t.evtchn after >>= loop
++      else
++        Lwt.pick [ Xen_os.Activations.after t.evtchn after;
++                   (Lwt_condition.wait rx_banked >|= fun () -> after) ]
++        >>= loop
+     end
+   in
+   loop Xen_os.Activations.program_start
+@@ -311,7 +339,7 @@
+         in
+         copy_to_pages [data] true [] nfrags
+ 
+-    | Back { rx_grants ; rx_ring ; _ } -> (* Backend *)
++    | Back { rx_grants ; rx_ring ; rx_banked ; _ } -> (* Backend *)
+         let src_page =
+           match src_page with
+           | Some page -> page
+@@ -330,7 +358,7 @@
+            Writing one more response than we consume requests is what puts the
+            two streams permanently out of step. *)
+         let slots_needed = if use_gso then pages_needed + 1 else pages_needed in
+-        backend_get_n_grefs t rx_ring rx_grants slots_needed >>= fun reqs ->
++        backend_get_n_grefs t rx_ring rx_grants rx_banked slots_needed >>= fun reqs ->
+         (* The descriptor follows the first response, so the second consumed
+            request is the one spent on it. *)
+         let reqs =
+@@ -631,13 +659,19 @@
+         if Ring.Rpc.Front.push_requests_and_check_notify ring then
+           Xen_os.Eventchn.notify h nf.t.evtchn;
+         Lwt.return_unit
+-    | Back { rx_grants ; rx_ring ; _ } ->
++    | Back { rx_grants ; rx_ring ; rx_banked ; _ } ->
+       (* backend_get_n_grefs drains the same way before it waits, so this only
+-         moves the work to the wake-up. The list is bounded by the ring. *)
+-      Ring.Rpc.Back.ack_requests rx_ring (fun slot ->
++         moves the work to the wake-up. bound: the requests taken and not
++         answered, at most the ring's slots (Ring.Rpc.Back's room check).
++         Patched for qubes-mirage-net: taken without re-arming req_event,
++         and a waiting writer woken (see backend_get_n_grefs). *)
++      let before = Lwt_dllist.length rx_grants in
++      Ring.Rpc.Back.take_requests rx_ring (fun slot ->
+         let req = RX.Request.read slot in
+         ignore(Lwt_dllist.add_r req rx_grants)
+       );
++      if Lwt_dllist.length rx_grants <> before then
++        Lwt_condition.broadcast rx_banked ();
+       Lwt.return_unit
+ end
+ 
+@@ -695,7 +729,8 @@
+     Log.info (fun f -> f "[Backend] Bound to event channel: %s" event_channel);
+     Xen_os.Eventchn.unmask h channel;
+     let ending = Back { peer_mac = frontend_mac ; rx_grants = Lwt_dllist.create () ; tx_ring ; rx_ring ;
+-                        tx_scratch = Io_page.get 1 ; rx_scratch = Io_page.get 1 ; tx_owed = 0 } in
++                        tx_scratch = Io_page.get 1 ; rx_scratch = Io_page.get 1 ; tx_owed = 0 ;
++                        rx_banked = Lwt_condition.create () } in
+     Lwt.return {
+       vif_id = device_id; peer_domid = domid;
+       mac; mtu;
+@@ -810,7 +845,7 @@
+     } in
+     (* Last pushed, first performed: stop anyone touching the rings before they
+        are unmapped. *)
+-    Cleanup.push cleanup (fun () -> transport.closed <- true; Lwt.return_unit);
++    Cleanup.push cleanup (fun () -> mark_closed transport; Lwt.return_unit);
+     Lwt.async (fun () ->
+       C.wait_for_frontend_closing id >>= fun () ->
+       Log.info (fun f -> f "Frontend asked to close network device dom:%d/vif:%d"
+@@ -1088,7 +1123,7 @@
+       Lwt.return_unit
+     | Back _ ->
+       (* The switch created by [make_backend] performs the teardown. *)
+-      nf.t.closed <- true;
++      mark_closed nf.t;
+       Lwt.return_unit
+ end
+ 

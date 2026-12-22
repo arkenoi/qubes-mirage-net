@@ -182,11 +182,20 @@ client closes while a frame's callback sleeps, and passes a cancel on),
 `patches/mirage-net-xen-2.1.9-unanswered.patch` (every TX request the
 netback takes is answered while the device is open, so a malformed one no
 longer costs the client a ring slot for good),
+`patches/mirage-net-xen-2.1.9-rx-wake.patch` (a writer waiting for a
+client's receive requests is woken when the listen loop banks them, and
+when the client closes),
 `patches/mirage-xen-9.0.1-sleepers.patch` (new sleeps armed on every
-main-loop iteration) and `patches/shared-memory-ring-3.2.1-indices.patch`
-(ring indices bounded and wrapped); `test-virtio/Makefile.user` applies
+main-loop iteration), `patches/shared-memory-ring-3.2.1-indices.patch`
+(ring indices bounded and wrapped) and
+`patches/shared-memory-ring-3.2.1-take-requests.patch` (requests taken
+without re-arming req_event); `test-virtio/Makefile.user` applies
 `patches/mirage-solo5-0.10.0-sleepers.patch`, the main-loop fix, to the
-test image. Each patch's header says why.
+test image. Each patch's header says why. The lists are in
+`scripts/prepare-build.sh`, which both `Makefile.user`s call and which
+applies each library's patches with no fuzz (`scripts/patch-duniverse.sh`);
+`scripts/build.sh unikernel` (or `test-virtio`) prepares the tree and runs
+dune, without make.
 
 ```sh
 . scripts/env.sh
@@ -1136,8 +1145,10 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   against the `req_prod` a client writes (honest use, one a ring and one
   ahead, one behind, a full ring with no room to answer and then room, the
   32-bit wrap) and its notification check against Xen's macro (the
-  frontend's `rsp_event` inside, ahead, just past the wrap): 12 checks;
-  unpatched, 8 fail.
+  frontend's `rsp_event` inside, ahead, just past the wrap); `take_requests`
+  taking what `ack_requests` takes, within the same bounds, and leaving
+  `req_event` alone: 16 checks; unpatched, 8 of the first 12 fail (the
+  other 4 need `take_requests`).
 - **netback** (`test-netback.sh`): the vendored netback as patched
   (mirage-net-xen's library, with the patched ring) built natively, with
   stand-ins for mirage-xen (grant copy and mapping, event channels) and
@@ -1158,7 +1169,18 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   written to the rings after the teardown, the listener ends. A cancel of
   the listener while a callback sleeps: it ends with `Canceled`, the rest
   of the batch answered ERROR with its own ids and pushed, and a listen
-  after it answers no honest request NULL. 18 checks. Without the R4
+  after it answers no honest request NULL. The receive side (the test
+  posting the client's RX requests, storing `req_prod` and deciding on its
+  event apart, by ring.h's rule modulo 2^32): a writer parked for want of
+  receive requests while the listen loop's callback sleeps; the client
+  posts one, the listen loop banks it before the client reads
+  `req_event`; the writer is woken by the bank, `req_event` still covers
+  the push (the client notifies), the frame arrives. Without
+  `patches/mirage-net-xen-2.1.9-rx-wake.patch` the write never completes
+  (3 checks fail, and a writer parked for a client that closes stays
+  parked: a fourth); with only its `take_requests` half, the wake by the
+  bank and the close fail; with only its condition, the notification
+  check. 22 checks. Without the R4
   patch 11 fail (after the 300 bad requests the client has 0 of its 256
   slots; after the cancel nothing is pushed); with only the GSO patch 14
   fail (also: after the close the netback writes the TX ring and handles
@@ -1167,9 +1189,9 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   2.1.9 (= main), adapted to its API and sending no GSO except in the
   sizes case (2.1.9 does not offer GSO to clients and reads the extra slot
   as a request, so that check means nothing there), 12 fail: the R4 paths
-  it has, the close and the cancel. Only the netback's TX side and its
-  close are tested; its RX side (writes to clients), XenStore and the
-  real hypervisor are not; a packet whose handling raises before its
+  it has, the close and the cancel. The netback's TX side, its
+  close and (since the receive-side cases) its writes to a client are
+  tested; XenStore and the real hypervisor are not; a packet whose handling raises before its
   first fragment (a failed allocation) is answered by reading the code
   only.
 - **router-plain** (`test-peer.sh router-plain`): the router suite in the

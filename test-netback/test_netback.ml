@@ -468,6 +468,74 @@ let cancel_while_held () =
   Lwt.cancel l2;
   Lwt.return_unit
 
+(* ---- the receive side: frames the netback writes to the client ---- *)
+
+let rx_peer d = Rx_peer.create ~page:d.peer.rx_page
+let state_name w =
+  match Lwt.state w with
+  | Lwt.Sleep -> "still waiting"
+  | Lwt.Return (Ok ()) -> "written"
+  | Lwt.Return (Error e) -> Fmt.str "error %a" B.pp_error e
+  | Lwt.Fail e -> "failed: " ^ Printexc.to_string e
+
+(* A writer waits for the client's receive requests while the listen loop
+   is busy; the client posts one, the listen loop banks it before the
+   client looks at req_event, and the client then decides on its event by
+   ring.h's rule. The interleaving a vCPU preemption between the client's
+   store of req_prod and its load of req_event gives, made deterministic
+   by a callback that sleeps. *)
+let rx_refill_race () =
+  let release, wake = Lwt.wait () in
+  device ~hold:(fun _ -> release) 30 >>= fun d ->
+  let p = d.peer in
+  let rx = rx_peer d in
+  let frame = payload 60 21 in
+  let w = B.write d.backend ~size:60 (fun b -> Cstruct.blit_from_string frame 0 b 0 60; 60) in
+  settle () >>= fun () ->
+  let parked = Lwt.is_sleeping w in
+  (* a frame from the client: the listen loop runs its callback, which
+     sleeps; the event wakes the writer too, which finds nothing, arms
+     req_event and waits again *)
+  let s1, _ = packet p (payload 100 20) [ 100 ] in
+  push p s1;
+  settle () >>= fun () ->
+  let held = List.length (got d) = 1 in
+  Rx_peer.write_requests rx ~fresh_gref 1;
+  let old = Rx_peer.store rx in
+  (* the listen loop ends its batch and banks the request *)
+  Lwt.wakeup wake ();
+  settle () >>= fun () ->
+  let woken_by_bank = not (Lwt.is_sleeping w) in
+  let notify = Rx_peer.decide rx ~old in
+  if notify then Xen_os.Activations.kick ();
+  settle () >>= fun () ->
+  check (parked && held && woken_by_bank) "a writer waiting for receive requests is woken when the listen loop banks them"
+    (Printf.sprintf "writer parked first: %b; callback held: %b; writer after the bank, before any event: %s" parked held
+       (if woken_by_bank then "woken" else "still waiting"));
+  check notify "the request the listen loop banked leaves req_event where the writer armed it: the client's ring.h check notifies"
+    (Printf.sprintf "req_prod %d (was %d), req_event %d: notify %b" (Rx_peer.req_prod rx) old (Rx_peer.req_event rx) notify);
+  let fs = Rx_peer.frames rx in
+  check
+    (state_name w = "written" && List.map (fun f -> f.Rx_peer.data) fs = [ frame ])
+    "the write completes, the frame reaches the client"
+    (Printf.sprintf "write %s; %d frame(s) at the client" (state_name w) (List.length fs));
+  Lwt.return_unit
+
+(* A writer waits for receive requests from a client that then closes: it
+   ends at once, with no event on the port. *)
+let rx_close_wakes () =
+  device 31 >>= fun d ->
+  let w = B.write d.backend ~size:60 (fun b -> Cstruct.memset b 0x33; 60) in
+  settle () >>= fun () ->
+  let parked = Lwt.is_sleeping w in
+  Lwt.wakeup !Fake_conf.close ();
+  settle () >>= fun () ->
+  check
+    (parked && state_name w = "error network device is disconnected")
+    "a writer waiting for a client's receive requests ends when the client closes, without an event"
+    (Printf.sprintf "parked first: %b; after the close: %s" parked (state_name w));
+  Lwt.return_unit
+
 let () =
   let quiet = Sys.getenv_opt "NETBACK_LOG" = None in
   Logs.set_level (Some Logs.Info);
@@ -483,6 +551,6 @@ let () =
                 fmt)) };
   Lwt_main.run
     (honest () >>= bad_offset >>= failed_copy >>= first_fails >>= bad_sizes >>= many_bad >>= close_while_held
-     >>= close_at_batch_end >>= cancel_while_held);
+     >>= close_at_batch_end >>= cancel_while_held >>= rx_refill_race >>= rx_close_wakes);
   Printf.printf "SUMMARY %d passed, %d failed\n" !passed !failed;
   exit (if !failed = 0 then 0 else 1)

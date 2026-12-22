@@ -18,14 +18,18 @@ P=../patches
 case $dir in
   unikernel)
     # The netback: GSO frames from clients; a stop when a client closes
-    # while a callback sleeps; an answer for every request taken.
+    # while a callback sleeps; an answer for every request taken; a writer
+    # woken when receive requests are banked.
     p mirage-net-xen $P/mirage-net-xen-2.1.9-client-gso.patch \
       $P/mirage-net-xen-2.1.9-close.patch \
-      $P/mirage-net-xen-2.1.9-unanswered.patch
+      $P/mirage-net-xen-2.1.9-unanswered.patch \
+      $P/mirage-net-xen-2.1.9-rx-wake.patch
     # New sleeps armed on every main-loop iteration.
     p mirage-xen $P/mirage-xen-9.0.1-sleepers.patch
-    # Bounded, wrapping ring indices.
-    p shared-memory-ring $P/shared-memory-ring-3.2.1-indices.patch
+    # Bounded, wrapping ring indices; requests taken without re-arming
+    # req_event.
+    p shared-memory-ring $P/shared-memory-ring-3.2.1-indices.patch \
+      $P/shared-memory-ring-3.2.1-take-requests.patch
     # charrua-client 2.1.1 named the OFFER's siaddr as the server of its
     # DHCPREQUEST, which servers that set siaddr otherwise never answer.
     p charrua $P/charrua-client-2.1.1-server-id.patch

@@ -1,0 +1,67 @@
+shared-memory-ring 3.2.1 (as patched by shared-memory-ring-3.2.1-indices.patch):
+Ring.Rpc.Back.take_requests, ack_requests without re-arming req_event.
+
+For qubes-mirage-net (EXPERIMENTAL), applied by unikernel/Makefile.user
+after the indices patch. mirage-net-xen's backend banks a client's receive
+requests in two fibres: the listen loop (post_receive) and a writer that
+lacks requests (backend_get_n_grefs), which arms req_event and waits on the
+event channel. With ack_requests in the listen loop, a push the loop took
+between the frontend's store of req_prod and its load of req_event moved
+req_event past it, so the frontend, by ring.h's rule, sent no event, and
+the writer slept with the requests banked until some later event on the
+port. take_requests consumes with the same bounds and leaves req_event to
+the fibre about to wait, as Linux's netback does. Used by
+mirage-net-xen-2.1.9-rx-wake.patch; scripts/test-netback.sh checks it.
+
+--- a/lib/ring.ml
++++ b/lib/ring.ml
+@@ -280,7 +280,9 @@
+       let rsp_event = sring_rsp_event t.sring in
+       Printf.sprintf "{ req_prod=%d rsp_prod=%d req_event=%d rsp_event=%d rsp_prod_pvt=%d req_cons=%d }" req_prod rsp_prod req_event rsp_event t.rsp_prod_pvt t.req_cons
+ 
+-    let rec ack_requests t fn =
++    (* bound: at most the room left to answer (<= nr_ents) per call; a
++       req_prod more than a ring ahead takes nothing *)
++    let consume_requests t fn =
+       let req = unconsumed t in
+       if req <= t.sring.nr_ents then begin
+         let room = t.sring.nr_ents - (t.req_cons - t.rsp_prod_pvt) in
+@@ -289,8 +291,15 @@
+           t.req_cons <- t.req_cons + 1;
+           fn slot
+         done;
+-        if check_for_requests t then ack_requests t fn
++        true
+       end
++      else false
++
++    let rec ack_requests t fn =
++      if consume_requests t fn && check_for_requests t then ack_requests t fn
++
++    (* Patched for qubes-mirage-net: see ring.mli. *)
++    let take_requests t fn = ignore (consume_requests t fn)
+   end
+ end
+ 
+--- a/lib/ring.mli
++++ b/lib/ring.mli
+@@ -131,6 +131,19 @@
+     (** [ack_requests t fn] applies [fn slot] to each [slot] containing
+         a new request. *)
+ 
++    val take_requests : ('a, 'b) t -> (Cstruct.t -> unit) -> unit
++    (** Patched for qubes-mirage-net: [take_requests t fn] is
++        [ack_requests t fn] without re-arming req_event afterwards, so the
++        frontend is not asked to notify us of the requests that follow. For
++        a consumer that banks requests for another fibre, which arms the
++        event itself (with [ack_requests]) only right before it waits:
++        re-arming here would move req_event past what that fibre armed, and
++        a frontend whose push this consumer took between its store of
++        req_prod and its load of req_event would then, as ring.h says,
++        send no notification, leaving the waiter asleep with the requests
++        banked. Linux's netback arms only when it lacks slots
++        (xenvif_rx_ring_slots_available). Same bounds as [ack_requests]. *)
++
+     val to_string : ('a, 'b) t -> string
+     (** [to_string backend] pretty-prints the ring metadata. *)
+   end

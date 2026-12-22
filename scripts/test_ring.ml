@@ -1,6 +1,6 @@
 (* New for qubes-mirage-net (run by scripts/test-ring.sh). A native check
    of the vendored shared-memory-ring's back end, as patched
-   (patches/shared-memory-ring-3.2.1-indices.patch), on a ring of the
+   (patches/shared-memory-ring-3.2.1-indices.patch, -take-requests.patch), on a ring of the
    netback's size (256): Ring.Rpc.Back's request loop against the req_prod a
    client writes (honest use, hostile values, the room bound, the 32-bit
    wrap) and its notification check against Xen's
@@ -70,6 +70,22 @@ let () =
    expect "5 queued across the 32-bit wrap" t 5;
    set32 buf 0 (near + 7);
    expect "2 more after the wrap" t 2);
+  (* take_requests (patches/shared-memory-ring-3.2.1-take-requests.patch):
+     the same requests and bounds as ack_requests, req_event untouched *)
+  (let buf, t = fresh () in
+   let req_event () = Int32.to_int (Cstruct.LE.get_uint32 buf 4) land mask in
+   set32 buf 4 1;
+   set32 buf 0 5;
+   let n = ref 0 in
+   Ring.Rpc.Back.take_requests t (fun _ -> incr n);
+   check (Printf.sprintf "take_requests: 5 queued, %d taken, req_event %d (left at 1)" !n (req_event ())) (!n = 5 && req_event () = 1);
+   set32 buf 0 (5 + 257);
+   n := 0;
+   Ring.Rpc.Back.take_requests t (fun _ -> incr n);
+   check (Printf.sprintf "take_requests: req_prod a ring and one ahead, %d taken" !n) (!n = 0);
+   set32 buf 0 7;
+   expect "ack_requests after take_requests: the 2 new ones" t 2;
+   check (Printf.sprintf "ack_requests arms req_event at req_cons + 1 (%d)" (req_event ())) (req_event () = 8));
   notify "rsp_event inside (old, new]" ~old_idx:0 ~new_idx:5 ~rsp_event:3;
   notify "rsp_event ahead of new" ~old_idx:0 ~new_idx:1 ~rsp_event:10;
   notify "rsp_event just past the wrap" ~old_idx:((1 lsl 32) - 2) ~new_idx:((1 lsl 32) + 1) ~rsp_event:1;
