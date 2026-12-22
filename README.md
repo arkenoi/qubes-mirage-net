@@ -587,7 +587,11 @@ time, once the steps above pass.
    raise `gro_frames` and `gro_segments` (several segments a packet), and
    in the client `ethtool -S eth0`'s `rx_gso_checksum_fixup` (expected,
    see GRO below). A stalled or slower download with it: turn it off and
-   send `logs`.
+   send `logs`. Compare a download with it off and on, each on a freshly
+   started core-net-u, its client a Linux qube first, then a mirage
+   firewall (whose own clients then get what it cuts again); in the
+   client, `tcpdump -i eth0` should show packets over 1500 bytes and
+   `ip -s link` no new RX errors.
 
 ## First runs on real hardware (2026-12-17)
 
@@ -941,7 +945,15 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   client cutting the packet at its size, is tested natively
   (`scripts/test-gro.sh`); a real netfront taking these packets is not
   (QEMU's test client is virtio: it checks them and cuts them again
-  itself, at the size the router passes).
+  itself, at the size the router passes). Measured there (natively, per
+  MB of payload to one client, GRO off and on, the router's Verify and
+  NAT not included): 1448-byte segments with timestamps, 736 and 60
+  frames, 736 and 280 ring slots and grant copies, 736 and 60 grant-copy
+  hypercalls, 1545 and 482 KB allocated; 1460-byte segments, 720 and 32
+  frames; segments that cannot merge (PSH on each, or ids with gaps)
+  unchanged in frames, about 17% more allocated with GRO on. Time per MB
+  about halves for bulk streams there, but the host was shared and the
+  runs varied by up to 2x.
 - **Polling** (no interrupts): back-to-back while frames come; after
   traffic (a unicast frame received, any frame sent) every 50 µs for 8
   rounds, as an answer is likely, then every 1 ms; from a second after the
