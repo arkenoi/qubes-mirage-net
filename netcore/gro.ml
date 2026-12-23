@@ -21,7 +21,8 @@
      them (an atomic flow, RFC 6864);
    - a shorter one, or one with PSH, ends the packet (PSH carried over);
    - the first segment, headers included, must fit the client's MTU, the
-     size it would have got without coalescing;
+     size it would have got without coalescing, and carry [min_mss] bytes
+     or more (Linux has no such floor; see there);
    - anything else of the connection first sends what is held of it, so
      the connection's order holds.
    DF is required, and the packet sent keeps it: a hop that cannot carry
@@ -84,6 +85,16 @@ type t = {
    one a frame the driver already holds; all sent when the batch ends *)
 let max_flows = 8
 let max_ipv4 = 0xffff
+
+(* The smallest segments coalesced. A mirage firewall takes no smaller size
+   from a descriptor (a peer could have its client cut a packet into
+   thousands of segments) and tells its own client its link's size instead,
+   1448 for segments of 200: a client that forwards the packet into a
+   narrower link then finds its segments too large, drops it and asks the
+   sender for smaller ones, which it was sending already. Smaller segments
+   go as they came, as without Gro; a bulk sender's are rare, TCP's default
+   being 536. *)
+let min_mss = 536
 let create () = { in_batch = false; flows = [] }
 let tcp_header_size (tcp : Tcp.Tcp_packet.t) = 20 + ((Tcp.Options.lenv tcp.options + 3) land lnot 3)
 let df (ip : Ipv4_packet.t) = ip.off land 0x4000 <> 0
@@ -172,7 +183,7 @@ let offer t ~send (link : Fw_utils.client_link) packet =
               held;
             (* the first segment as the client would get it alone: within
                its MTU *)
-            if ok && (not tcp.psh) && 20 + tcp_header_size tcp + len <= link#mtu then begin
+            if ok && (not tcp.psh) && len >= min_mss && 20 + tcp_header_size tcp + len <= link#mtu then begin
               (if List.length t.flows >= max_flows then
                  match List.rev t.flows with
                  | oldest :: _ ->

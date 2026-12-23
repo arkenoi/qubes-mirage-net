@@ -407,6 +407,12 @@ let fresh_device () =
 
 let rows = ref []
 
+(* The smallest segment size a mirage firewall takes from a descriptor (its
+   netfront's min_gso_size). Below it the firewall's own client is told the
+   link's instead, larger than any segment the sender sent, so no
+   descriptor of ours may say less (Gro.min_mss) *)
+let min_gso_size = 536
+
 let case ?(mask_id = false) name segs =
   let mb = float (payload_bytes segs) /. 1048576. in
   run ~gro:false ~gso:true (fresh_device ()) segs >>= fun (_, off_frames, off) ->
@@ -426,7 +432,9 @@ let case ?(mask_id = false) name segs =
   let gso_ok =
     List.for_all
       (fun (f : Rx_peer.frame) ->
-        match f.gso with None -> true | Some (_, typ) -> typ = Extra.gso_type_tcpv4 && f.slots <= 18)
+        match f.gso with
+        | None -> true
+        | Some (mss, typ) -> typ = Extra.gso_type_tcpv4 && f.slots <= 18 && mss >= min_gso_size)
       on_frames
   in
   let on_segs = as_segments on_frames in
@@ -445,7 +453,7 @@ let case ?(mask_id = false) name segs =
     (Printf.sprintf "%d segments, %d frames (%d GSO, %d header-only); %s; %d bad checksums; descriptors %s"
        (List.length segs) on.frames on.gso_frames header_only (Option.value r_on ~default:"same")
        (List.length bad_sum)
-       (if gso_ok then "TCPv4, <= 18 slots" else "BAD")
+       (if gso_ok then "TCPv4, <= 18 slots, >= 536" else "BAD")
      ^ match bad_sum with
        | f :: _ -> Printf.sprintf " (first bad: %d bytes, %d slots, error %b)" (String.length f.data) f.slots f.error
        | [] -> "");
@@ -468,6 +476,27 @@ let gso_size_case () =
   let sizes = List.sort_uniq compare (List.filter_map (fun (f : Rx_peer.frame) -> Option.map fst f.gso) frames) in
   check (sizes = [ 1380 ]) "a path MSS of 1380 with timestamps: the descriptor says 1380 (the MTU gives 1448)"
     (Printf.sprintf "gso_size %s" (String.concat "," (List.map string_of_int sizes)));
+  Lwt.return_unit
+
+(* Segments under [min_gso_size] go as they came; of that size they merge *)
+let floor_case () =
+  let of_size len =
+    let segs = stream ~mss:len ~ts:false ~n:128 () in
+    run ~gro:true ~gso:true (fresh_device ()) segs >|= fun (_, frames, counts) ->
+    let sizes = List.sort_uniq compare (List.filter_map (fun (f : Rx_peer.frame) -> Option.map fst f.gso) frames) in
+    (counts.frames, sizes, compare_streams segs (as_segments frames))
+  in
+  of_size (min_gso_size - 1) >>= fun (under, under_sizes, r_under) ->
+  of_size min_gso_size >>= fun (at, at_sizes, r_at) ->
+  let show l = String.concat "," (List.map string_of_int l) in
+  check
+    (under = 128 && under_sizes = [] && r_under = None && at < 128 && at_sizes = [ min_gso_size ] && r_at = None)
+    "segments of 535 bytes are not merged, of 536 they are: a mirage firewall takes no smaller gso_size"
+    (Printf.sprintf "128 of 535: %d frames, gso_size [%s], %s; 128 of 536: %d frames, gso_size [%s], %s" under
+       (show under_sizes)
+       (Option.value r_under ~default:"same")
+       at (show at_sizes)
+       (Option.value r_at ~default:"same"));
   Lwt.return_unit
 
 (* A client that stops reading its ring: Gro may leave no more than
@@ -601,9 +630,11 @@ let capture_cases () =
     ("bulk 1460, no timestamps", (let a = s () in many ~ts:false a 90 1460));
     ("path MSS 1380 + timestamps", (let a = s () in many a 64 1380));
     ("200-byte segments, no PSH", (let a = s () in many a 64 200));
-    ( "100-byte segments, a PSH every 300 bytes",
+    ("536-byte segments, no PSH", (let a = s () in many a 64 536));
+    (* two make a packet within the MTU, with a descriptor *)
+    ( "600-byte segments, a PSH every 1200 bytes",
       let a = s () in
-      in_order (List.init 3 (fun _ () -> write_of a ~mss:100 300)) );
+      in_order (List.init 3 (fun _ () -> write_of a ~mss:600 1200)) );
     ("16 KB writes (PSH)", (let a = s () in in_order (List.init 3 (fun _ () -> write_of a ~mss:1448 16384))));
     ( "3 flows, bursts of 5, window updates",
       let f = Array.init 3 sender in
@@ -659,7 +690,8 @@ let frame_contract (f : Rx_peer.frame) segs =
         if Char.code slot.[0] <> Extra.type_gso || Char.code slot.[1] <> 0 || Char.code slot.[4] <> Extra.gso_type_tcpv4
         then bad "descriptor: not one GSO TCPv4 descriptor";
         let mss = match segs with { packet = `IPv4 (_, `TCP (_, p)); _ } :: _ -> Cstruct.length p | _ -> 0 in
-        if le16 slot 2 <> mss then bad (Printf.sprintf "descriptor: gso_size %d, segments of %d" (le16 slot 2) mss)
+        if le16 slot 2 <> mss then bad (Printf.sprintf "descriptor: gso_size %d, segments of %d" (le16 slot 2) mss);
+        if le16 slot 2 < min_gso_size then bad (Printf.sprintf "descriptor: gso_size %d, under %d" (le16 slot 2) min_gso_size)
       end)
     slots;
   let d = Cstruct.of_string f.data in
@@ -822,6 +854,7 @@ let () =
            case "longer segments after shorter ones"
              (of_sizes (sender 0) [ (5, 700); (5, 701); (5, 1448); (1, 600); (8, 1448) ]))
      >>= gso_size_case
+     >>= floor_case
      >>= stalled_case
      >>= capture_run);
   report ();

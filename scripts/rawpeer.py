@@ -1460,7 +1460,8 @@ def router_suite(a):
           "another ack, window or TTL, other TCP options, a longer or shorter segment, PSH, FIN, RST, "
           "SYN, URG, no ACK, IP options, a fragment, the 64 KB cap and a ninth connection sends, in "
           "order; a link backed up mid-batch or at its end gets the segments as they came, in order; "
-          "nothing held for a link without large packets, outside a batch, or past a poll that raises",
+          "nothing held for a link without large packets, outside a batch, or past a poll that raises; "
+          "segments under 536 bytes left as they came",
           unit.group(0) if unit else "no gro-unit line")
     fill = re.search(r"TEST tso-fill (ok \(\d+ cases\)|FAIL.*)", text)
     check(fill is not None and fill.group(1).startswith("ok"),

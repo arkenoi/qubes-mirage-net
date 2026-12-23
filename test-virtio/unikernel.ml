@@ -1163,14 +1163,14 @@ module Main (Client : Mirage_net.S) = struct
       Fmt.str "%d/%d/%d/%d/%b/true" port seq len segments psh ^ if segments > 1 then Fmt.str "/%d" mss else ""
     in
     let full = List.init 45 (fun i -> pkt (1000 + (i * 1460)) 1460) in
-    let nine = List.init 9 (fun i -> pkt ~port:(40000 + i) 1000 100) @ [ pkt 1100 100 ] in
+    let nine = List.init 9 (fun i -> pkt ~port:(40000 + i) 1000 600) @ [ pkt 1600 600 ] in
     let cases =
       [ ("merged", `Batch, [ pkt 1000 1460; pkt 2460 1460 ], [ s 1000 2920 2 ]);
         ("gap", `Batch, [ pkt 1000 1460; pkt 2560 1460 ], [ s 1000 1460 1; s 2560 1460 1 ]);
         ("ack", `Batch, [ pkt 1000 1460; pkt ~ack:2 2460 1460 ], [ s 1000 1460 1; s 2460 1460 1 ]);
         ("window", `Batch, [ pkt 1000 1460; pkt ~window:2000 2460 1460 ], [ s 1000 1460 1; s 2460 1460 1 ]);
         ("ttl", `Batch, [ pkt 1000 1460; pkt ~ttl:62 2460 1460 ], [ s 1000 1460 1; s 2460 1460 1 ]);
-        ("options", `Batch, [ pkt ~ts:5 1000 500; pkt ~ts:6 1500 500 ], [ s 1000 500 1; s 1500 500 1 ]);
+        ("options", `Batch, [ pkt ~ts:5 1000 600; pkt ~ts:6 1600 600 ], [ s 1000 600 1; s 1600 600 1 ]);
         ("longer", `Batch, [ pkt 1000 1000; pkt 2000 1460 ], [ s 1000 1000 1; s 2000 1460 1 ]);
         ("shorter ends", `Batch, [ pkt 1000 1460; pkt 2460 1000; pkt 3460 1460 ], [ s 1000 2460 2; s 3460 1460 1 ]);
         ( "PSH ends",
@@ -1201,13 +1201,13 @@ module Main (Client : Mirage_net.S) = struct
         ( "nine connections",
           `Batch,
           nine,
-          List.init 9 (fun i -> s ~port:(40000 + i) 1000 100 1) @ [ s 1100 100 1 ] );
+          List.init 9 (fun i -> s ~port:(40000 + i) 1000 600 1) @ [ s 1600 600 1 ] );
         ( "backed up mid-batch",
           `Batch,
           [ pkt 1000 1460; pkt 2460 1460; `Max 1500; pkt 3920 1460 ],
           [ s 1000 1460 1; s 2460 1460 1; s 3920 1460 0 ] );
         ("backed up at the end", `Batch, [ pkt 1000 1460; pkt 2460 1460; `Max 1500 ], [ s 1000 1460 1; s 2460 1460 1 ]);
-        ("no large packets", `Batch, [ `Max 1500; pkt 1 100; pkt 101 100 ], [ s 1 100 0; s 101 100 0 ]);
+        ("no large packets", `Batch, [ `Max 1500; pkt 1 600; pkt 601 600 ], [ s 1 600 0; s 601 600 0 ]);
         ("outside a batch", `Outside, [ pkt 1000 1460; pkt 2460 1460 ], [ s 1000 1460 0; s 2460 1460 0 ]);
         ("poll raises", `Raises, [ pkt 1000 1460; pkt 2460 1460 ], [ s 1000 2920 2 ]);
         (* the descriptor's size is the segments' own, not the MTU's *)
@@ -1232,7 +1232,12 @@ module Main (Client : Mirage_net.S) = struct
           `Batch,
           [ pkt ~id:5 1000 1460; pkt ~id:6 2460 1460; pkt ~id:6 3920 1460 ],
           [ s 1000 2920 2; s 3920 1460 1 ] );
-        ("over the client's MTU", `Batch, [ pkt 1000 1461; pkt 2461 1461 ], [ s 1000 1461 0; s 2461 1461 0 ]) ]
+        ("over the client's MTU", `Batch, [ pkt 1000 1461; pkt 2461 1461 ], [ s 1000 1461 0; s 2461 1461 0 ]);
+        (* no descriptor says less than 536 (Gro.min_mss), though a last
+           segment may be shorter *)
+        ("535-byte segments", `Batch, [ pkt 1000 535; pkt 1535 535 ], [ s 1000 535 0; s 1535 535 0 ]);
+        ("536-byte segments", `Batch, [ pkt 1000 536; pkt 1536 536 ], [ s ~mss:536 1000 1072 2 ]);
+        ("a last segment of 100", `Batch, [ pkt 1000 1460; pkt 2460 100 ], [ s 1000 1560 2 ]) ]
     in
     let failed =
       List.filter_map

@@ -939,9 +939,13 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   continuing the last with the same acknowledgement, window, TTL and TCP
   options byte for byte, none longer than the first, the IP id counting
   up by one a segment or staying the first's for the whole packet; the
-  first segment, headers included, within the client's MTU;
-  anything else of the connection first sends what is held of it, and
-  nothing is held past its batch (`netcore/gro.ml`). The GSO descriptor
+  first segment, headers included, within the client's MTU, and with 536
+  bytes of payload or more (not Linux's rule: a mirage firewall takes no
+  smaller size from a descriptor and tells its own client its link's
+  instead, 1448 for segments of 200, and a client that forwards the packet
+  into a narrower link then drops it, though the segments would have
+  fitted); anything else of the connection first sends what is held of
+  it, and nothing is held past its batch (`netcore/gro.ml`). The GSO descriptor
   carries the segments' own size (`patches/mirage-net-xen-2.1.9-gso-size.patch`;
   it carried the MTU less the headers, which differs from the sender's
   segments behind a smaller path MSS, so a client that cut the packet again
@@ -1163,7 +1167,7 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
     in two runs, and the test client checked and cut each; coalescing
     through the netback is now `test-gro.sh`'s). A
     self-test in the guest runs Gro's rules on packets it builds, a batch
-    a case (35): what merges; two connections on the same ports but
+    a case (38): what merges; two connections on the same ports but
     another server or another client, not merged; what each of a gap,
     another acknowledgement, window or TTL, other TCP options, a longer or
     shorter segment, PSH, FIN, RST, SYN, URG, no ACK, IP options, a
@@ -1175,7 +1179,8 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
     a segment without DF after one with it, not merged, nor segments
     without DF whose ids count up; with DF, ids one apart merged, a gap
     not, a fixed id merged until another id comes, ids one apart until
-    one repeats; a first segment over the client's MTU not held.
+    one repeats; a first segment over the client's MTU not held, nor one
+    of 535 bytes (536 merged), while a last segment may be of 100.
   - Bad UDP, TCP and IP-header checksums dropped, not forwarded with fresh
     ones; a datagram with a spoofed source address dropped (judged at the
     host, which gets the genuine datagram sent just before it, not the
@@ -1327,20 +1332,21 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   descriptor's size, as Linux's stack does, gets each connection's
   segments exactly as the plain path writes them (but for DF, which the
   plain path clears and a coalesced packet keeps, and for a fixed-id
-  sender the id), every frame's checksums right, descriptors TCPv4 and
-  at most 18 slots. A client that cuts a large packet at its own MTU
-  whatever the descriptor says, and only with DF, as a mirage firewall
+  sender the id), every frame's checksums right, descriptors TCPv4, of
+  536 or more, and at most 18 slots. A client that cuts a large packet at
+  its own MTU whatever the descriptor says, and only with DF, as a mirage firewall
   does for a client of its own without GSO, gets each connection's bytes
   in order, nothing it would fragment. A client that does not take GSO
   frames gets the plain path's frames byte for byte; the plain path is
   the plain path. A case checks the descriptor of a 1380-byte stream says
-  1380, and one that a client that stops reading has at most 4 large
+  1380, one that segments of 535 bytes go as they came and those of 536
+  merge, and one that a client that stops reading has at most 4 large
   packets waiting for it, then segments as they came, and gets them all
-  in order once it reads. Then the receive ring itself, for 17 streams
+  in order once it reads. Then the receive ring itself, for 18 streams
   addressed as qubes-mirage-firewall's test addresses its uplink (bulk
   1448 with timestamps with GRO and without, 1460 without, a path MSS of
-  1380, 200- and 100-byte segments: a gso_size under 536 and frames within
-  the MTU with a descriptor, PSH boundaries, three interleaved
+  1380, 200-byte segments, left alone, 536-byte ones, pairs of 600: a frame
+  within the MTU with a descriptor, PSH boundaries, three interleaved
   connections, a retransmission, a segment out of order, no DF, ids three
   apart, PSH on each, a FIN, timestamps that change, two SACK blocks, the
   longest packet: 65,549 bytes in 17 data slots): every data slot
@@ -1351,12 +1357,12 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   whole payload, DF on a coalesced packet only and its id the first
   segment's; with `GRO_CAPTURE=FILE` the slots, their bytes and the batch
   boundaries are written to FILE (the same on every run, whatever the
-  length of the other streams). 79 checks (62 before the ring's 17); a
-  packet size one short in `Gro.write` fails 35, a descriptor of 1 there
-  25, no cap in `Large_budget` (or a count never taken off) the stalled
-  client's, and a shorter segment that does not end its packet, or a
-  longer one merged, the two streams with such segments. It prints the
-  cost per MB of payload, GRO off and on.
+  length of the other streams). 81 checks (63 before the ring's 18); a
+  packet size one short in `Gro.write` fails 36, a descriptor of 1 there
+  26, no cap in `Large_budget` (or a count never taken off) the stalled
+  client's, a shorter segment that does not end its packet, or a longer
+  one merged, the two streams with such segments, and a floor of 535 or
+  537 its own. It prints the cost per MB of payload, GRO off and on.
 - **copy-batch** (`test-copy-batch.sh`, a native build): mirage-xen's
   batched grant copy stub, the C cut from the patched `gnttab.c`, against
   a stand-in hypercall that records what it is given: three copies out
