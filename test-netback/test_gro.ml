@@ -33,7 +33,9 @@ let check ok what detail =
   if ok then incr passed else incr failed;
   Printf.printf "%s %s: %s\n%!" (if ok then "PASS" else "FAIL") what detail
 
-let next_gref = ref 5000
+(* The clients' grant numbers; [capture_run] has a range of its own below
+   these *)
+let next_gref = ref 100_000
 
 let fresh_gref () =
   incr next_gref;
@@ -523,7 +525,9 @@ let stalled_case () =
    backend promises a frontend, and with GRO_CAPTURE=FILE they are written
    to FILE, the descriptor slots included, with the bytes each data slot's
    response names in its page: the firewall's test replays them, byte for
-   byte, into its own netfront. The streams are fixed, so FILE is the same
+   byte, into its own netfront. The streams are fixed, and so are the grant
+   numbers of the client's requests (a descriptor's last two bytes, its
+   features, are not written and keep the request's), so FILE is the same
    on every run. *)
 
 let fw_ip = Ipaddr.V4.of_string_exn "10.137.0.5"
@@ -578,6 +582,9 @@ let write_of ?ts s ~mss bytes =
       go (left - mss) (x :: acc)
   in
   go bytes []
+
+(* [n] segments of [len] bytes for each [(n, len)] *)
+let of_sizes s l = List.concat (List.rev (List.fold_left (fun acc (n, len) -> many s n len :: acc) [] l))
 
 let swap2 i l = List.mapi (fun k x -> if k = i then List.nth l (i + 1) else if k = i + 1 then List.nth l i else x) l
 
@@ -656,15 +663,19 @@ let frame_contract (f : Rx_peer.frame) segs =
       end)
     slots;
   let d = Cstruct.of_string f.data in
-  let ip = Cstruct.shift d 14 in
-  if Cstruct.BE.get_uint16 ip 2 <> Cstruct.length ip then bad "IPv4 total length";
-  if not (ipv4_sum_ok ip) then bad "IPv4 header checksum";
-  if tcp_sum ip <> 0 then bad "TCP checksum not full and valid";
-  let df = Cstruct.BE.get_uint16 ip 6 land 0x4000 <> 0 in
-  if df <> coalesced then bad (Printf.sprintf "DF %b" df);
-  (match segs with
-   | { packet = `IPv4 (ip0, _); _ } :: _ when Cstruct.BE.get_uint16 ip 4 <> ip0.Ipv4_packet.id -> bad "IP id not the first's"
-   | _ -> ());
+  (* a packet that could not be written is sent as its Ethernet header *)
+  if Cstruct.length d < 14 + 40 then bad (Printf.sprintf "%d bytes: no TCP segment" (Cstruct.length d))
+  else begin
+    let ip = Cstruct.shift d 14 in
+    if Cstruct.BE.get_uint16 ip 2 <> Cstruct.length ip then bad "IPv4 total length";
+    if not (ipv4_sum_ok ip) then bad "IPv4 header checksum";
+    if tcp_sum ip <> 0 then bad "TCP checksum not full and valid";
+    let df = Cstruct.BE.get_uint16 ip 6 land 0x4000 <> 0 in
+    if df <> coalesced then bad (Printf.sprintf "DF %b" df);
+    match segs with
+    | { packet = `IPv4 (ip0, _); _ } :: _ when Cstruct.BE.get_uint16 ip 4 <> ip0.Ipv4_packet.id -> bad "IP id not the first's"
+    | _ -> ()
+  end;
   !problems
 
 (* The frames' segments, in the order they were offered: each frame its
@@ -743,6 +754,7 @@ let capture_case (name, segs) =
   Lwt.return_unit
 
 let capture_run () =
+  next_gref := 5_000;
   Buffer.add_string capture "GROCAP1\n";
   Lwt_list.iter_s capture_case (capture_cases ()) >|= fun () ->
   match capture_file with
@@ -802,6 +814,13 @@ let () =
            case "client MTU 1400, 1448-byte segments" (stream ~n:(n / 4) ()) >>= fun () ->
            case "client MTU 1400, 1300-byte segments" (stream ~mss:1300 ~n:(n / 4) ()) >|= fun () ->
            Fake_conf.mtu := 1500)
+     (* the sizes that end a packet, with no PSH there to end it *)
+     >>= (fun () ->
+           case "a shorter segment without PSH in a stream"
+             (of_sizes (sender 0) [ (10, 1448); (1, 700); (10, 1448); (1, 1447); (10, 1448); (2, 700); (9, 1448) ]))
+     >>= (fun () ->
+           case "longer segments after shorter ones"
+             (of_sizes (sender 0) [ (5, 700); (5, 701); (5, 1448); (1, 600); (8, 1448) ]))
      >>= gso_size_case
      >>= stalled_case
      >>= capture_run);

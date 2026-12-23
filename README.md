@@ -1315,14 +1315,15 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   `Nat_packet`, with
   test-netback's stand-ins, and the test playing the client's netfront
   on its receive ring (requests posted, responses and the GSO descriptor
-  read by ring position, as Linux's netfront does). Thirteen streams of
+  read by ring position, as Linux's netfront does). Fifteen streams of
   segments as they arrive after NAT (1448 bytes with timestamps, 1460
   without, a path MSS of 1380, 1000-byte segments, 16 KB writes with PSH,
   three connections interleaved with window updates, no DF with ids
   counting up, DF with ids three apart, with a fixed id and on every
   other segment, 200-byte interactive writes, a client MTU of 1400 under
-  1448- and 1300-byte segments) go through Gro in batches of 64 and the
-  netback. A client that takes GSO frames and cuts each at its
+  1448- and 1300-byte segments, shorter segments without PSH inside a
+  stream, longer segments after shorter ones) go through Gro in batches
+  of 64 and the netback. A client that takes GSO frames and cuts each at its
   descriptor's size, as Linux's stack does, gets each connection's
   segments exactly as the plain path writes them (but for DF, which the
   plain path clears and a coalesced packet keeps, and for a fixed-id
@@ -1349,13 +1350,13 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   total length and checksum, the TCP checksum full and valid over the
   whole payload, DF on a coalesced packet only and its id the first
   segment's; with `GRO_CAPTURE=FILE` the slots, their bytes and the batch
-  boundaries are written to FILE (the same on every run). 71 checks (54
-  before the ring's 17); with the rules, the descriptor and
-  DF as they were, 19 of the other 53 fail (each of the six changes,
-  alone, fails its own); a packet size one short in `Gro.write` fails
-  18, a descriptor of 1 there 10, and no cap in `Large_budget` (or a
-  count never taken off) the stalled client's. It prints the cost per MB
-  of payload, GRO off and on.
+  boundaries are written to FILE (the same on every run, whatever the
+  length of the other streams). 79 checks (62 before the ring's 17); a
+  packet size one short in `Gro.write` fails 35, a descriptor of 1 there
+  25, no cap in `Large_budget` (or a count never taken off) the stalled
+  client's, and a shorter segment that does not end its packet, or a
+  longer one merged, the two streams with such segments. It prints the
+  cost per MB of payload, GRO off and on.
 - **copy-batch** (`test-copy-batch.sh`, a native build): mirage-xen's
   batched grant copy stub, the C cut from the patched `gnttab.c`, against
   a stand-in hypercall that records what it is given: three copies out
