@@ -1801,20 +1801,284 @@ def gro_suite(a):
           "; ".join("%s [%s]" % b for b in u.bad[:3]))
 
 
+def read_capture(path):
+    """test-netback/data/fwnet-tx.cap, the transmit slots that
+    qubes-mirage-firewall's netfront wrote for its netvm: a list of (case,
+    frames), each frame its bytes and the segment size of its descriptor
+    (None without one)."""
+    with open(path, "rb") as f:
+        s = f.read()
+    magic = b"TXCAP1\n"
+    assert s.startswith(magic), path + ": not a capture"
+    cases, o = [], len(magic)
+    while o < len(s):
+        if s[o:o + 1] == b"C":
+            n = s[o + 1]
+            cases.append((s[o + 2:o + 2 + n].decode(), []))
+            o += 2 + n
+        elif s[o:o + 1] == b"F":
+            n = struct.unpack_from("<H", s, o + 1)[0]
+            o += 3
+            slots = []
+            for _ in range(n):  # the slot's 12 bytes, and what it named
+                size = struct.unpack_from("<I", s, o + 12)[0]
+                slots.append((s[o:o + 12], s[o + 16:o + 16 + size]))
+                o += 16 + size
+            extra = struct.unpack_from("<H", slots[0][0], 6)[0] & 8
+            cases[-1][1].append((b"".join(d for _, d in slots),
+                                 struct.unpack_from("<H", slots[1][0], 2)[0] if extra else None))
+        else:
+            assert s[o:o + 1] == b"B", "bad record at %d" % o
+            o += 1  # one frame a batch
+    return cases
+
+
+def gso_suite(a):
+    """A client's upload in aggregated frames, from the client's netvm-side
+    ring to the wire: the frames that qubes-mirage-firewall's netfront wrote
+    for this netvm (test-netback/data/fwnet-tx.cap, which the netback suite
+    reads from the ring), handed to the router with their segment sizes as
+    the netback hands them on (UDP port 9002 of the gateway, as virtio
+    carries no such frame), and the uplink's igb wired to this peer, which
+    compares each frame on the wire with the segment it should be: a frame
+    with a segment size cut at it by the NIC (TSO), one without sent as it
+    is."""
+    w = Wire(a.my_port, a.qemu_port, min_len=0)  # the client link
+    u = Wire(a.up_my_port, a.up_qemu_port, min_len=0)  # the uplink; see compare
+    LMAC, LGW, GUEST, GUEST2 = "02:00:00:00:00:01", "10.9.0.1", "10.9.0.15", "10.9.0.16"
+    CMAC, CIP, GW = "00:16:3e:5e:6c:05", "10.137.0.5", "10.137.0.1"
+    Dhcp(u, LMAC, LGW, GUEST, GUEST2, lease=3600)
+
+    def arp_responder(p):  # the gateway answers for itself, and for nothing else
+        if p.arp and p.arp[0] == 1 and p.arp[4] == LGW:
+            u.send(eth(p.src, LMAC, 0x0806, arp(2, LMAC, LGW, p.src, p.arp[2])))
+            return True
+        return False
+    u.handlers.append(arp_responder)
+
+    cases = read_capture(a.capture)
+    m = tail(a.console, r"TEST router-ready", 300)
+    if not check(m is not None, "router up (uplink lease from the peer)"):
+        return
+    w.send(eth(BCAST, CMAC, 0x0806, arp(1, CMAC, CIP, "00:00:00:00:00:00", GW)))
+    r = w.wait(lambda p: p.arp and p.arp[0] == 2 and p.arp[2] == GW, 3)
+    if not check(r is not None, "ARP: the router answers for the client gateway"):
+        return
+    gmac = r.arp[1]
+
+    COUNTERS = ("bad_checksum", "csum_offloaded", "gso_frames", "gso_refused", "tso_frames", "tso_segments",
+                "tso_refused", "tx_holds", "tx_hold_timeouts", "uplink_write_errors", "unparseable")
+    def counters():
+        n0 = len(debug_lines(a.console))
+        end = time.time() + 8
+        while time.time() < end and len(debug_lines(a.console)) <= n0:
+            time.sleep(0.2)
+        last = debug_lines(a.console)[-1:]
+        return {k: counter(last[0], k) or 0 for k in COUNTERS} if last else dict.fromkeys(COUNTERS, -1)
+
+    def hand_over(frame, mss, how=0):
+        """To the router at once (0), kept (1), or the last of a burst (2)"""
+        for o in range(0, len(frame), 1400):
+            piece = struct.pack("!IIII", o, len(frame), mss or 0, how) + frame[o:o + 1400]
+            w.send(eth(gmac, CMAC, 0x0800, ipv4(CIP, GW, 17, udp(CIP, GW, 40002, 9002, piece))))
+
+    def size_of(frame):
+        t = parse(frame).ip["payload"]
+        return len(t) - (t[12] >> 4) * 4
+
+    def segments_of(frame, mss):
+        return max(1, -(-size_of(frame) // mss)) if mss else 1
+
+    def is_tcp(p):
+        return p.ip is not None and p.ip["proto"] == 6 and len(p.ip["payload"]) >= 20
+
+    def take(n, probs):
+        """The next [n] TCP frames on the uplink, or those that came; with
+        something wrong already, those that come soon"""
+        got = []
+        while len(got) < n:
+            p = u.wait(is_tcp, 0.3 if probs else 5.0)
+            if p is None:
+                break
+            got.append(p)
+        return got
+
+    ports, cleared, short = {}, [0, 0], []  # the NAT's port of each connection; the others: see below
+
+    def compare(frame, mss, got):
+        """What is wrong with [got], the uplink's frames for a client's
+        [frame]: each must be the segment that Linux's tcp_gso_segment would
+        cut there, translated. DF is not kept: the router clears it on every
+        packet it translates."""
+        f = parse(frame)
+        t = f.ip["payload"]
+        hl = (t[12] >> 4) * 4
+        sport, dport, seq, ack = struct.unpack("!HHII", t[:12])
+        data, probs = t[hl:], []
+        size = mss or max(1, len(data))
+        n = max(1, -(-len(data) // size))
+        if len(got) != n:
+            probs.append("%d frames, not %d" % (len(got), n))
+        for k, p in enumerate(got[:n]):
+            s, last = p.ip["payload"], k == n - 1
+            port = ports.setdefault((sport, dport, f.ip["dst"]), struct.unpack("!H", s[:2])[0])
+            flags = t[13] if last else t[13] & ~0x09
+            # FIN and PSH belong on the last segment, where the I226 keeps
+            # them; QEMU's igb clears them there too (see the raw suite)
+            if mss and last and t[13] & 0x09:
+                cleared[1] += 1
+                if s[13] == t[13] & ~0x09:
+                    cleared[0] += 1
+                    flags = s[13]
+            want = dict(
+                to=LMAC, ihl=20, tos=0, ident=(f.ip["ident"] + k) & 0xFFFF, fragment=0, ttl=f.ip["ttl"] - 1,
+                src=GUEST, dst=f.ip["dst"], ports=(port, dport), seq=(seq + k * size) & 0xFFFFFFFF, ack=ack,
+                header=hl, flags=flags, window=t[14:16], urgent=t[18:20], options=t[20:hl],
+                payload=data[k * size:(k + 1) * size])
+            shl = (s[12] >> 4) * 4
+            have = dict(
+                to=p.dst, ihl=p.ip["ihl"], tos=p.ip["header"][1], ident=p.ip["ident"],
+                fragment=struct.unpack("!H", p.ip["header"][6:8])[0], ttl=p.ip["ttl"],
+                src=p.ip["src"], dst=p.ip["dst"], ports=struct.unpack("!HH", s[:4]),
+                seq=struct.unpack("!I", s[4:8])[0], ack=struct.unpack("!I", s[8:12])[0],
+                header=shl, flags=s[13], window=s[14:16], urgent=s[18:20], options=s[20:shl],
+                payload=s[shl:])
+            for name in want:
+                if want[name] != have[name]:
+                    probs.append("frame %d of %d: %s %s" % (k, n, name, "differs" if name == "payload" else
+                                                          "%s, not %s" % (have[name], want[name])))
+            # a last segment under Ethernet's 60 bytes: the I226 pads it
+            # (TCTL.PSP, set by the driver), QEMU's igb does not; the driver
+            # pads every other frame itself
+            if mss and last and len(p.raw) == 54 + (hl - 20) + len(data) - k * size:
+                if len(p.raw) < 60:
+                    short.append(len(p.raw))
+            elif not 60 <= len(p.raw) <= 1514:
+                probs.append("frame %d of %d: %d bytes" % (k, n, len(p.raw)))
+        return probs
+
+    def stream(frames):
+        """The bytes of each connection, in the order they were sent"""
+        conns = {}
+        for f in frames:
+            t = f.ip["payload"]
+            conns.setdefault((struct.unpack("!H", t[:2])[0], f.ip["dst"]), bytearray()).extend(t[(t[12] >> 4) * 4:])
+        return sorted(bytes(b) for b in conns.values())
+
+    u.drain()
+    before = counters()
+    for name, frames in cases:
+        aggregated = [(f, mss) for f, mss in frames if mss]
+        probs, wire = [], []
+        for k, (frame, mss) in enumerate(frames):
+            hand_over(frame, mss)
+            got = take(segments_of(frame, mss), probs)
+            wire += got
+            probs += ["frame %d, %s" % (k, x) for x in compare(frame, mss, got)]
+        more = u.collect(is_tcp, 0.3)
+        after = counters()
+        delta = {k: after[k] - before[k] for k in COUNTERS}
+        before = after
+        want = dict.fromkeys(COUNTERS, 0)
+        want.update(gso_frames=len(aggregated), tso_frames=len(aggregated), csum_offloaded=len(aggregated),
+                    tso_segments=sum(segments_of(*x) for x in aggregated))
+        same = stream(wire) == stream([parse(f) for f, _ in frames])
+        check(not probs and not more and same and delta == want,
+              "%s: %s" % (name, "each aggregated frame on the wire as its segments, cut by the NIC at the sender's "
+                                "size, the others as they are, the bytes in order" if aggregated
+                          else "each frame on the wire as it is"),
+              "%d frames (%d aggregated) of %d bytes -> %d on the wire%s%s%s%s" % (
+                  len(frames), len(aggregated), sum(len(f) for f, _ in frames), len(wire),
+                  "" if delta == want else "; counters %s, not %s" % (
+                      {k: v for k, v in delta.items() if v != want[k]}, {k: v for k, v in want.items() if v != delta[k]}),
+                  "" if same else "; THE BYTES DIFFER", "; %d more frames" % len(more) if more else "",
+                  "; " + "; ".join(probs[:4]) if probs else ""))
+    check(len(set(ports.values())) == len(ports), "each connection its own port on the uplink, one for all its frames",
+          "%d connections, %d ports" % (len(ports), len(set(ports.values()))))
+
+    # the server's answer to a connection's first frame, an aggregated one
+    # for most: back through the NAT entry it made
+    answers = []
+    for (sport, dport, dst), port in ports.items():
+        w.drain()
+        ack = tcp(dst, GUEST, dport, port, 1000 + sport, 2000 + sport, 0x10, win=501)
+        u.send(eth(u.guest_mac, LMAC, 0x0800, ipv4(dst, GUEST, 6, ack, df=True, ttl=52)))
+        p = w.wait(is_tcp, 3)
+        t = p.ip["payload"] if p else b""
+        answers.append(p is not None and (p.ip["src"], p.ip["dst"], p.dst) == (dst, CIP, CMAC)
+                       and struct.unpack("!HHII", t[:12]) == (dport, sport, 1000 + sport, 2000 + sport))
+    check(all(answers), "the server's ACK on each connection: back at the client's own port",
+          "%d of %d" % (sum(answers), len(answers)))
+
+    # The upload as a full ring of frames, handed over one after another with
+    # the NIC's sending paused at first: the client waits for room in the
+    # NIC's TX ring (a 64 KB frame takes 34 of its 256 descriptors), nothing
+    # is lost, and the wire has it all in order
+    burst = [f for _, frames in cases[:5] for f in frames]
+    pieces = 0
+    for k, (frame, mss) in enumerate(burst):
+        pieces += -(-len(frame) // 1400)
+        if pieces > 64:  # no more at once than QEMU's socket holds
+            tail(a.console, r"TEST client frame kept, %d now" % k, 10)
+            pieces = -(-len(frame) // 1400)
+        hand_over(frame, mss, 2 if k == len(burst) - 1 else 1)
+    probs, wire = [], 0
+    for k, (frame, mss) in enumerate(burst):
+        got = take(segments_of(frame, mss), probs)
+        wire += len(got)
+        probs += ["frame %d, %s" % (k, x) for x in compare(frame, mss, got)]
+    more = u.collect(is_tcp, 0.3)
+    after = counters()
+    check(not probs and not more and after["tx_holds"] > before["tx_holds"]
+          and after["tx_hold_timeouts"] == before["tx_hold_timeouts"]
+          and after["uplink_write_errors"] == before["uplink_write_errors"],
+          "the same upload handed over at once, the NIC paused at first: the client held until the NIC's ring has "
+          "room, nothing lost, every frame on the wire in its place",
+          "%d frames -> %d on the wire; held %d times, %d past the time limit; %d write errors%s" % (
+              len(burst), wire, after["tx_holds"] - before["tx_holds"],
+              after["tx_hold_timeouts"] - before["tx_hold_timeouts"],
+              after["uplink_write_errors"] - before["uplink_write_errors"],
+              "; " + "; ".join(probs[:3]) if probs else ""))
+    before = after
+    info("last segments of aggregated frames with FIN or PSH",
+         "%d, on %d of them cleared by QEMU's igb" % (cleared[1], cleared[0]))
+    info("last segments under 60 bytes, which the I226 pads", "%d, from %d bytes" % (len(short), min(short, default=0)))
+
+    # what the rules drop is dropped whole: port 8009 (the TCP checksum the
+    # firewall left, the pseudo-header's sum, does not cover the ports)
+    frame, mss = next((f, m) for f, m in cases[0][1] if m)
+    at = 14 + (frame[14] & 15) * 4 + 2
+    hand_over(frame[:at] + struct.pack("!H", 8009) + frame[at + 2:], mss)
+    got = u.collect(is_tcp, 1.0)
+    hand_over(frame, mss)
+    probs = compare(frame, mss, take(segments_of(frame, mss), got))
+    after = counters()
+    check(not got and not probs and after["gso_frames"] == before["gso_frames"] + 1,
+          "an aggregated frame to a port the rules drop: nothing on the wire, and the next one goes out",
+          "%d frames on the wire; %s" % (len(got), "; ".join(probs[:3]) or "the next as its segments"))
+    check(not w.bad, "all %d frames to the client: valid checksums, zero padding" % w.frames,
+          "; ".join("%s [%s]" % b for b in w.bad[:3]))
+    check(not u.bad, "all %d frames on the uplink: valid checksums, zero padding" % u.frames,
+          "; ".join("%s [%s]" % b for b in u.bad[:3]))
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("suite", choices=["raw", "router", "router-plain", "router-hostile", "router-idle", "router-gro"])
+    ap.add_argument("suite", choices=["raw", "router", "router-plain", "router-hostile", "router-idle", "router-gro",
+                                      "router-gso"])
     ap.add_argument("--qemu-port", type=int, required=True)
     ap.add_argument("--my-port", type=int, required=True)
     ap.add_argument("--console", required=True)
     ap.add_argument("--rx-test", default="none")
     ap.add_argument("--inbound-port", type=int, default=9208)
     ap.add_argument("--monitor", help="QEMU HMP unix socket (link-flap test)")
-    ap.add_argument("--up-qemu-port", type=int, help="router-gro: the uplink's QEMU port")
-    ap.add_argument("--up-my-port", type=int, help="router-gro: the uplink's port here")
+    ap.add_argument("--up-qemu-port", type=int, help="router-gro, router-gso: the uplink's QEMU port")
+    ap.add_argument("--up-my-port", type=int, help="router-gro, router-gso: the uplink's port here")
+    ap.add_argument("--capture", help="router-gso: the transmit slots to replay",
+                    default=os.path.join(os.path.dirname(os.path.realpath(__file__)), "../test-netback/data/fwnet-tx.cap"))
     a = ap.parse_args()
     random.seed()
-    {"raw": raw_suite, "router-gro": gro_suite}.get(a.suite, router_suite)(a)
+    {"raw": raw_suite, "router-gro": gro_suite, "router-gso": gso_suite}.get(a.suite, router_suite)(a)
     # the unikernel must not have hit an exception or abort
     text = open(a.console, errors="replace").read()
     raised = len(re.findall(r"listener raised", text))

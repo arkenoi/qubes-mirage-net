@@ -917,7 +917,10 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   into a connection of the test client's: the host's echo server must
   return them whole, cut at the client's size (counted segments). The
   netback patch itself has not run on Xen; the native netback suite runs
-  the GSO path's extra slots. A client whose slot sizes do not add up, or
+  the GSO path's extra slots, and reads the transmit slots that
+  qubes-mirage-firewall's netfront wrote for this netvm; `test-peer.sh
+  router-gso` takes the same frames from there to the wire, segment by
+  segment. A client whose slot sizes do not add up, or
   whose grants cannot be copied, got no answer for some of its slots in
   2.1.9 (the extra_info slot, the fragments after a failed copy), so its
   own ring filled and its link stalled; they are answered now
@@ -1418,6 +1421,35 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   links with right checksums and zero padding. It proves Gro, the router
   and the driver's batching in the image, not the Xen ring (`gro` and
   the firewall's replay of its output are that). 9 checks.
+- **router-gso** (`test-peer.sh router-gso`, wired as router-gro): the
+  other direction. The frames that qubes-mirage-firewall's netfront wrote
+  for this netvm (`test-netback/data/fwnet-tx.cap`, which the netback
+  suite reads from the ring) are given to the router with their segment
+  sizes, as the netback hands them on; they come from the client in pieces
+  to UDP port 9002 of the gateway, as virtio carries no such frame. Each
+  frame on the wire is compared with the segment that Linux's software GSO
+  would cut there: addresses, the NAT's port, a TTL one less, ids counting
+  up, no DF, sequence number, options, flags, window, payload, both
+  checksums, and the bytes of each connection in order; `gso_frames`,
+  `tso_frames`, `tso_segments` and `csum_offloaded` rise by exactly what
+  was sent, and nothing is refused. 178 frames, 52 of them aggregated,
+  1.06 MB, leave as 815. The server's answers come back to each
+  connection's own port. The first 103 frames again, handed over at once
+  with the NIC's sending paused for 50 ms: the client is held, nothing is
+  lost and all of them leave in order. An aggregated frame to a port the
+  rules drop: nothing on the wire. 19 checks. With the segment size
+  changed or not passed on, every such frame sent the plain way, DF kept,
+  the last byte lost, or one of the NIC's buffers short or overlapping,
+  10 to 12 of them fail; with the ids lost 7, with the size lost only
+  where a connection gets its port 4, without the wait for room in the
+  NIC's ring the one for that. What it does not show: the TCP checksum's
+  seed, the header lengths and the request for the IPv4 checksum in the
+  descriptors (QEMU's igb works these out itself: broken, all 19 pass),
+  FIN and PSH on the last segment (it clears them there too), and the
+  padding of a last segment under 60 bytes, which the I226 adds
+  (TCTL.PSP) and QEMU's igb does not. An aggregated frame that would fit
+  the link in one piece the firewall never sends; the router suite has
+  one.
 - The idle-polling checks were also run against broken variants, and each
   failed the check aimed at it: with `--idle-poll-ms=1` (the old 1 ms
   polling) both rate checks (about 870 sleeps a second); with broadcasts

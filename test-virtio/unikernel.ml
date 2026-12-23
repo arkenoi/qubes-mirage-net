@@ -1308,6 +1308,59 @@ module Main (Client : Mirage_net.S) = struct
         (Cstruct.to_string ~off:(ihl + 8) payload)
     else None
 
+  (* Any frame of a client, as its netback hands it on: a whole Ethernet
+     frame, of up to 64 KB of IPv4 if it has a segment size. It comes in
+     pieces to the gateway's UDP port 9002, in order, each behind four
+     32-bit numbers: the piece's offset in the frame, the frame's length,
+     its segment size (0: none, an ordinary frame), and what to do with the
+     frame: 0 hand it over, 1 keep it, 2 hand over the ones kept and it, one
+     after another, with the NIC's sending paused for the first 50 ms, as
+     behind a wire slower than the client.
+     bound: one frame gathered at a time, of at most [longest_frame] bytes; a
+     piece at offset 0 starts the next one, a piece out of turn drops the
+     frame. At most [max_kept] frames kept. *)
+  let longest_frame = 14 + 0xffff
+  let gathering = ref None
+  let max_kept = 256 (* a client's TX ring *)
+  let kept = Queue.create ()
+
+  let frame_request ~gw payload =
+    let ihl = (Cstruct.get_uint8 payload 0 land 0xf) * 4 in
+    if Cstruct.length payload > ihl + 24
+       && Cstruct.get_uint8 payload 9 = 17
+       && Ipaddr.V4.compare (Ipaddr.V4.of_int32 (Cstruct.BE.get_uint32 payload 16)) gw = 0
+       && Cstruct.BE.get_uint16 payload (ihl + 2) = 9002
+    then begin
+      let number k = Int32.to_int (Cstruct.BE.get_uint32 payload (ihl + 8 + (4 * k))) land 0xffff_ffff in
+      let offset = number 0 and length = number 1 and mss = number 2 in
+      let piece = Cstruct.sub payload (ihl + 24) (Cstruct.BE.get_uint16 payload (ihl + 4) - 24) in
+      if offset = 0 then gathering := if length <= longest_frame then Some (Cstruct.create length, 0) else None;
+      match !gathering with
+      | Some (frame, filled) when filled = offset && offset + Cstruct.length piece <= Cstruct.length frame ->
+          Cstruct.blit piece 0 frame offset (Cstruct.length piece);
+          let filled = filled + Cstruct.length piece in
+          if filled < length then begin
+            gathering := Some (frame, filled);
+            `Part
+          end
+          else begin
+            gathering := None;
+            let frame = (frame, if mss = 0 then None else Some mss) in
+            match number 3 with
+            | 0 -> `Frame frame
+            | n when Queue.length kept < max_kept ->
+                Queue.add frame kept;
+                Log.info (fun m -> m "TEST client frame kept, %d now" (Queue.length kept));
+                if n = 1 then `Part else `Burst
+            | _ -> failwith "too many frames kept"
+          end
+      | _ ->
+          Log.warn (fun m -> m "TEST client frame: a piece at %d out of turn" offset);
+          gathering := None;
+          `Part
+    end
+    else `None
+
   let rules =
     List.mapi
       (fun number s ->
@@ -1388,33 +1441,56 @@ module Main (Client : Mirage_net.S) = struct
       Lwt.return_unit
     in
     let client_ip = Ipaddr.V4.of_string_exn (client_ip ()) in
+    let client_ipv4 ?gso packet =
+      as_netback (fun () ->
+          Client_frames.dispatch ~room frames (fun () ->
+              Router.client_handle_ipv4 ?gso frags ~iface ~router:r resolver packet))
+    in
+    (* unikernel/clients.ml's callback *)
+    let receive ?gso frame =
+      match Ethernet.Packet.of_cstruct frame with
+      | Error _ -> Lwt.return_unit
+      | Ok (eth, payload) -> (
+          match eth.Ethernet.Packet.ethertype with
+          | `ARP ->
+              as_netback (fun () ->
+                  Client_frames.dispatch frames (fun () -> Router.client_handle_arp ~fixed_arp ~iface payload))
+          | `IPv4 -> client_ipv4 ?gso payload
+          | `IPv6 -> Lwt.return_unit)
+    in
+    let test_request payload =
+      match frame_request ~gw:config.client_gw payload with
+      | `Part -> Some Lwt.return_unit
+      | `Frame (frame, gso) -> Some (receive ?gso frame)
+      | `Burst ->
+          let nic = Uplink.nic uplink in
+          N.test_pause_tx nic true;
+          Lwt.async (fun () ->
+              let* () = Mirage_sleep.ns 50_000_000L in
+              N.test_pause_tx nic false;
+              Lwt.return_unit);
+          Queue.iter (fun (frame, gso) -> ignore (receive ?gso frame : unit Lwt.t)) kept;
+          Queue.clear kept;
+          Some Lwt.return_unit
+      | `None -> (
+          match (flood_request ~gw:config.client_gw payload, gso_request ~gw:config.client_gw payload) with
+          | Some (port, n), _ ->
+              Lwt.async (fun () ->
+                  let* () = tx_flood ~r ~uplink ~iface ~frags ~resolver ~client_ip ~port ~n in
+                  tx_hold_timeout_unit (Uplink.nic uplink));
+              Some Lwt.return_unit
+          | None, Some (packet, mss) ->
+              Log.info (fun m -> m "TEST gso frame %d bytes, mss %d" (Cstruct.length packet) mss);
+              Some (client_ipv4 ~gso:mss packet)
+          | None, None -> None)
+    in
     Lwt.async (fun () ->
         let* res =
           Client.listen client_net ~header_size:14 (fun frame ->
               match Ethernet.Packet.of_cstruct frame with
-              | Error _ -> Lwt.return_unit
-              | Ok (eth, payload) -> (
-                  match eth.Ethernet.Packet.ethertype with
-                  | `ARP ->
-                      as_netback (fun () ->
-                          Client_frames.dispatch frames (fun () -> Router.client_handle_arp ~fixed_arp ~iface payload))
-                  | `IPv4 -> (
-                      match (flood_request ~gw:config.client_gw payload, gso_request ~gw:config.client_gw payload) with
-                      | Some (port, n), _ ->
-                          Lwt.async (fun () ->
-                              let* () = tx_flood ~r ~uplink ~iface ~frags ~resolver ~client_ip ~port ~n in
-                              tx_hold_timeout_unit (Uplink.nic uplink));
-                          Lwt.return_unit
-                      | None, Some (frame, mss) ->
-                          Log.info (fun m -> m "TEST gso frame %d bytes, mss %d" (Cstruct.length frame) mss);
-                          as_netback (fun () ->
-                              Client_frames.dispatch ~room frames (fun () ->
-                                  Router.client_handle_ipv4 ~gso:mss frags ~iface ~router:r resolver frame))
-                      | None, None ->
-                          as_netback (fun () ->
-                              Client_frames.dispatch ~room frames (fun () ->
-                                  Router.client_handle_ipv4 frags ~iface ~router:r resolver payload)))
-                  | `IPv6 -> Lwt.return_unit))
+              | Ok ({ Ethernet.Packet.ethertype = `IPv4; _ }, payload) -> (
+                  match test_request payload with Some done_ -> done_ | None -> receive frame)
+              | Ok _ | Error _ -> receive frame)
         in
         (match res with Ok () -> () | Error e -> Log.err (fun m -> m "client listen: %a" Client.pp_error e));
         Lwt.return_unit);

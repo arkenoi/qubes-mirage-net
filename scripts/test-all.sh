@@ -2,10 +2,11 @@
 # Every QEMU test in this tree, one after another (they share ports):
 # slirp (TCP/UDP/DHCP through QEMU's user network), the raw-frame driver
 # suite in each RX layout, the router suite (also under a hostile lease,
-# and with the uplink played too, for GRO),
-# the patched ring and netback built natively against a client the test
-# plays, the connection notifier and the memory policy against a fake clock, the boot shim, and the dom0
-# script against fake Qubes tools. Builds first.
+# and with the uplink played too, for GRO and for clients' aggregated
+# frames), the patched ring and netback built natively against a client the
+# test plays, the connection notifier and the memory policy against a fake
+# clock, the boot shim, and the dom0 script against fake Qubes tools. Builds
+# first.
 # Prints one PASS/FAIL line per suite; exit 1 if any failed.
 set -uo pipefail
 Q="$(dirname "$(realpath "$0")")"
@@ -32,6 +33,7 @@ suite router-plain "$Q/test-peer.sh" router-plain
 suite router-hostile "$Q/test-peer.sh" router-hostile
 suite router-idle "$Q/test-peer.sh" router-idle
 suite router-gro "$Q/test-peer.sh" router-gro
+suite router-gso "$Q/test-peer.sh" router-gso
 suite ring "$Q/test-ring.sh"
 suite netback "$Q/test-netback.sh"
 suite gro "$Q/test-gro.sh"
