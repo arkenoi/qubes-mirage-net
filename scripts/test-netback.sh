@@ -2,9 +2,11 @@
 # The vendored netback (unikernel/duniverse/mirage-net-xen as patched, with
 # the patched shared-memory-ring) built natively, with test-netback/'s
 # stand-ins for mirage-xen and io-page, and run against a client the test
-# plays (test-netback/test_netback.ml). Needs unikernel/duniverse (make
-# pull, or a build, which applies the patches). NETXEN_DIR may name another
-# mirage-net-xen tree (a mutation check).
+# plays (test-netback/test_netback.ml), and against the transmit slots that
+# qubes-mirage-firewall's netfront wrote (test-netback/data/fwnet-tx.cap).
+# Needs unikernel/duniverse (make pull, or a build, which applies the
+# patches). NETXEN_DIR may name another mirage-net-xen tree (a mutation
+# check).
 set -euo pipefail
 Q="$(dirname "$(realpath "$0")")"
 . "$Q/env.sh"
@@ -33,4 +35,4 @@ PKGS=lwt,lwt.unix,cstruct,logs,macaddr,lwt-dllist,mirage-net,fmt
 srcs=$(ocamlfind ocamldep -package $PKGS -sort *.mli *.ml)
 ocamlfind ocamlopt -package $PKGS -linkpkg -w -a barrier_stubs.c $srcs -o test_netback >"$W/netback-build.log" 2>&1 \
   || { cat "$W/netback-build.log"; echo "FAIL build"; exit 1; }
-timeout 60 ./test_netback
+timeout 60 ./test_netback "$T/data/fwnet-tx.cap"

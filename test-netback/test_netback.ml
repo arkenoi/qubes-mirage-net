@@ -15,8 +15,11 @@
      (audit clients-3, patches/mirage-net-xen-2.1.9-close.patch): nothing
      written to the rings after the close (also at the end of a batch, with
      a NULL owed), the cancel ends the listener after answering the rest of
-     the batch, and a listen after it answers no honest request NULL.
-   Run by scripts/test-netback.sh. *)
+     the batch, and a listen after it answers no honest request NULL;
+   - what qubes-mirage-firewall's netfront writes for its netvm
+     (data/fwnet-tx.cap), slot by slot as it stood in its ring: delivered
+     whole, with the segment sizes of its descriptors, and answered.
+   Run by scripts/test-netback.sh, with the capture's path. *)
 open Lwt.Infix
 module B = Netif.Make (Fake_conf)
 
@@ -81,13 +84,16 @@ type slot =
   | Extra of Extra.t
   | Raw of (Cstruct.t -> unit)
 
-let push p slots =
+let post p slots =
   List.iter
     (fun s ->
       let slot = Ring.Rpc.Front.slot p.tx (Ring.Rpc.Front.next_req_id p.tx) in
       match s with Req r -> TX.Request.write r slot | Extra e -> Extra.write e slot | Raw f -> f slot)
     slots;
-  ignore (Ring.Rpc.Front.push_requests_and_check_notify p.tx);
+  ignore (Ring.Rpc.Front.push_requests_and_check_notify p.tx)
+
+let push p slots =
+  post p slots;
   Xen_os.Activations.kick ()
 
 let payload n seed = String.init n (fun i -> Char.chr ((i * 7 + seed) land 0xff))
@@ -179,9 +185,9 @@ type dev = {
   backend : B.t;
 }
 
-let device ?(hold = fun _ -> Lwt.return_unit) n =
+let device ?(hold = fun _ -> Lwt.return_unit) ?(accept_gso = true) n =
   let peer = new_peer () in
-  B.make_backend ~accept_gso:true ~domid:7 ~device_id:n () >>= fun backend ->
+  B.make_backend ~accept_gso ~domid:7 ~device_id:n () >>= fun backend ->
   let received = ref [] in
   let listener =
     B.listen_gso backend ~header_size:14 (fun data gso ->
@@ -643,10 +649,111 @@ let mtu_range () =
     (Printf.sprintf "%d, %d, %d, %d, %d" a b c e f);
   Lwt.return_unit
 
+(* ---- what qubes-mirage-firewall's netfront writes ---- *)
+
+(* data/fwnet-tx.cap: the transmit slots that the real netfront of
+   qubes-mirage-firewall wrote with its --client-gso on, for what its client
+   qubes uploaded: a Linux client, qubes-mirage-tor (the slots of its real
+   netfront went in at the other end), any segment size and TCP options; and
+   for a netvm that does not take GSO frames, cut. Written by its
+   test/unit/upload_replay.exe -noblank -out FILE (a netvm that, like this
+   one, does not take blank checksums in ordinary frames). Of each case: its
+   frames, each of them its slots, 12 bytes as they stood in the ring, with
+   the bytes the request named in its page ("" for a descriptor). *)
+let read_capture path =
+  let ic = open_in_bin path in
+  let s = really_input_string ic (in_channel_length ic) in
+  close_in ic;
+  let u16 o = String.get_uint16_le s o in
+  let magic = "TXCAP1\n" in
+  let start = String.length magic in
+  if String.length s < start || String.sub s 0 start <> magic then failwith (path ^ ": not a capture");
+  let rec slots o n acc =
+    if n = 0 then (List.rev acc, o)
+    else
+      let len = u16 (o + 12) lor (u16 (o + 14) lsl 16) in
+      slots (o + 16 + len) (n - 1) ((String.sub s o 12, String.sub s (o + 16) len) :: acc)
+  in
+  let rec cases o acc =
+    if o = String.length s then List.rev_map (fun (name, frames) -> (name, List.rev frames)) acc
+    else
+      match (s.[o], acc) with
+      | 'C', _ ->
+          let n = Char.code s.[o + 1] in
+          cases (o + 2 + n) ((String.sub s (o + 2) n, []) :: acc)
+      | 'F', (name, frames) :: before ->
+          let frame, o = slots (o + 3) (u16 (o + 1)) [] in
+          cases o ((name, frame :: frames) :: before)
+      | 'B', _ -> cases (o + 1) acc (* one frame a batch *)
+      | _ -> failwith (Printf.sprintf "%s: bad record at %d" path o)
+  in
+  cases start []
+
+(* A slot as it stood, but for the grant of a request: that of a page here
+   with the same bytes at the same offset *)
+let as_it_stood (raw, data) =
+  let grant = if data = "" then None else Some (Int32.of_int (grant_data ~offset:(String.get_uint16_le raw 4) data)) in
+  Raw
+    (fun slot ->
+      Cstruct.blit_from_string raw 0 slot 0 12;
+      Option.iter (Cstruct.LE.set_uint32 slot 0) grant)
+
+(* The segment size of a frame's descriptor: the slot after a first request
+   with extra_info (8) *)
+let segment_size = function
+  | (first, _) :: (extra, "") :: _ when String.get_uint16_le first 6 land 8 <> 0 -> Some (String.get_uint16_le extra 2)
+  | _ -> None
+
+let bytes_of slots = String.concat "" (List.map snd slots)
+
+let firewall frames () =
+  Lwt_list.iteri_s
+    (fun k (name, frames) ->
+      let gso = List.exists (fun f -> segment_size f <> None) frames in
+      device ~accept_gso:gso (50 + k) >>= fun d ->
+      let p = d.peer in
+      let f0 = faults () and c0 = !Xen_os.Xen.copies and h0 = !Xen_os.Xen.hypercalls in
+      let answers = ref [] in
+      let take_answers () = settle () >|= fun () -> answers := List.rev_append (responses p) !answers in
+      Lwt_list.iter_s
+        (fun slots ->
+          (if free_slots p < List.length slots then take_answers () else Lwt.return_unit) >|= fun () ->
+          push p (List.map as_it_stood slots))
+        frames
+      >>= take_answers
+      >|= fun () ->
+      let all = List.concat frames in
+      let requests = List.length (List.filter (fun (_, data) -> data <> "") all) in
+      let owed =
+        List.map
+          (fun (raw, data) ->
+            if data = "" then { TX.Response.id = 0; status = TX.Response.NULL }
+            else { TX.Response.id = String.get_uint16_le raw 8; status = TX.Response.OKAY })
+          all
+      in
+      let whole = got d = List.map (fun f -> (bytes_of f, segment_size f)) frames and answered = List.rev !answers = owed in
+      let copies = !Xen_os.Xen.copies - c0 and hypercalls = !Xen_os.Xen.hypercalls - h0 in
+      check
+        (whole && answered && faults () = f0 && free_slots p = nr_ents p && copies = requests && hypercalls = List.length frames)
+        (Printf.sprintf "qubes-mirage-firewall's slots, %s: %s, each slot answered in its place" name
+           (if gso then "frames and segment sizes as sent" else "frames as sent, without GSO"))
+        (Printf.sprintf "%d frames (%d GSO) in %d slots, %d bytes, delivered %s, answered %s; %d copies, %d hypercalls; %d of %d slots free"
+           (List.length frames)
+           (List.length (List.filter (fun f -> segment_size f <> None) frames))
+           (List.length all)
+           (List.fold_left (fun n f -> n + String.length (bytes_of f)) 0 frames)
+           (if whole then "as sent" else "OTHERWISE")
+           (if answered then "right" else "WRONG")
+           copies hypercalls (free_slots p) (nr_ents p)))
+    frames
+
 (* With NETBACK_COST set: the cost of the client's packets as the listen
    loop reads them, per packet: bytes allocated, grant copy operations and
-   hypercalls, for packets in one slot and in two *)
-let cost () =
+   hypercalls, for packets in one slot and in two; and per MB of upload, in
+   the frame of 45 segments of 1448 bytes that qubes-mirage-firewall sent and
+   in its frame of one. Before the checks, and each device closed: a kick
+   wakes the listener of every device there is. *)
+let cost captured () =
   if Sys.getenv_opt "NETBACK_COST" = None then Lwt.return_unit
   else
     device 40 >>= fun d ->
@@ -674,9 +781,52 @@ let cost () =
         (float (!Xen_os.Xen.copies - c0) /. n)
         (float (!Xen_os.Xen.hypercalls - h0) /. n) (List.length (got d))
     in
-    one [ 1500 ] >>= fun () -> one [ 1000; 500 ]
+    let close () = Lwt.wakeup !Fake_conf.close (); settle () in
+    let per_mb slots ~push:n =
+      let peer = new_peer () in
+      B.make_backend ~accept_gso:true ~domid:7 ~device_id:41 () >>= fun backend ->
+      let delivered = ref 0 in
+      let _ = B.listen_gso backend ~header_size:14 (fun _ _ -> incr delivered; Lwt.return_unit) in
+      let payload = String.length (bytes_of slots) - 66 in
+      let batch = List.concat (List.init n (fun _ -> List.map as_it_stood slots)) in
+      let rounds = 128 * 1048576 / (n * payload) in
+      let bytes = ref 0. and seconds = ref 0. in
+      let c0 = !Xen_os.Xen.copies and h0 = !Xen_os.Xen.hypercalls and n0 = !Xen_os.Eventchn.notifications in
+      let rec go k =
+        if k = 0 then Lwt.return_unit
+        else begin
+          post peer batch;
+          let a0 = Gc.allocated_bytes () and t0 = Unix.gettimeofday () in
+          Xen_os.Activations.kick ();
+          Lwt.pause () >>= Lwt.pause >>= fun () ->
+          seconds := !seconds +. (Unix.gettimeofday () -. t0);
+          bytes := !bytes +. (Gc.allocated_bytes () -. a0);
+          ignore (responses peer);
+          go (k - 1)
+        end
+      in
+      go rounds >>= fun () ->
+      if !delivered <> rounds * n then failwith "cost: frames lost";
+      let mb = float (rounds * n * payload) /. 1048576. in
+      let per x = float x /. mb in
+      Printf.printf
+        "COST per MB of upload, %d-byte payloads (%d slots), %d a push: %.1f frames, %.0f copy ops, %.1f copy hypercalls, %.1f wakes, %.1f notifies, %.0f words, %.0f ns (noisy)\n%!"
+        payload (List.length slots) n (per !delivered)
+        (per (!Xen_os.Xen.copies - c0))
+        (per (!Xen_os.Xen.hypercalls - h0))
+        (per rounds)
+        (per (!Xen_os.Eventchn.notifications - n0))
+        (!bytes /. 8. /. mb) (!seconds *. 1e9 /. mb);
+      close ()
+    in
+    let frame n = List.find (fun f -> String.length (bytes_of f) = 66 + n) (snd (List.hd captured)) in
+    one [ 1500 ] >>= fun () ->
+    one [ 1000; 500 ] >>= close >>= fun () ->
+    per_mb (frame 65160) ~push:1 >>= fun () ->
+    per_mb (frame 1448) ~push:45 >>= fun () -> per_mb (frame 1448) ~push:8
 
 let () =
+  let captured = read_capture Sys.argv.(1) in
   let quiet = Sys.getenv_opt "NETBACK_LOG" = None in
   Logs.set_level (Some Logs.Info);
   Logs.set_reporter
@@ -690,7 +840,8 @@ let () =
                   k ())
                 fmt)) };
   Lwt_main.run
-    (honest () >>= bad_offset >>= failed_copy >>= first_fails >>= bad_sizes >>= many_bad >>= close_while_held
-     >>= close_at_batch_end >>= cancel_while_held >>= rx_refill_race >>= rx_close_wakes >>= batched_copies >>= write_now >>= mtu_range >>= cost);
+    (cost captured () >>= honest >>= bad_offset >>= failed_copy >>= first_fails >>= bad_sizes >>= many_bad >>= close_while_held
+     >>= close_at_batch_end >>= cancel_while_held >>= rx_refill_race >>= rx_close_wakes >>= batched_copies >>= write_now >>= mtu_range
+     >>= firewall captured);
   Printf.printf "SUMMARY %d passed, %d failed\n" !passed !failed;
   exit (if !failed = 0 then 0 else 1)

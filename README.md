@@ -589,7 +589,11 @@ time, once the steps above pass.
    `scp`, `iperf3 -c`) should raise `gso_frames` and, in `offload=[...]`,
    `tso_frames` and `tso_segments`; `gso_refused`, `tso_refused` and
    `uplink_write_errors` should stay near 0. A client whose uploads stall
-   with it and not without: a netback fault, `logs` first.
+   with it and not without: a netback fault, `logs` first. A mirage
+   firewall as the client sends such frames only when it was started with
+   its own `--client-gso=true` (its perf branch has the option), and only
+   for clients of its own that send them; started without, it goes on in
+   1500-byte frames.
 3. `--client-gro=true`. A download (`iperf3 -R`, a large file) should
    raise `gro_frames` and `gro_segments` (several segments a packet), and
    in the client `ethtool -S eth0`'s `rx_gso_checksum_fixup` (expected,
@@ -1268,9 +1272,26 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   no flags, as one port of this path had, it fails), and one written while
   another waits for requests going after it; a client's MTU of 48, 575,
   576, 9000 and 70000 taken as 1500, 1500, 576, 9000 and 1500 (without
-  `patches/mirage-net-xen-2.1.9-mtu-range.patch` it fails). 28 checks.
+  `patches/mirage-net-xen-2.1.9-mtu-range.patch` it fails). Then a client
+  that is a mirage firewall: `test-netback/data/fwnet-tx.cap` holds the
+  transmit slots, and the bytes they name, that qubes-mirage-firewall's
+  netfront wrote (its unit test `upload_replay.exe -noblank -out FILE
+  data/core-tor-tx.cap`): for a Linux client's upload in frames of up to
+  45 segments; for what qubes-mirage-tor's netfront wrote of its own TCP
+  stack's (bulk, cells, two connections, and up to the longest frame there
+  is, 65,549 bytes in 18 slots); for other segment sizes and lengths with
+  0 to 40 bytes of TCP options; and for a netvm that takes no GSO frames,
+  for which the firewall cuts them. Each is put in the ring as it stood
+  there: every frame handed on once, whole, with its descriptor's size or
+  none; every slot answered in place, a NULL for each descriptor; no fault
+  counted; a grant copy a request, a hypercall a frame. 38 checks, the
+  last 10 these: with the descriptor's size lost or its bytes swapped, its
+  NULL late or missing, the descriptor taken for a request or the last
+  request lost, 8 or 9 of the 10 fail; with a piece copied to the wrong
+  place 6 do, and none of the other 28.
   With `NETBACK_COST` set it prints the bytes allocated, copies and
-  hypercalls per client packet. Of the first 18 checks, without the R4
+  hypercalls per client packet, and per MB of an upload in frames of 45
+  segments and of one. Of the first 18 checks, without the R4
   patch 11 fail (after the 300 bad requests the client has 0 of its 256
   slots; after the cancel nothing is pushed); with only the GSO patch 14
   fail (also: after the close the netback writes the TX ring and handles
