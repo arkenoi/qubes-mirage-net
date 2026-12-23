@@ -89,15 +89,15 @@ let translate t packet =
   | Error ((`Untranslated | `TTL_exceeded) as e) ->
       Log.debug (fun f ->
           f "Failed to NAT %a: %a" Nat_packet.pp packet Mirage_nat.pp_error e);
-      None
-  | Ok packet -> Some packet
+      Error e
+  | Ok _ as translated -> translated
 
 (* entries in use and the limits, for NetStatus: NAT{tcp:N/MAX udp:... icmp:...} *)
 let pp_summary ppf t = Nat.pp_summary ppf t.table
 
 let remove_connections t ip = ignore (Nat.remove_connections t.table ip)
 
-let add_nat_rule_and_translate t ~xl_host action packet =
+let add_new_flow t ~xl_host action packet =
   let proto =
     match packet with
     | `IPv4 (_, `TCP _) -> `Tcp
@@ -111,5 +111,16 @@ let add_nat_rule_and_translate t ~xl_host action packet =
   | Error `Cannot_NAT -> Error "Cannot NAT this packet"
   | Ok () ->
       Log.debug (fun f -> f "Updated NAT table: %a" Nat.pp_summary t.table);
-      Option.to_result ~none:"No NAT entry, even after adding one!"
+      Result.map_error
+        (fun _ -> "No NAT entry, even after adding one!")
         (translate t packet)
+
+(* [Nat.add] is only for a flow the table does not know. One it knows
+   already has its port; [Nat.add] would draw others for it, refuse each
+   that is free, and take the first that another flow to the same server
+   has, whose answers would then come here. *)
+let add_nat_rule_and_translate t ~xl_host action packet =
+  match Nat.translate t.table packet with
+  | Ok packet -> Ok packet
+  | Error `TTL_exceeded -> Error "TTL exceeded"
+  | Error `Untranslated -> add_new_flow t ~xl_host action packet

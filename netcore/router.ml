@@ -425,8 +425,9 @@ let ipv4_from_uplink t packet =
         Lwt.return_unit
     | (`External _ | `NetVM) as src -> (
         match translate t packet with
-        | Some frame -> send_from_uplink t frame
-        | None -> (
+        | Ok frame -> send_from_uplink t frame
+        | Error `TTL_exceeded -> Lwt.return_unit
+        | Error `Untranslated -> (
             match (dst, transport) with
             | `Firewall, `ICMP (h, payload) when h.Icmpv4_packet.ty = Icmpv4_wire.Echo_request && is_uplink_ip t ip.dst ->
                 (* ping of our LAN address: answered by the IP stack *)
@@ -446,8 +447,9 @@ let ipv4_from_client ?gso resolver t ~src packet =
   if not (t.memory_ok ()) then Lwt.return_unit
   else
     match translate t packet with
-    | Some frame -> send_from_client ?gso t frame (* an existing connection or redirect *)
-    | None -> (
+    | Ok frame -> send_from_client ?gso t frame (* an existing connection or redirect *)
+    | Error `TTL_exceeded -> Lwt.return_unit
+    | Error `Untranslated -> (
         let (`IPv4 (ip, _transport)) = packet in
         match classify t (Ipaddr.V4 ip.Ipv4_packet.src) with
         | `Client _ | `Firewall -> (

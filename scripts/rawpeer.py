@@ -1350,6 +1350,24 @@ def router_suite(a):
     check(r0 is not None and genuine in udp_seen and r is None and spoofed not in udp_seen,
           "spoofed source address dropped (the host got the genuine datagram, not the spoofed one)")
 
+    # A packet with no hop left, of a flow that the NAT table knows, is
+    # dropped. Taken for a new flow's first, it would have ports drawn for it
+    # until one was in use for the same server, and its flow would get the
+    # answers to that one, another client's perhaps.
+    flows = random.sample(range(20000, 60000), 64)
+    def answered():
+        rs = [udp_roundtrip(b"flow %d" % s, sport=s, timeout=1) for s in flows]
+        return sum(r is not None and r["data"] == b"flow %d" % s for r, s in zip(rs, flows))
+    n0 = answered()
+    for i in range(300):
+        send_ip(ipv4(CIP, HOST, 17, udp(CIP, HOST, flows[0], 8004, b"no hop left"), ttl=0))
+    time.sleep(0.5)
+    w.drain()
+    n1 = answered()
+    check(n0 == n1 == len(flows) and b"no hop left" not in udp_seen,
+          "300 packets of one flow with no hop left: dropped, and it and 63 others to the same server keep their ports",
+          "flows answered: %d before, %d after" % (n0, n1))
+
     # TCP through NAT, both directions of data, checksums audited on the wire
     t = MiniTcp(w, CMAC, gmac, CIP, HOST, random.randint(20000, 60000), 8003)
     p = t.connect()

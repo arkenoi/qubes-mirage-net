@@ -19,7 +19,15 @@ val create : max_entries:int -> t
 val remove_connections : t -> Ipaddr.V4.t -> unit
 val reset : t -> unit
 val pp_summary : t Fmt.t
-val translate : t -> Nat_packet.t -> Nat_packet.t option
+
+val translate :
+  t ->
+  Nat_packet.t ->
+  (Nat_packet.t, [ `Untranslated | `TTL_exceeded ]) result
+(** [translate t packet] is [packet] as the table's entry for its flow says.
+    [`Untranslated]: there is none, so the packet may be a new flow's first.
+    [`TTL_exceeded]: there is one, but the packet has no hop left. It is to be
+    dropped, and never to be taken for a new flow's. *)
 
 val add_nat_rule_and_translate :
   t ->
@@ -27,3 +35,7 @@ val add_nat_rule_and_translate :
   action ->
   Nat_packet.t ->
   (Nat_packet.t, string) result
+(** [add_nat_rule_and_translate t ~xl_host action packet] is [packet]
+    translated by a new entry for its flow, or by the one that the flow has
+    by now: another of its packets may have been here first, while the rules
+    waited for the DNS to say if this one may pass. *)

@@ -1185,6 +1185,10 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
     ones; a datagram with a spoofed source address dropped (judged at the
     host, which gets the genuine datagram sent just before it, not the
     spoofed one).
+  - 300 packets with no hop left (TTL 0) of one of the client's 64 UDP
+    flows to the host: none reaches it, and every flow still gets its
+    answers at its own port (taken for a new flow's, as they were, they
+    move that flow to other flows' ports, whose answers it then gets).
   - Firewall rule `drop tcp 8009` enforced.
   - DNS to 10.139.1.1 and 10.139.1.2 answered by QEMU's resolver, and the
     answer comes back from the virtual address; no answer to the same query
@@ -1374,6 +1378,18 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   nothing submitted; 32 in one call. 8 checks; with the statuses stored
   in submission order instead of by operation, 2 fail. The stub has not
   run on Xen.
+- **nat** (`test-nat.sh`, a native build): `netcore/my_nat.ml` with the
+  vendored mirage-nat, for TCP, UDP and ICMP echo, two clients' flows to
+  one server: a new flow's first packet, added and translated, and its
+  answers; a packet with no hop left told apart from one of a flow the
+  table does not have, both ways; a flow that is added again 500 times, as
+  when more of its packets came while the rules waited for the DNS, keeps
+  its port and every other flow its own; one added again with no hop left
+  is refused. 15 checks; without the look-up before mirage-nat's `add`,
+  which draws ports for a flow it knows until one is in use for the same
+  server, 6 fail (500 times later the flow has had 196 ports, and 194 of 499
+  other flows no longer get their answers), and with an expired packet
+  answered as an unknown flow's, 3.
 - **router-plain** (`test-peer.sh router-plain`): the router suite in the
   default configuration, `--client-gro` off, since the suite above runs
   with it on: the same checks, with GRO's replaced by one that nothing was
