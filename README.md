@@ -838,8 +838,9 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   their ways back. Here a connection is one record, made young, evicted and
   removed as one. A full table evicts the oldest connection of the client
   that has the most. A client's connections end, both ways, when its rules
-  change and when its vif goes. A lookup allocates nothing and does not
-  search deeper as the table fills.
+  change and when its vif goes, and a packet that waits for the name in a
+  rule meanwhile is dropped instead of opening another. A lookup allocates
+  nothing and does not search deeper as the table fills.
 - **Robustness**: a client that breaks its netback rings stops only its own
   traffic (netback 2.1.9 logs a malformed request and goes on; a ring
   index out of range is ignored, see the patches); an exception in a background thread is logged and counted, not
@@ -1448,8 +1449,10 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
     each get their answer; one from another server, port or id, or about
     another question, is passed over and the right one after it still
     counts; the ports of the queries and those of the clients' UDP, up to
-    where no port is free. With the waiters found by id alone, 4 of the 7
-    cases fail.
+    where no port is free. And a packet that waits for its name while its
+    client, or the client's rules, change goes nowhere. With the waiters
+    found by id alone, 4 of the 8 cases fail; with the rules' verdict taken
+    as it comes, that last one.
   - `notify`: the service names that the notifications call, for ten
     reasons why there is no uplink and for a network's name of 31
     characters: no longer than qrexec takes, and only its characters.
