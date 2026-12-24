@@ -1338,8 +1338,12 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   restarted once a minute; none of it while frames flow, with nothing to
   send, without link, under PAUSE, or switched off; the NIC is not touched
   for 3 ms after its reset, also when the unikernel ends then, and not
-  started again once it is ending: 34 checks. The driver without the
-  watchdog fails 13 of the first 31.
+  started again once it is ending. After the reset the card has neither
+  its address nor a link until the driver has set it up; a frame half
+  received before it is forgotten. A frame for which there is no memory is
+  dropped and the next ones received, and at the end the card is quiet and
+  given back to the firmware. 38 checks; the driver without the watchdog
+  fails 13 of the first 31.
 - **xenstore** (`test-xenstore.sh`): the vendored XenStore client as
   patched, built natively, against a xenstored in memory
   (`test-xenstore/xs_store.ml`): 20000 writes of a client's frontend state,
