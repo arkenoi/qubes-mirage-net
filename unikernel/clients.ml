@@ -242,9 +242,28 @@ let add_client ~router ~resolver ~addresses ~place ~applied vif client_ip qubesD
 (* Watch XenStore for clients coming and going. *)
 let wait_clients ~router ~resolver qubesDB =
   let clients : Client_vif.t Dao.VifMap.t ref = ref Dao.VifMap.empty in
+  let last_set = ref Dao.VifMap.empty in
   let addresses = Address.create () in
   let applied = ref Ipaddr.V4.Map.empty in
+  let rec serve key ipaddr =
+    Log.info (fun f -> f "add client vif %a with IP %a" Dao.ClientVif.pp key Ipaddr.V4.pp ipaddr);
+    let client, served =
+      Client_vif.serve key ~accept_gso:(client_gso ())
+        (add_client ~router ~resolver ~addresses ~place:(Address.new_place ()) ~applied key ipaddr qubesDB)
+    in
+    clients := Dao.VifMap.add key client !clients;
+    (* dom0 can make the vif again before we have seen that it was gone, and
+       before this one has ended: nothing more may tell us of it then *)
+    Lwt.on_success served (fun made_again ->
+        applied := Ipaddr.V4.Map.remove ipaddr !applied;
+        match Dao.VifMap.find key !clients with
+        | Some current when current == client ->
+            clients := Dao.VifMap.remove key !clients;
+            if made_again then Option.iter (serve key) (Dao.VifMap.find key !last_set)
+        | _ -> ())
+  in
   Dao.watch_clients @@ fun new_set ->
+  last_set := new_set;
   Dao.VifMap.iter
     (fun key client ->
       if not (Dao.VifMap.mem key new_set) then begin
@@ -253,21 +272,5 @@ let wait_clients ~router ~resolver qubesDB =
         Client_vif.stop client
       end)
     !clients;
-  Dao.VifMap.iter
-    (fun key ipaddr ->
-      if not (Dao.VifMap.mem key !clients) then begin
-        Log.info (fun f -> f "add client vif %a with IP %a" Dao.ClientVif.pp key Ipaddr.V4.pp ipaddr);
-        let client, served =
-          Client_vif.serve key ~accept_gso:(client_gso ())
-            (add_client ~router ~resolver ~addresses ~place:(Address.new_place ()) ~applied key ipaddr qubesDB)
-        in
-        clients := Dao.VifMap.add key client !clients;
-        (* dom0 can make the vif again before we have seen that it was gone *)
-        Lwt.on_termination served (fun () ->
-            applied := Ipaddr.V4.Map.remove ipaddr !applied;
-            match Dao.VifMap.find key !clients with
-            | Some current when current == client -> clients := Dao.VifMap.remove key !clients
-            | _ -> ())
-      end)
-    new_set;
+  Dao.VifMap.iter (fun key ipaddr -> if not (Dao.VifMap.mem key !clients) then serve key ipaddr) new_set;
   Lwt.return_unit
