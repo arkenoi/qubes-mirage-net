@@ -42,6 +42,7 @@ let state p =
 let reset () =
   Hashtbl.reset Xs_store.nodes;
   Xs_store.watches := [];
+  Xs_store.open_transactions := [];
   (Xs_store.before := fun _ -> ());
   (Xs_store.refuse := fun _ -> None);
   errors := []
@@ -105,7 +106,8 @@ let send r frame =
 (* What the unikernel holds for its connections *)
 let held () =
   let open Xen_os in
-  Printf.sprintf "%d rings, %d event channels, %d watches, %d sleeps"
+  Printf.sprintf "%d rings, %d event channels, %d watches, %d sleeps, %d transactions"
     (!Xen.mapped - !Xen.unmapped) !Eventchn.bound (List.length !Xs_store.watches) (List.length !Mirage_sleep.sleepers)
+    (List.length !Xs_store.open_transactions)
 
-let nothing = "0 rings, 0 event channels, 0 watches, 0 sleeps"
+let nothing = "0 rings, 0 event channels, 0 watches, 0 sleeps, 0 transactions"

@@ -151,14 +151,14 @@ let send r =
 (* Every state the backend writes, in order *)
 let states = ref []
 
-let serve domid =
+let serve ?(refuse = fun _ -> None) domid =
   reset ();
   (* As xenstored does, which tells us nothing of what dom0 alone may read *)
   (Xs_store.refuse :=
      function
      | Xs_protocol.Request.PathOp (p, Read) when String.starts_with ~prefix:(front domid) p && Xs_store.children (front domid) = []
        -> Some "EACCES"
-     | _ -> None);
+     | r -> refuse r);
   plug domid;
   states := [];
   (Xs_store.before :=
@@ -393,7 +393,25 @@ let fails () =
   check "an error of XenStore's does not lose the vif" (!refused = 1 && failed && send r) "state %s; %s"
     (back_state 5) (held ());
   destroy 5;
-  settle ()
+  settle ();
+  (* or a write, while the vif is offered *)
+  let refused = ref 0 in
+  let refuse = function
+    | Xs_protocol.Request.PathOp (p, Write _) when String.starts_with ~prefix:(back 5 ^ "/feature-") p && !refused = 0 ->
+        incr refused;
+        Some "EIO"
+    | _ -> None
+  in
+  let t, served, _ = serve ~refuse 5 in
+  let after_it = held () in
+  ignore (offered 5);
+  let r = connect 5 in
+  settle ();
+  check "nor does it leave a transaction open" (!refused = 1 && !Xs_store.open_transactions = [] && send r) "%s; then %s" after_it
+    (held ());
+  destroy 5;
+  settle ();
+  removed "a vif that was offered twice" 5 (t, served)
 
 (* dom0 can take the vif away at any time: libxl fails the detach if the
    directory is not gone 10 s after its request, and does not remove it then *)
