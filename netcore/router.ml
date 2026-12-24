@@ -577,12 +577,9 @@ let client_handle_ipv4 ?gso fragments ~(iface : client_link) ~router resolver pa
 let own_resolver t =
   match Uplink.dns t.uplink with d :: _ -> Some d | [] -> Uplink.gateway t.uplink
 
-let is_resolver t ip =
-  match own_resolver t with Some r -> Ipaddr.V4.compare r ip = 0 | None -> false
-
 (* One IPv4 packet from the uplink (raw, from the IP header on). Replies to
-   our own DNS client go to [dns_responses]: from the resolver it asks, port
-   53, to a port it holds. *)
+   our own DNS client go to [dns_responses]: from the resolver and port it
+   asked, to the port it asked from. *)
 let uplink_ipv4 t ~l4_ok raw =
   match verify_from_uplink ~l4_ok t.uplink_frags ~now:(Mirage_mtime.elapsed_ns ()) raw with
   | Error e ->
@@ -592,9 +589,8 @@ let uplink_ipv4 t ~l4_ok raw =
   | Ok None -> Lwt.return_unit
   | Ok (Some (`IPv4 (header, `UDP (udp, payload))))
     when is_uplink_ip t header.Ipv4_packet.dst
-         && My_nat.dns_port t.nat udp.Udp_packet.dst_port
-         && udp.Udp_packet.src_port = 53
-         && is_resolver t header.Ipv4_packet.src ->
+         && My_nat.dns_answer t.nat ~src:header.Ipv4_packet.src
+              ~src_port:udp.Udp_packet.src_port ~dst_port:udp.Udp_packet.dst_port ->
       Lwt_mvar.put t.dns_responses (udp, Cstruct.to_string payload)
   | Ok (Some packet) -> ipv4_from_uplink t packet
 

@@ -851,8 +851,10 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   packet that reaches it with a matching protocol and port, whatever the
   destination (fail closed), and an `accept` rule with one accepts
   nothing; the other rules still apply, whereas Qubes' Linux firewall
-  then blocks all of the qube's traffic. Replies to the router's
-  own DNS client are accepted only from its resolver's port 53. Messages a
+  then blocks all of the qube's traffic. A reply to the
+  router's own DNS client counts only from the resolver and the port that
+  were asked, at the port the query left from, with its id and its question;
+  the lookup goes on waiting after anything else. Messages a
   client or the LAN can trigger per packet are logged at debug level, or
   only the first time and then one in 1024; for the libraries on the packet
   path (ARP, Ethernet, IPv4 and its fragments, ICMP, UDP, NAT, the DNS
@@ -1440,6 +1442,12 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
     `specialtarget=dns` with and without `proto=` and `dstports=`,
     addresses, ports, ICMP types, names, gaps in the numbers, and what
     makes the rules a refusal of everything.
+  - `dns`: the lookups for rules with a name. Two that are out with one id
+    each get their answer; one from another server, port or id, or about
+    another question, is passed over and the right one after it still
+    counts; the ports of the queries and those of the clients' UDP, up to
+    where no port is free. With the waiters found by id alone, 4 of the 7
+    cases fail.
 - **nat** (`test-nat.sh`, a native build): `netcore/nat_table.ml` against a
   plain model, a list of connections by age: 200,000 random operations on a
   small table (translated both ways, added, evicted, removed), the same
@@ -1916,12 +1924,11 @@ Left open (documented, judged not worth an untestable change):
 - From the third round: while the router's own lookup of a `dsthost=` name
   gets no answer (a silent resolver), every client packet that reaches the
   rule sends its own query and waits up to 5 s, at most 256 of a client's
-  at once (since 2026-12-15: the cap on a client's waiting frames); replies are matched by DNS id alone, so of two lookups in flight
-  with the same id one times out (and its packets are dropped). A name
+  at once (since 2026-12-15: the cap on a client's waiting frames). A name
   that does not exist costs one query: the answer is cached. Inherited
   from qubes-mirage-firewall; below 12% free memory all traffic is dropped
   until it recovers. The QEMU suites have no `dsthost=` rule, nor a
-  resolver of their own, to test a change with.
+  resolver of their own; `test-netcore.sh dns` has both.
 
 - From the review of the notifications, in the qrexec copy (no test here
   runs it: it needs Xen): a call's vchan waits for its peer to connect with

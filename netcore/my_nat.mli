@@ -17,8 +17,14 @@ val free_udp_port :
   dst:Ipaddr.V4.t ->
   dst_port:int ->
   int * (unit -> unit)
+(** [free_udp_port t ~src ~dst ~dst_port] is a port for a query of our own,
+    from [src] to the server [dst], and what gives it back. No connection to
+    that server has it, and no new one gets it until then. *)
 
-val dns_port : t -> int -> bool
+val dns_answer : t -> src:Ipaddr.V4.t -> src_port:int -> dst_port:int -> bool
+(** Whether a UDP packet from the uplink can be the answer to such a query: it
+    comes from where the query with the port [dst_port] went. *)
+
 val create : max_entries:int -> t
 val remove_connections : t -> Ipaddr.V4.t -> unit
 (** Those of the client with this address, both ways. *)

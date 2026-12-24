@@ -5,6 +5,11 @@
 
 let () = Mirage_crypto_rng.(set_default_generator (create ~seed:"always the same" (module Fortuna)))
 
+(* the ports and ids drawn from now on are those drawn after the last call
+   with this seed *)
+let same_draws ?(seed = "the same again") () =
+  Mirage_crypto_rng.(set_default_generator (create ~seed (module Fortuna)))
+
 let failures = ref 0
 let bad fmt = Printf.ksprintf (fun s -> incr failures; Printf.printf "FAIL %s\n%!" s) fmt
 
