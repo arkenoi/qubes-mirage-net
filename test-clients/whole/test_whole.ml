@@ -101,6 +101,17 @@ let one_client () =
   let r = connect 5 in
   let p = port_on_the_lan 5 r in
   check "it comes back" (p <> None && receiver () = 5) "%s; its answers to dom%d" (shown p) (receiver ());
+  (* its flow is one that new rules have to allow anew *)
+  let as_before = port_on_the_lan 5 r in
+  rule 0 "action=accept proto=udp";
+  let other = port_on_the_lan 5 r in
+  check "its rules change: its flows go" (as_before = p && other <> None && other <> p) "%s, %s, then %s" (shown p) (shown as_before)
+    (shown other);
+  close 5;
+  rule 0 "action=accept";
+  let r = connect 5 in
+  let last = port_on_the_lan 5 r in
+  check "or while it is closed" (last <> None && last <> other) "%s, then %s" (shown other) (shown last);
   r
 
 (* An HVM's stub domain (5) and the HVM itself (6) *)
