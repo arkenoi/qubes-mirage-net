@@ -212,7 +212,9 @@ outlives the vif),
 `patches/mirage-xen-9.0.1-sleepers.patch` (new sleeps armed on every
 main-loop iteration), `patches/mirage-xen-9.0.1-copy-batch.patch`
 (`Xen.Import.copy_batch`: up to 32 grant copies in one GNTTABOP_copy
-hypercall, a status each), `patches/shared-memory-ring-3.2.1-indices.patch`
+hypercall, a status each), `patches/mirage-xen-9.0.1-end-access.patch`
+(the end of a grant does not wait in a loop for a peer that has just taken
+the page), `patches/shared-memory-ring-3.2.1-indices.patch`
 (ring indices bounded and wrapped) and
 `patches/shared-memory-ring-3.2.1-take-requests.patch` (requests taken
 without re-arming req_event) and
@@ -1448,7 +1450,10 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   failing; 33 operations, short arrays and a negative count refused with
   nothing submitted; 32 in one call. 8 checks; with the statuses stored
   in submission order instead of by operation, 2 fail. The stub has not
-  run on Xen.
+  run on Xen. And the end of a grant, cut from the same file, against a
+  peer that takes the page between the look at the flags and the exchange:
+  "still in use" at once, and after 16 rounds whatever the flags do. 7
+  checks; without `patches/mirage-xen-9.0.1-end-access.patch` 3 fail.
 - **nat** (`test-nat.sh`, a native build): `netcore/my_nat.ml` with the
   vendored mirage-nat, for TCP, UDP and ICMP echo, two clients' flows to
   one server: a new flow's first packet, added and translated, and its
@@ -2160,6 +2165,7 @@ changes that break them.
   `patches/mirage-net-xen-2.1.9-unanswered.patch`,
   `patches/mirage-net-xen-2.1.9-again.patch`,
   `patches/mirage-xen-9.0.1-sleepers.patch`,
+  `patches/mirage-xen-9.0.1-end-access.patch`,
   `patches/mirage-solo5-0.10.0-sleepers.patch`,
   `patches/shared-memory-ring-3.2.1-indices.patch`,
   `patches/charrua-client-2.1.1-server-id.patch`: changes to

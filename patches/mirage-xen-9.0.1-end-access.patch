@@ -1,0 +1,57 @@
+mirage-xen 9.0.1 (as patched by mirage-xen-9.0.1-copy-batch.patch): the end
+of a grant does not wait in a loop for the peer.
+
+For qubes-mirage-net, applied by unikernel/Makefile.user after the
+copy-batch patch. gnttab_end_access read the grant's flags once and tried
+the exchange with that value until it matched. When Xen marked the page as
+in use between the two (the peer maps or copies it just then), the value
+did not match again until the peer was done, and the unikernel, which has
+one CPU, stood still in C for as long. Now each round looks at the flags
+the exchange found and answers "still in use" when they say so, and after
+16 rounds in any case. Every caller takes that answer already: it is what a
+page in use at the first look gives. Export.end_access and Export.unshare
+ask again after 10 s and keep the page and its reference until then. Here
+only the vchans of qrexec end grants; the netback grants nothing.
+Tested by scripts/test-copy-batch.sh; the moment itself was not seen on Xen.
+
+diff -ruN a/lib/bindings/gnttab.c b/lib/bindings/gnttab.c
+--- a/lib/bindings/gnttab.c
++++ b/lib/bindings/gnttab.c
+@@ -493,22 +493,31 @@
+ 
+ /*
+  * Returns false if revoking access failed due to the pages still being in use.
++ *
++ * Patched for qubes-mirage-net: a failed exchange says what the flags are now,
++ * and that is looked at in the next round. The flags read before it were
++ * compared again until they matched, so when the peer began to use the page
++ * between the two, everything stood still until it was done with it. After
++ * END_ACCESS_ROUNDS the answer is false too: the caller asks again later and
++ * keeps the page until then.
+  */
++#define END_ACCESS_ROUNDS 16
++
+ static bool gnttab_end_access(grant_ref_t ref)
+ {
+     assert(ref >= GNTTAB_NR_RESERVED_ENTRIES && ref < NR_GRANT_TABLE_ENTRIES);
+     uint16_t *pflags = &gnttab_table[ref].flags;
+     uint16_t flags, nflags;
+-    bool rc = true;
++    bool rc = false;
+ 
+     nflags = *pflags;
+-    do {
++    for (int i = 0; i < END_ACCESS_ROUNDS && !rc; i++) {
+         flags = nflags;
+-        if (flags & (GTF_reading | GTF_writing)) {
+-            rc = false;
++        if (flags & (GTF_reading | GTF_writing))
+             break;
+-        }
+-    } while (atomic_sync_cmpxchgw(pflags, flags, 0) != flags);
++        nflags = atomic_sync_cmpxchgw(pflags, flags, 0);
++        rc = nflags == flags;
++    }
+ 
+     DPRINTF(2, "(ref = 0x%x) = %d\n", ref, rc);
+     return rc;
