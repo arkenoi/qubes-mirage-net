@@ -265,6 +265,20 @@ let no_copies () =
   if dropped () <> 1 then bad "%d frames of clients counted at the end, not 1" (dropped ());
   "when memory is short no frame is copied from the card's ring or a client's, and the first after it is"
 
+(* No packet asks the guard for a frame that holds none (ARP, or a protocol
+   that we do not know), so it is asked now and then for the frame itself. *)
+let no_packets () =
+  let w = make () in
+  let accepted n = List.length (List.filter Fun.id (List.init n (fun _ -> Router.accepts_client_frame w.router))) in
+  let before = !(w.looks) in
+  if accepted 1_000 <> 1_000 then bad "a frame is refused though there is memory";
+  let asked = !(w.looks) - before in
+  if asked < 25 || asked > 40 then bad "1,000 frames without a packet: the guard is asked %d times" asked;
+  w.memory := false;
+  let more = accepted 1_000 in
+  if more > 32 then bad "%d frames without a packet are accepted once memory is short" more;
+  "frames that hold no packet: the guard is asked for one in 33, and none is copied once memory is short"
+
 (* who is gone does not hold on to anything *)
 let gone () =
   let w = make () in
@@ -349,5 +363,5 @@ let () =
       case ("fragments " ^ name) f;
       Fragment_cache.clear_all ())
     [ ("whole", whole); ("peaks", peaks); ("refused", refused); ("others", others); ("overlap", overlap);
-      ("time", time); ("short", short); ("no copies", no_copies); ("gone", gone); ("limits", limits) ];
+      ("time", time); ("short", short); ("no copies", no_copies); ("no packets", no_packets); ("gone", gone); ("limits", limits) ];
   finish ()

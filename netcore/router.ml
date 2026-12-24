@@ -69,6 +69,7 @@ type t = {
   mutable uplink_frags : Fragment_cache.t;
   memory_ok : unit -> bool;
   mutable short : bool; (* its last answer was no *)
+  mutable unasked : int; (* frames accepted since it was last asked *)
   dns_responses : (Udp_packet.t * string) Lwt_mvar.t;
   counters : counters;
   gro : Gro.t option; (* coalescing toward clients, EXPERIMENTAL *)
@@ -129,15 +130,22 @@ let is_internal t ip =
 let memory_ok t =
   let ok = t.memory_ok () in
   t.short <- not ok;
+  t.unasked <- 0;
   if not ok then Fragment_cache.clear_all ();
   ok
 
 (* Asked before a frame is copied out of the card's ring or a client's: while
    memory is short a frame gets no buffer. One that is only dropped later has
    used up memory all the same, until the next collection, and the frames
-   between two of them (100 ms) used up what was left. Costs nothing while
-   the guard's last answer was yes: the packet asks it then. *)
-let accepts_frame t = (not t.short) || memory_ok t
+   between two of them (100 ms) used up what was left. While the guard's last
+   answer was yes, the packet asks it again itself; a frame that holds none
+   does not, so it is asked here once 32 frames have come without that. *)
+let accepts_frame t =
+  if t.short || t.unasked >= 32 then memory_ok t
+  else begin
+    t.unasked <- t.unasked + 1;
+    true
+  end
 
 let accepts_client_frame t =
   accepts_frame t
@@ -173,6 +181,7 @@ let create ?(gro = false) ~config ~nat ~uplink ~memory_ok () =
       uplink_frags = Fragment_cache.create ~accept:(fun _ -> false) ~dropped:ignore;
       memory_ok;
       short = false;
+      unasked = 0;
       dns_responses = Lwt_mvar.create_empty ();
       counters =
         { bad_checksum = 0; unparseable = 0; dns_redirected = 0; gso_frames = 0; gso_refused = 0; gro_frames = 0;
