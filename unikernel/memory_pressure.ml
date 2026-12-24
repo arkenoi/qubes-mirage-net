@@ -7,12 +7,11 @@
    at or below 25% free, run a full major GC (at most once every 5 s,
    longer, up to 60 s, while they free nothing; 1 s while critical; below
    12% free, critical at once and at most every 100 ms: see
-   memory_policy.ml), and, if that leaves less than 12% free, a compaction
-   (at most once a second); if still below 12% free, report critical, and
+   memory_policy.ml), and, if that leaves 25% or less free, a compaction
+   (at most once a second); if then below 12% free, report critical, and
    client and uplink packets are dropped until memory recovers. Under QEMU
-   the OCaml
-   heap stays near 2 MB (scripts/test-virtio.sh); the NIC's rings and
-   buffers (about 1.5 MB) are bigarrays outside it. The NAT table
+   the OCaml heap stays near 2 MB (scripts/test-virtio.sh); the NIC's rings
+   and buffers (about 1.5 MB) are bigarrays outside it. The NAT table
    (--nat-table-size) and fragment caches (256 KB per link) bound the
    rest.
 

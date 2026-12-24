@@ -5,9 +5,10 @@
    log once for every packet it sends. For their sources, info and warning
    messages are passed on the first time and then one in 1024 (per source).
    Netback 2.1.9 logs each malformed request a client puts on its rings at
-   warning or error level (its info messages are about connections): for
-   its sources, warnings and errors are limited the same way. Debug
-   messages, and every other source, pass as they are. *)
+   warning or error level: for its sources, warnings and errors are limited
+   the same way. Its info messages, a few for each connection, pass: a
+   client decides how many connections it makes, but client_vif.ml pauses
+   between them. Debug messages, and every other source, pass as they are. *)
 
 let packet_sources =
   [ "ARP"; "ethernet"; "ipv4"; "ipv4-fragments"; "icmpv4"; "udp"; "nat"; "nat-rewrite"; "dns_client" ]

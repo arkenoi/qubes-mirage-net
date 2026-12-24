@@ -816,12 +816,15 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   again at once, but one that has closed five times without a connection of
   a minute waits like that too: each connection costs as much as one that
   fails. A pause ends when dom0 takes the vif away. dom0 owns the vif's
-  XenStore directory; it is removed here only when dom0 takes the vif away
-  and waits for that, a second after our `Closed`. Of several vifs with one
-  address (an HVM and its stub domain, a qube started again before its old
-  vif is gone) the one that came last has it, to send and to receive; when
-  it ends, the one that came last of the others. One that closes and
-  connects again keeps its place (`unikernel/address.ml`).
+  XenStore directory; it is removed here only when dom0 takes the vif
+  away and waits for that, a second after our `Closed`, or when the
+  frontend's `state` is gone: when dom0 destroys the client, but a
+  client that removes that key itself also ends its vif, until dom0
+  attaches it again. Of several vifs with one address (an HVM and its
+  stub domain, a qube started again before its old vif is gone) the one
+  that came last has it, to send and to receive; when it ends, the one
+  that came last of the others. One that closes and connects again keeps
+  its place (`unikernel/address.ml`).
   The Qubes firewall rules for each client come from QubesDB
   (`/qubes-firewall/<ip>`) and are re-read on change; the client's
   connections in the NAT table are dropped when its rules are no longer
