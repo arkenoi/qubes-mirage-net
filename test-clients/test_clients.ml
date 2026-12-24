@@ -284,8 +284,17 @@ let one_connection () =
   check "its client is destroyed" (written () = "2,4,6") "states written: %s; %s" (written ()) (held ());
   removed "a client destroyed" 5 (t, served)
 
+(* Seconds until the vif is offered again (InitWait), up to 100 *)
+let offered domid =
+  let rec go n =
+    settle ();
+    if back_state domid = "2" || n = 100 then n else begin Mirage_sleep.pass second; go (n + 1) end
+  in
+  go 0
+
 (* The frontend's driver is loaded again: it closes, waiting for our end at
-   each step as Linux' and Windows' do, and comes back *)
+   each step as Linux' and Windows' do, and comes back. Each connection
+   lasts a minute here. *)
 let comes_back () =
   let t, served, _ = serve 5 in
   let r = ref (connect 5) in
@@ -294,6 +303,7 @@ let comes_back () =
   let ok = ref (send !r) and cycles = ref 0 and at = ref "" in
   let expect s = if !ok && back_state 5 <> s then begin ok := false; at := Printf.sprintf "state %s, not %s" (back_state 5) s end in
   while !ok && !cycles < 20 do
+    Mirage_sleep.pass (Int64.mul 60L second);
     List.iter (fun (theirs, ours) -> front_state 5 theirs; settle (); expect ours) [ ("5", "5"); ("6", "6"); ("1", "2") ];
     r := connect 5;
     settle ();
@@ -308,7 +318,28 @@ let comes_back () =
   front_state 5 "6"; settle ();
   destroy 5;
   settle ();
-  removed "a client destroyed once it has closed" 5 (t, served)
+  removed "a client destroyed once it has closed" 5 (t, served);
+  (* one that does nothing else *)
+  let t, _, _ = serve 5 in
+  let close () = List.iter (fun s -> front_state 5 s; settle ()) [ "5"; "6"; "1" ] in
+  let pauses n = List.init n (fun _ -> ignore (connect 5); settle (); close (); offered 5) in
+  let show l = String.concat "," (List.map string_of_int l) in
+  let first = pauses 13 in
+  check "closes that follow each other: a pause after the fifth" (first = [ 0; 0; 0; 0; 0; 1; 2; 4; 8; 16; 32; 60; 60 ]) "%s s"
+    (show first);
+  let r = connect 5 in
+  settle ();
+  let read = send r in
+  Mirage_sleep.pass (Int64.mul 60L second);
+  close ();
+  let n = offered 5 in
+  let next = pauses 6 in
+  check "after a connection of a minute, at once again" (read && n = 0 && next = [ 0; 0; 0; 0; 1; 2 ]) "%d, then %s s" n (show next);
+  destroy 5;
+  settle ();
+  Mirage_sleep.pass second;
+  Client_vif.stop t;
+  settle ()
 
 (* Before it ever connected, or while it was closed; dom0 taking the vif
    away from a client that goes on; and dom0 not waiting for us *)
@@ -344,14 +375,6 @@ let goes () =
   Mirage_sleep.pass second;
   settle ();
   check "a vif that dom0 made again meanwhile stays" (back_state 5 = "1") "state %s" (back_state 5)
-
-(* Seconds until the vif is offered again (InitWait), up to 100 *)
-let offered domid =
-  let rec go n =
-    settle ();
-    if back_state domid = "2" || n = 100 then n else begin Mirage_sleep.pass second; go (n + 1) end
-  in
-  go 0
 
 (* A client whose connections fail *)
 let fails () =

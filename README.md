@@ -812,7 +812,10 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   back (`unikernel/client_vif.ml`). A connection that fails (rings that
   cannot be mapped, say) is given back and the vif served again after 1 s,
   doubled each time up to 60 s, 1 s again after a connection of a minute;
-  the client has to close its end first. A pause ends when dom0 takes the
+  the client has to close its end first. A client that closes is served
+  again at once, but one that has closed five times without a connection of
+  a minute waits like that too: each connection costs as much as one that
+  fails. A pause ends when dom0 takes the
   vif away. dom0 owns the vif's XenStore
   directory; it is removed here only when dom0 takes the vif away and
   waits for that, a second after our `Closed`. Of several vifs with one
@@ -1311,7 +1314,7 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   logged, leaves the clients as they are and has them looked at again a
   second later (the unikernel ended before: 8 of 14 checks fail). And one
   vif from connection to connection, the test playing its frontend: it
-  connects, sends, and is destroyed; closes and comes back 20 times;
+  connects, sends, and is destroyed; closes and comes back 20 times, and again and again without a pause of its own;
   goes before it has connected, or once it has closed; is detached, in each
   state it can be in, the pause after a failure among them; and fails to
   connect again and again. What dom0 and the client see in
