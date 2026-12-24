@@ -1791,28 +1791,39 @@ cmd_rollback() {
     restart_mirage_fws ${clients}
 }
 
+# For uninstall: the qubes there are, in its ${list}; none may be on VM.
+list_unused() {
+    list=$(qvm-ls --raw-data --fields NAME,NETVM,KERNEL) || die "could not list the qubes; nothing was removed"
+    users=$(awk -F'|' -v n="${VM}" '$2 == n {print $1}' <<<"${list}" | tr '\n' ' ')
+    [ -z "${users}" ] || die "still on ${VM}: ${users}- $0 rollback first, or give them another netvm; nothing was removed"
+}
+there() { cut -d'|' -f1 <<<"${list}" | grep -qxF -- "${VM}"; }
+
 # Removes what install, switch and the reports left in dom0. Not while VM
 # is in use or would start with dom0: that needs a rollback first. Run
 # again, it removes what an earlier one could not.
 cmd_uninstall() {
-    local yes="" ok="" list users f
+    local yes="" ok="" list users auto f
     case "${1:-}" in "") ;; --yes) yes=1 ;; *) die "uninstall [--yes]" ;; esac
     if [ -e "${TRIALF}" ] || [ -e "${STATE}/clients" ]; then
         die "a trial or a switch is not over: $0 rollback first; nothing was removed"
     fi
-    # a qvm-ls that fails (qubesd restarting) must not read as "none"
-    list=$(qvm-ls --raw-data --fields NAME,NETVM,KERNEL) || die "could not list the qubes; nothing was removed"
-    users=$(awk -F'|' -v n="${VM}" '$2 == n {print $1}' <<<"${list}" | tr '\n' ' ')
-    [ -z "${users}" ] || die "still on ${VM}: ${users}- $0 rollback first, or give them another netvm; nothing was removed"
-    if qvm-check --quiet --running "${VM}" 2>/dev/null || [ "$(qvm-prefs "${VM}" autostart 2>/dev/null)" = True ]; then
-        die "${VM} runs, or starts with dom0: $0 rollback first; nothing was removed"
+    # every "no" here is read from a list that was got: a tool that fails
+    # (qubesd restarting) must not read as "no such qube" or "none"
+    list_unused
+    if there; then
+        auto=$(qvm-prefs "${VM}" autostart) || die "could not read whether ${VM} autostarts; nothing was removed"
+        if [ "${auto}" = True ] || qvm-check --quiet --running "${VM}" 2>/dev/null; then
+            die "${VM} runs, or starts with dom0: $0 rollback first; nothing was removed"
+        fi
     fi
     echo "to remove: qube ${VM} (its kernelopts and NIC assignment too), ${KDIR}, ${POLICY}, ${STATE} (the saved reports too)"
     if [ -z "${yes}" ]; then
         read -r -p "Proceed? [y/N] " ok || true
         [ "${ok}" = y ] || [ "${ok}" = Y ] || die "nothing was removed"
     fi
-    if qvm-check --quiet "${VM}" 2>/dev/null; then
+    list_unused   # the question may have stood for long
+    if there; then   # (qubesd refuses to remove one that runs)
         run qvm-remove --quiet --force "${VM}" || die "${VM} could not be removed; the rest was left as it is"
     fi
     sudo rm -f -- "${POLICY}" "${POLICY}.new" "${SWITCHED}" "${SWITCHED}.new"
