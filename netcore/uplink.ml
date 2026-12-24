@@ -12,14 +12,16 @@
    dropped. While they all wait, only a hop that has answered before, the
    gateway or a resolver is looked up (and the packet still dropped), so a
    client probing dead addresses cannot have the router broadcast for every
-   address of the LAN prefix either. Re-addressing empties the ARP cache (the LAN may have changed)
-   and drops the packets still waiting; so does a link going down (the
-   cable may come back on another network with the same addresses). *)
+   address of the LAN prefix either. How many new ones are looked up in a
+   second and how many hosts are remembered is limited too (neighbours.ml).
+   Re-addressing empties the ARP cache (the LAN may have changed) and drops
+   the packets still waiting; so does a link going down (the cable may come
+   back on another network with the same addresses). *)
 
 open Lwt.Syntax
 module N = Igc.Nic
 module E = Ethernet.Make (N)
-module A = Arp.Make (E)
+module A = Neighbours.Make (E)
 module I = Static_ipv4.Make (E) (A)
 module U = Udp.Make (I)
 module Icmp = Icmpv4.Make (I)
@@ -57,11 +59,9 @@ type t = {
   mutable link_down_drops : int;
   mutable write_errors : int;
   mutable icmp_inflight : int; (* echo replies being sent *)
-  known_hops : (Ipaddr.V4.t, unit) Hashtbl.t; (* hops that answered ARP since the last re-addressing *)
 }
 
 let max_pending_arp = 64
-let max_known_hops = 1024
 let max_icmp_inflight = 16
 let nic t = t.nic
 let mac t = N.mac t.nic
@@ -97,7 +97,7 @@ let connect ?qemu_igb ?rx_test ?idle_poll_ms () =
   let dhcp = Igc.Dhcp.create ~mac:(N.mac nic) ~send in
   let t =
     { nic; eth; arp; dhcp; stack = None; pending_arp = 0; arp_drops = 0; readdressed = Lwt_condition.create ();
-      link_down_drops = 0; write_errors = 0; icmp_inflight = 0; known_hops = Hashtbl.create 64 }
+      link_down_drops = 0; write_errors = 0; icmp_inflight = 0 }
   in
   N.on_link_change nic (function
     | None ->
@@ -107,7 +107,6 @@ let connect ?qemu_igb ?rx_test ?idle_poll_ms () =
         Option.iter
           (fun s ->
             Lwt_condition.broadcast t.readdressed ();
-            Hashtbl.reset t.known_hops;
             Lwt.async (fun () ->
                 Lwt.catch
                   (fun () -> A.set_ips t.arp [ Ipaddr.V4.Prefix.address s.addr.cidr ])
@@ -127,7 +126,7 @@ let set_addr t (a : addr) =
   (* A.set_ips starts a fresh ARP state, forgetting pending queries without
      waking their waiters: wake ours first. *)
   Lwt_condition.broadcast t.readdressed ();
-  Hashtbl.reset t.known_hops;
+  A.pin t.arp (Option.to_list a.gateway @ a.dns @ [ ip ]);
   let* () = A.set_ips t.arp [ ip ] in
   let* i = I.connect ~cidr:a.cidr ?gateway:a.gateway t.eth t.arp in
   let* udp = U.connect i in
@@ -196,32 +195,20 @@ let send_ipv4 ?tso_mss t ~dst ~size fill =
                    Log.warn (fun m -> m "uplink write: %s (%d so far)" e t.write_errors));
             Lwt.return_unit
           in
-          let resolved mac =
-            if Hashtbl.length t.known_hops < max_known_hops then Hashtbl.replace t.known_hops hop ();
-            write mac
-          in
           let drop_full () =
             t.arp_drops <- t.arp_drops + 1;
             if t.arp_drops land 1023 = 1 then
-              Log.warn (fun m -> m "ARP queue full, dropping (%d so far)" t.arp_drops);
+              Log.warn (fun m -> m "too many LAN addresses to look up, dropping (%d so far)" t.arp_drops);
             Lwt.return_unit
           in
           let full = t.pending_arp >= max_pending_arp in
-          let same a b = Ipaddr.V4.compare a b = 0 in
-          let known () =
-            Option.fold ~none:false ~some:(same hop) s.addr.gateway
-            || List.exists (same hop) s.addr.dns
-            || Hashtbl.mem t.known_hops hop
-          in
-          (* A.query on an address it does not know adds a cache entry and
-             broadcasts for it (six times over about 8 s), even if the packet
-             is then dropped: with every slot taken, only known hops are
-             asked for. *)
-          if full && not (known ()) then drop_full ()
+          (* A look-up of an address that is not known broadcasts for it six
+             times over about 8 s, even if the packet is then dropped. *)
+          if not (A.may_ask t.arp ~full hop) then drop_full ()
           else
-          let q = A.query t.arp hop in
+          let q = A.ask t.arp hop in
           match Lwt.state q with
-          | Lwt.Return (Ok mac) -> resolved mac (* cached *)
+          | Lwt.Return (Ok mac) -> write mac (* cached *)
           | Lwt.Return (Error _) | Lwt.Fail _ ->
               Log.debug (fun m -> m "ARP for %a failed" Ipaddr.V4.pp hop);
               Lwt.return_unit
@@ -240,7 +227,7 @@ let send_ipv4 ?tso_mss t ~dst ~size fill =
                       Lwt.return_unit)
                 in
                 match r with
-                | `Mac mac -> resolved mac
+                | `Mac mac -> write mac
                 | `Unresolved ->
                     Log.debug (fun m -> m "ARP for %a: no answer" Ipaddr.V4.pp hop);
                     Lwt.return_unit

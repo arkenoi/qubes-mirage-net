@@ -90,7 +90,9 @@ entries, two per connection, about 2.5 MB when full by estimate); the
 fragments that wait for the rest of their packet
 (`netcore/fragment_cache.ml`: 64 packets and 256 KB per link, 1 MB in all,
 counted with what it takes to keep each of them, for 10 seconds; and none
-while the memory guard below drops traffic); at most 1024 frames from the
+while the memory guard below drops traffic); the ARP cache
+(`netcore/neighbours.ml`: 1024 hosts of the LAN, about 350 KB); at most
+1024 frames from the
 uplink in flight, 64 packets waiting for ARP (so at most 64 lookups of
 addresses that have not answered before), 16 echo replies, and 256 frames
 waiting on each client's ring. Each frame from a client is handled on its own thread
@@ -782,7 +784,15 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   hop in the ARP cache is used at once; at most 64 packets wait for
   unresolved ones, and while 64 wait, only the gateway, the resolvers and
   hosts that have answered before are looked up (so a client probing dead
-  addresses cannot make the router broadcast for each). The cost: a client
+  addresses cannot make the router broadcast for each). Nor is it for
+  addresses at which somebody answers, or for hosts of the LAN that ping
+  us, each with an address it made up: addresses not known are looked up
+  50 times a second at most, 100 at once, for clients' packets, and as
+  often for our answers to pings, and packets beyond that are dropped
+  (`arp_drops`); and of the hosts found, which are kept for 20 minutes,
+  the one not used for the longest time is forgotten for the 1025th. The
+  gateway and the resolvers are looked up without a limit and never
+  forgotten. The cost of the 64: a client
   that keeps 64 lookups of dead addresses going (64 packets every 8 s or
   so) keeps every client from reaching LAN hosts not yet known; the
   gateway, the resolvers and known hosts still work. A new address
@@ -1394,6 +1404,13 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
     without payload, beyond the longest packet, or with a source address
     that is not the sender's; another client's packets in part and the
     server's complete all the same; nothing waits while memory is short.
+  - `arp`: 65,000 pings from the LAN from as many addresses, each of which
+    answers ARP (at most 400 KB in use for them, 10 MB before), and a client
+    that sends to random addresses: 50 looked up a second, the gateway, the
+    resolver and the hosts in use known all the while, neither at the
+    expense of the other; which host is forgotten, never one that a packet
+    waits for; a new host is asked for once and gets the packet that
+    waited, 60 at once do; answers that nobody asked for are not learned.
 - **nat** (`test-nat.sh`, a native build): `netcore/my_nat.ml` with the
   vendored mirage-nat, for TCP, UDP and ICMP echo, two clients' flows to
   one server: a new flow's first packet, added and translated, and its
