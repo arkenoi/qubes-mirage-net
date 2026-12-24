@@ -8,7 +8,7 @@ module Log = (val Logs.src_log src : Logs.LOG)
 
 type action = [ `NAT | `Redirect of Mirage_nat.endpoint ]
 
-module Nat = Mirage_nat_lru
+module Nat = Nat_table
 
 module S = Set.Make (struct
   type t = int
@@ -16,40 +16,42 @@ module S = Set.Make (struct
   let compare (a : int) (b : int) = compare a b
 end)
 
+type side = Nat.side = Client | Uplink
+
+(* [table]: as the clients' packets see it, [uplink]: as the uplink's do *)
 type t = {
-  mutable table : Nat.t;
+  table : Nat.t;
+  uplink : Nat.t;
   mutable udp_dns : S.t;
   last_resort_port : int;
-  sizes : int * int * int;
 }
 
-(* Ports from the crypto RNG, which the unikernel seeds before it starts, so
-   that neither clients nor the LAN can predict NAT or DNS source ports.
-   The QEMU test build has no RNG: stdlib Random there. *)
-let pick_port () =
-  let n =
-    match Mirage_crypto_rng.generate 2 with
-    | s -> String.get_uint16_be s 0
-    | exception (Mirage_crypto_rng.Unseeded_generator | Mirage_crypto_rng.No_default_generator) ->
-        Random.int 0x10000
-  in
-  1024 + (n mod (0xffff - 1024))
+(* [bytes] of the crypto RNG, which the unikernel seeds before it starts, so
+   that neither clients nor the LAN can predict NAT or DNS source ports, nor
+   the table's hash. The QEMU test build has no RNG: stdlib Random there. *)
+let random bytes =
+  match Mirage_crypto_rng.generate bytes with
+  | s -> s
+  | exception (Mirage_crypto_rng.Unseeded_generator | Mirage_crypto_rng.No_default_generator) ->
+      String.init bytes (fun _ -> Char.chr (Random.int 0x100))
+
+let pick_port () = 1024 + (String.get_uint16_be (random 2) 0 mod (0xffff - 1024))
 
 (* One connection takes two entries (request and response keys). This is
    the whole system's table: every client qube sits behind one firewall
-   qube, so one address. *)
+   qube, so one address. A full table takes from the client that has the
+   most, here always that firewall. *)
 let create ~max_entries =
   let tcp_size = 3 * max_entries / 4 in
   let udp_size = max_entries - tcp_size in
   let icmp_size = max 100 (max_entries / 64) in
+  Nat.seed_hash (Int64.to_int (String.get_int64_le (random 8) 0));
   let table = Nat.empty ~tcp_size ~udp_size ~icmp_size in
   let last_resort_port = pick_port () in
-  { table; udp_dns = S.empty; last_resort_port; sizes = (tcp_size, udp_size, icmp_size) }
+  { table; uplink = Nat.of_side Uplink table; udp_dns = S.empty; last_resort_port }
 
 (* Forget every translation, e.g. after the uplink address changed. *)
-let reset t =
-  let tcp_size, udp_size, icmp_size = t.sizes in
-  t.table <- Nat.empty ~tcp_size ~udp_size ~icmp_size
+let reset t = Nat.reset t.table
 
 let pick_free_port t proto =
   let rec go retries =
@@ -84,8 +86,10 @@ let free_udp_port t ~src ~dst ~dst_port =
 
 let dns_port t port = S.mem port t.udp_dns || port = t.last_resort_port
 
-let translate t packet =
-  match Nat.translate t.table packet with
+let of_side t = function Client -> t.table | Uplink -> t.uplink
+
+let translate t ~from packet =
+  match Nat.translate (of_side t from) packet with
   | Error ((`Untranslated | `TTL_exceeded) as e) ->
       Log.debug (fun f ->
           f "Failed to NAT %a: %a" Nat_packet.pp packet Mirage_nat.pp_error e);
@@ -113,7 +117,7 @@ let add_new_flow t ~xl_host action packet =
       Log.debug (fun f -> f "Updated NAT table: %a" Nat.pp_summary t.table);
       Result.map_error
         (fun _ -> "No NAT entry, even after adding one!")
-        (translate t packet)
+        (translate t ~from:Client packet)
 
 (* [Nat.add] is only for a flow the table does not know. One it knows
    already has its port; [Nat.add] would draw others for it, refuse each
