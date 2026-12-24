@@ -3,8 +3,12 @@
    and the clock (clock.ml). Nothing runs by itself: [turn] until
    nothing more happens, [wait] for time to pass. *)
 
+let () = Mirage_crypto_rng.(set_default_generator (create ~seed:"always the same" (module Fortuna)))
+
 let failures = ref 0
 let bad fmt = Printf.ksprintf (fun s -> incr failures; Printf.printf "FAIL %s\n%!" s) fmt
+
+let () = Lwt.async_exception_hook := fun e -> bad "an exception that nobody handles: %s" (Printexc.to_string e)
 
 (* One line for each case: its name, and what [f] says, if it said nothing bad *)
 let case name f =
@@ -31,6 +35,7 @@ let server = ip4 "198.51.100.7"
 let client_gw = ip4 "10.137.0.5"
 let vdns = [ ip4 "10.139.1.1"; ip4 "10.139.1.2" ]
 let mac_n n = Macaddr.of_octets_exn (Printf.sprintf "\x02\x00\x5e%c%c%c" (Char.chr (n lsr 16 land 255)) (Char.chr (n lsr 8 land 255)) (Char.chr (n land 255)))
+let mac_of ip = mac_n (Int32.to_int (Ipaddr.V4.to_int32 ip) land 0xffffff)
 let gateway_mac = mac_n 0x10101
 let resolver_mac = mac_n 0x10102
 
@@ -56,6 +61,7 @@ type t = {
   router : Router.t;
   resolver : [ `host ] Domain_name.t -> (int32 * Ipaddr.V4.Set.t, [ `Msg of string ]) result Lwt.t;
   hosts : (Ipaddr.V4.t, Macaddr.t) Hashtbl.t; (* on the LAN: they answer ARP *)
+  mutable everyone : bool; (* every address is a host's: somebody there answers for all of them *)
   wire : string Queue.t; (* the IPv4 packets the LAN got *)
   mutable asked : Ipaddr.V4.t list; (* by our ARP requests, last first *)
   mutable frames : (Macaddr.t * string) list; (* the last few whole frames: to whom *)
@@ -88,7 +94,9 @@ let rec turn w =
            Option.iter
              (fun sha ->
                receive w (Wire.ethernet ~dst:(mac 6) ~src:sha 0x0806 (Wire.arp ~op:2 ~sha ~spa:(ip 38) ~tha:(mac 6) ~tpa:(ip 28))))
-             (Hashtbl.find_opt w.hosts (ip 38))
+             (match Hashtbl.find_opt w.hosts (ip 38) with
+              | None when w.everyone -> Some (mac_of (ip 38))
+              | mac -> mac)
        | _ -> ());
       turn w
 
@@ -120,7 +128,7 @@ let make ?(max_entries = 1000) ?(cidr = "192.168.1.50/24") ?(gateway = Some gate
      Hashtbl.replace hosts resolver_ip resolver_mac;
      result :=
        Some
-         { nic = Uplink.nic uplink; uplink; router; resolver = Router.dns_resolver router; hosts;
+         { nic = Uplink.nic uplink; uplink; router; resolver = Router.dns_resolver router; hosts; everyone = false;
            wire = Queue.create (); asked = []; frames = []; memory };
      Lwt.return_unit);
   let w = Option.get !result in
@@ -133,7 +141,7 @@ let client ?(rules = accept_all) w ip =
   let link =
     object
       method my_mac = mac_n 0xffff
-      method other_mac = mac_n (Int32.to_int (Ipaddr.V4.to_int32 ip) land 0xffffff)
+      method other_mac = mac_of ip
       method my_ip = client_gw
       method other_ip = ip
       method log_header = "client " ^ Ipaddr.V4.to_string ip
