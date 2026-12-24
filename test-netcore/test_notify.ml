@@ -63,7 +63,19 @@ let long_name () =
       "goes out whole"
   | l -> bad "%s" (String.concat ", " l); ""
 
+(* What --net-name takes: the Tor qube keeps a directory of that name *)
+let names () =
+  let check want l =
+    List.iter (fun s -> if Notify.valid_name s <> want then bad "%S: %s" s (if want then "refused" else "taken")) l
+  in
+  let good = [ "home"; "Cafe_2.4-GHz"; "a.b"; "..."; ".hidden" ]
+  and no_good = [ "."; ".."; ""; "a/b"; "../x"; "a b"; "a+b"; "a\n"; String.make 32 'n' ] in
+  check true good;
+  check false no_good;
+  Printf.sprintf "%d taken, %d refused" (List.length good) (List.length no_good)
+
 let () =
   case "why there is no uplink, to dom0" failure;
   case "a network's name of 31 characters" long_name;
+  case "names of a network" names;
   finish ()

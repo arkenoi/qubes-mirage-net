@@ -93,8 +93,10 @@ let error_service why =
   service ^ clean ~max:(63 - String.length service) why
 
 (* A network name as given (--net-name): it must be a valid argument as it
-   is, so that it always names the same Tor state. *)
-let valid_name s = String.length s > 0 && String.length s <= 31 && String.for_all safe_char s
+   is, so that it always names the same Tor state. fw-tor keeps that in a
+   directory of this name. *)
+let valid_name s =
+  String.length s > 0 && String.length s <= 31 && String.for_all safe_char s && s <> "." && s <> ".."
 
 (* A qube name (--tor-qube), as Qubes allows them. *)
 let valid_qube s =
