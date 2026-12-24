@@ -59,31 +59,39 @@ let connection t ~accept_gso run =
       | ex -> Lwt.return (`Failed ex, false))
 
 (* A pause also ends when dom0 takes the vif away: libxl gives us 10 s to be
-   done with it. The next connection then ends at once, with Vif_removed. An
-   error of the wait for that ends nothing: the pause would be none. *)
+   done with it. That is then the end of the vif, not of the pause alone: one
+   sign of it is that the frontend's state is gone, and a client can remove
+   that itself and write it back. An error of the wait for that ends
+   nothing: the pause would be none. *)
 let wait_pause t pause =
   let { Dao.ClientVif.domid; device_id } = t.vif in
   let removed =
     Lwt.catch
-      (fun () -> Store.wait_removed (`Server (domid, device_id)))
+      (fun () -> Store.wait_removed (`Server (domid, device_id)) >|= fun () -> `Removed)
       (function Lwt.Canceled -> Lwt.fail Lwt.Canceled | _ -> fst (Lwt.task ()))
   in
-  Lwt.pick [ Mirage_sleep.ns pause; fst t.gone; removed ]
+  let over = Lwt.pick [ Mirage_sleep.ns pause; fst t.gone ] >|= fun () -> `Over in
+  Lwt.pick [ over; removed ]
 
 let rec connections t ~accept_gso run ~closes pause =
   connection t ~accept_gso run >>= fun (ended, lasted) ->
   let closes, pause = if lasted then (0, first_pause) else (closes, pause) in
+  let removed () =
+    Log.info (fun f -> f "client vif %a: removed" Dao.ClientVif.pp t.vif);
+    Dao.finish_removal t.vif
+  in
   let after_pause ~closes =
-    wait_pause t pause >>= fun () ->
+    wait_pause t pause >>= fun why ->
     if is_gone t then Lwt.return_false
-    else connections t ~accept_gso run ~closes (min longest_pause (Int64.mul 2L pause))
+    else
+      match why with
+      | `Removed -> removed ()
+      | `Over -> connections t ~accept_gso run ~closes (min longest_pause (Int64.mul 2L pause))
   in
   if is_gone t then Lwt.return_false
   else
     match ended with
-    | `Removed ->
-        Log.info (fun f -> f "client vif %a: removed" Dao.ClientVif.pp t.vif);
-        Dao.finish_removal t.vif
+    | `Removed -> removed ()
     | `Closed when closes < closes_at_once ->
         Log.info (fun f -> f "client vif %a: closed" Dao.ClientVif.pp t.vif);
         connections t ~accept_gso run ~closes:(closes + 1) pause

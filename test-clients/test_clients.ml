@@ -462,6 +462,33 @@ let detached () =
   settle ();
   Client_vif.stop t;
   Mirage_sleep.pass second;
+  settle ();
+  (* The client can remove its frontend's state itself, and write it back as
+     soon as we have seen that: after which of our requests, it can try *)
+  let early =
+    List.filter
+      (fun after ->
+        let t, _, _ = serve 5 in
+        fail_and_return 4;
+        let requests = ref 0 in
+        (Xs_store.before :=
+           fun _ ->
+             incr requests;
+             if !requests = after then front_state 5 "1");
+        Xs_store.rm (front 5 ^ "/state");
+        settle ();
+        (Xs_store.before := fun _ -> ());
+        let offered = back_state 5 = "2" in
+        destroy 5;
+        settle ();
+        Client_vif.stop t;
+        Mirage_sleep.pass second;
+        settle ();
+        offered)
+      (List.init 20 succ)
+  in
+  check "nor does its client" (early = []) "offered at once if its state is back after our request %s"
+    (match early with [] -> "none" | l -> String.concat "," (List.map string_of_int l));
   settle ()
 
 (* ---- Two connections with one address (Address) ---- *)
