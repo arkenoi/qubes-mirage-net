@@ -86,11 +86,14 @@ every packet. Not reported upstream.
 Under QEMU the OCaml heap stays near 2 MB; the NIC's rings and buffers
 (about 2.5 MB) are allocated outside it. The rest is bounded by: the NAT
 table (`--nat-table-size`, default 8192: 6144 TCP, 2048 UDP and 128 ICMP
-entries, two per connection, about 2.5 MB when full by estimate); the fragment
-caches (256 KB per link); at most 1024 frames from the uplink in flight, 64
-packets waiting for ARP (so at most 64 lookups of addresses that have not
-answered before), 16 echo replies, and 256 frames waiting on each client's
-ring. Each frame from a client is handled on its own thread
+entries, two per connection, about 2.5 MB when full by estimate); the
+fragments that wait for the rest of their packet
+(`netcore/fragment_cache.ml`: 64 packets and 256 KB per link, 1 MB in all,
+counted with what it takes to keep each of them, for 10 seconds; and none
+while the memory guard below drops traffic); at most 1024 frames from the
+uplink in flight, 64 packets waiting for ARP (so at most 64 lookups of
+addresses that have not answered before), 16 echo replies, and 256 frames
+waiting on each client's ring. Each frame from a client is handled on its own thread
 (`netcore/client_frames.ml`; netback 2.1.9 would wait for it, see
 `unikernel/clients.ml`), held only while it waits for ARP, a TX
 descriptor, a `dsthost=` lookup or room in the client's own ring (an ARP
@@ -1378,6 +1381,19 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   nothing submitted; 32 in one call. 8 checks; with the statuses stored
   in submission order instead of by operation, 2 fail. The stub has not
   run on Xen.
+- **netcore** (`test-netcore.sh`, a native build): all of `netcore/` as it
+  is, with the libraries it is linked with; the test plays the client qubes,
+  the LAN on the NIC's wire and the clock (`test-netcore/`).
+  - `fragments`: packets of 121 to 23000 bytes in fragments of 8 to 1480,
+    in any order, UDP and ping, from a client and through the NAT to one;
+    1600 fragments and never the rest, from the LAN, from 1, 3 and 8
+    clients: at most 250 KB in use for one of them and 1 MB for all (the
+    cache before kept 12 MB for one client and 97 MB for eight, since it
+    counted the payload only and kept a view of each frame); 10 seconds
+    later nothing, though nothing more comes; nothing kept of a fragment
+    without payload, beyond the longest packet, or with a source address
+    that is not the sender's; another client's packets in part and the
+    server's complete all the same; nothing waits while memory is short.
 - **nat** (`test-nat.sh`, a native build): `netcore/my_nat.ml` with the
   vendored mirage-nat, for TCP, UDP and ICMP echo, two clients' flows to
   one server: a new flow's first packet, added and translated, and its

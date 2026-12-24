@@ -851,7 +851,7 @@ module Main (Client : Mirage_net.S) = struct
     let open Netcore in
     let a = Ipaddr.V4.of_string_exn "192.0.2.1" and b = Ipaddr.V4.of_string_exn "192.0.2.2" in
     let now = Mirage_mtime.elapsed_ns () in
-    let fresh () = Fragments.Cache.empty (256 * 1024) in
+    let fresh () = Fragment_cache.create ~accept:(fun _ -> true) ~dropped:ignore in
     let outcome = function
       | Ok (Some _) -> `Taken
       | Ok None -> `Waiting
@@ -859,10 +859,10 @@ module Main (Client : Mirage_net.S) = struct
       | Error `Bad_transport_checksum -> `Bad_l4
       | Error (`Parse _) -> `Parse
     in
-    let up ~l4_ok p = outcome (snd (Router.verify_from_uplink ~l4_ok (fresh ()) ~now p)) in
+    let up ~l4_ok p = outcome (Router.verify_from_uplink ~l4_ok (fresh ()) ~now p) in
     let cl p =
       let before = !Verify.offloaded in
-      let o = outcome (snd (Router.verify_from_client (fresh ()) ~now p)) in
+      let o = outcome (Router.verify_from_client (fresh ()) ~now p) in
       (o, !Verify.offloaded - before)
     in
     let tcp ck = raw_ipv4 ~src:a ~dst:b ~proto:6 (tcp_seg ~src:a ~dst:b ck) in
@@ -879,8 +879,9 @@ module Main (Client : Mirage_net.S) = struct
       let seg = udp_seg ~len:100 ~src:a ~dst:b `Wrong in
       let f1 = raw_ipv4 ~id:0x4321 ~frag:0x2000 ~src:a ~dst:b ~proto:17 (Cstruct.sub seg 0 48) in
       let f2 = raw_ipv4 ~id:0x4321 ~frag:6 ~src:a ~dst:b ~proto:17 (Cstruct.shift seg 48) in
-      let c, r1 = Router.verify_from_uplink ~l4_ok:true (fresh ()) ~now f1 in
-      let _, r2 = Router.verify_from_uplink ~l4_ok:true c ~now f2 in
+      let c = fresh () in
+      let r1 = Router.verify_from_uplink ~l4_ok:true c ~now f1 in
+      let r2 = Router.verify_from_uplink ~l4_ok:true c ~now f2 in
       (outcome r1, outcome r2)
     in
     let cases =
@@ -1422,7 +1423,7 @@ module Main (Client : Mirage_net.S) = struct
     in
     let* () = Router.add_client r iface in
     let fixed_arp = Client_eth.ARP.create ~net:r.Router.clients iface in
-    let frags = ref (Fragments.Cache.empty (256 * 1024)) in
+    let frags = Router.client_fragments r iface in
     (* The client's frames as a netback hands them to unikernel/clients.ml:
        one at a time, each callback (Netcore.Client_frames.dispatch, with its
        wait for room in the NIC's TX ring) awaited before the next. solo5's

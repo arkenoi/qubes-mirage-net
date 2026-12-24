@@ -65,29 +65,13 @@ type t = {
   clients : Client_eth.t;
   nat : My_nat.t;
   uplink : Uplink.t;
-  mutable uplink_frags : Fragments.Cache.t;
+  mutable uplink_frags : Fragment_cache.t;
   memory_ok : unit -> bool;
   dns_responses : (Udp_packet.t * string) Lwt_mvar.t;
   counters : counters;
   gro : Gro.t option; (* coalescing toward clients, EXPERIMENTAL *)
   mutable gro_sink : Gro.send option; (* what Gro sends with, made once *)
 }
-
-let create ?(gro = false) ~config ~nat ~uplink ~memory_ok () =
-  {
-    config;
-    clients = Client_eth.create ~client_gw:config.client_gw;
-    nat;
-    uplink;
-    uplink_frags = Fragments.Cache.empty (256 * 1024);
-    memory_ok;
-    dns_responses = Lwt_mvar.create_empty ();
-    counters =
-      { bad_checksum = 0; unparseable = 0; dns_redirected = 0; gso_frames = 0; gso_refused = 0; gro_frames = 0;
-        gro_segments = 0 };
-    gro = (if gro then Some (Gro.create ()) else None);
-    gro_sink = None;
-  }
 
 let counters t = t.counters
 let add_client t = Client_eth.add_client t.clients
@@ -130,6 +114,51 @@ let is_internal t ip =
   Ipaddr.V4.compare ip t.config.client_gw = 0
   || is_uplink_ip t ip || is_virtual_dns t ip
   || Option.is_some (Client_eth.lookup t.clients ip)
+
+(* Memory for one more packet? If not, what waits for fragments goes too. *)
+let memory_ok t =
+  t.memory_ok ()
+  || begin
+       Fragment_cache.clear_all ();
+       false
+     end
+
+(* The fragments of one neighbour. The router's checks of a packet's source
+   and of the memory come before anything is kept, not once it is whole. *)
+let fragments t ~from owns =
+  Fragment_cache.create
+    ~accept:(fun src -> owns src && memory_ok t)
+    ~dropped:(fun why ->
+      Log.msg (level_for "fragments") (fun f -> f "Dropping a fragmented packet from %s: %s" from why))
+
+let client_fragments t (iface : client_link) =
+  fragments t ~from:iface#log_header (fun src ->
+      Ipaddr.V4.compare src iface#other_ip = 0
+      || begin
+           Log.msg (level_for "client spoofing") (fun f ->
+               f "Incorrect source IP %a in a fragment from %a (dropping)" Ipaddr.V4.pp src Ipaddr.V4.pp iface#other_ip);
+           false
+         end)
+
+let create ?(gro = false) ~config ~nat ~uplink ~memory_ok () =
+  let t =
+    {
+      config;
+      clients = Client_eth.create ~client_gw:config.client_gw;
+      nat;
+      uplink;
+      uplink_frags = Fragment_cache.create ~accept:(fun _ -> false) ~dropped:ignore;
+      memory_ok;
+      dns_responses = Lwt_mvar.create_empty ();
+      counters =
+        { bad_checksum = 0; unparseable = 0; dns_redirected = 0; gso_frames = 0; gso_refused = 0; gro_frames = 0;
+          gro_segments = 0 };
+      gro = (if gro then Some (Gro.create ()) else None);
+      gro_sink = None;
+    }
+  in
+  t.uplink_frags <- fragments t ~from:"the LAN" (fun src -> not (is_internal t src));
+  t
 
 let real_dns t vdns =
   let rec index i = function
@@ -414,7 +443,7 @@ let client_rules t resolver (p : ([ `Client of client_link ], Packet.host) Packe
 (* Packets from the LAN *)
 
 let ipv4_from_uplink t packet =
-  if not (t.memory_ok ()) then Lwt.return_unit
+  if not (memory_ok t) then Lwt.return_unit
   else
     let (`IPv4 (ip, transport)) = packet in
     let src = classify t (Ipaddr.V4 ip.Ipv4_packet.src) in
@@ -444,7 +473,7 @@ let ipv4_from_uplink t packet =
 (* Packets from clients *)
 
 let ipv4_from_client ?gso resolver t ~src packet =
-  if not (t.memory_ok ()) then Lwt.return_unit
+  if not (memory_ok t) then Lwt.return_unit
   else
     match translate t packet with
     | Ok frame -> send_from_client ?gso t frame (* an existing connection or redirect *)
@@ -486,21 +515,19 @@ let client_handle_arp ~fixed_arp ~(iface : client_link) request =
                   f "Failed to write ARP to %a: %s" Ipaddr.V4.pp iface#other_ip (Printexc.to_string ex));
               Lwt.return_unit))
 
-(** Handle an IPv4 packet from a client ([cache] is that client's fragment
-    reassembly state; [gso], the segment size of a GSO frame, which the
-    netback reports). *)
 (* The checks on a packet from a client and on one from the uplink, named
    so the QEMU self-test (test-virtio's verify_unit) checks what the router
    uses: a client may leave its TCP and UDP checksums to us (it is the other
    end of shared memory); from the uplink only the NIC's own verdict
    ([l4_ok]) stands in for the software check. *)
-let verify_from_client cache ~now packet = Verify.of_ipv4_packet ~sender_offload:true cache ~now packet
-let verify_from_uplink ~l4_ok cache ~now raw = Verify.of_ipv4_packet ~nic_l4_ok:l4_ok cache ~now raw
+let verify_from_client fragments ~now packet = Verify.of_ipv4_packet ~sender_offload:true fragments ~now packet
+let verify_from_uplink ~l4_ok fragments ~now raw = Verify.of_ipv4_packet ~nic_l4_ok:l4_ok fragments ~now raw
 
-let client_handle_ipv4 ?gso cache ~(iface : client_link) ~router resolver packet =
-  let cache', r = verify_from_client !cache ~now:(Mirage_mtime.elapsed_ns ()) packet in
-  cache := cache';
-  match r with
+(** Handle an IPv4 packet from a client ([fragments] is that client's
+    [client_fragments]; [gso], the segment size of a GSO frame, which the
+    netback reports). *)
+let client_handle_ipv4 ?gso fragments ~(iface : client_link) ~router resolver packet =
+  match verify_from_client fragments ~now:(Mirage_mtime.elapsed_ns ()) packet with
   | Error e ->
       count_error router e;
       Log.debug (fun f -> f "%s: dropped: %a" iface#log_header Verify.pp_error e);
@@ -529,9 +556,7 @@ let is_resolver t ip =
    our own DNS client go to [dns_responses]: from the resolver it asks, port
    53, to a port it holds. *)
 let uplink_ipv4 t ~l4_ok raw =
-  let cache, r = verify_from_uplink ~l4_ok t.uplink_frags ~now:(Mirage_mtime.elapsed_ns ()) raw in
-  t.uplink_frags <- cache;
-  match r with
+  match verify_from_uplink ~l4_ok t.uplink_frags ~now:(Mirage_mtime.elapsed_ns ()) raw with
   | Error e ->
       count_error t e;
       Log.debug (fun f -> f "uplink: dropped: %a" Verify.pp_error e);
@@ -561,8 +586,10 @@ let dns_resolver t =
   let client = Dns_client.create stack in
   Dns_client.getaddrinfo client Dns.Rr_map.A
 
-(* The uplink address changed: every translation is now wrong. *)
+(* The uplink address changed: every translation is now wrong, and no more
+   of a packet in part comes to the old address. *)
 let uplink_changed t =
   My_nat.reset t.nat;
+  Fragment_cache.clear t.uplink_frags;
   Log.info (fun f -> f "uplink re-addressed; NAT table cleared");
   Lwt.return_unit

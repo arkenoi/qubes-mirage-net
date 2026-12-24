@@ -160,7 +160,7 @@ let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qube
   in
   Cleanup.on_cleanup cleanup_tasks (fun () -> Lwt.cancel qubesdb_updater);
   let fixed_arp = Netcore.Client_eth.ARP.create ~net:router.Router.clients link in
-  let fragment_cache = ref (Fragments.Cache.empty (256 * 1024)) in
+  let fragments = Router.client_fragments router link in
   (* Netback 2.1.9 waits for each frame's callback before it reads the next
      frame and answers the client's TX requests, and the router can sleep on
      a frame: up to about 8 s while ARP looks for a next hop that does not
@@ -194,12 +194,14 @@ let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qube
                         Router.client_handle_arp ~fixed_arp ~iface:link payload)
                 | `IPv4 ->
                     Netcore.Client_frames.dispatch ~room frames (fun () ->
-                        Router.client_handle_ipv4 ?gso fragment_cache ~iface:link ~router resolver payload)
+                        Router.client_handle_ipv4 ?gso fragments ~iface:link ~router resolver payload)
                 | `IPv6 -> Lwt.return_unit (* not routed, as in the firewall *)))
         >|= Netcore.Fw_utils.or_raise "Listen on client interface" Netback.pp_error)
       (function Lwt.Canceled -> Lwt.return_unit | e -> Lwt.fail e)
   in
-  Cleanup.on_cleanup cleanup_tasks (fun () -> Lwt.cancel listener);
+  Cleanup.on_cleanup cleanup_tasks (fun () ->
+      Lwt.cancel listener;
+      Netcore.Fragment_cache.clear fragments);
   (* The cleanup tasks cancel both when the client goes away (a cancel that
      lands in the callback's wait for room ends the listener, see
      patches/mirage-net-xen-2.1.9-close.patch). A client controls its
