@@ -11,7 +11,7 @@
 # it is running, this one included, unless they ignore SIGINT), and
 # hangup_on_sleep kills the script(1) the caller runs under, which hangs up
 # its terminal; interrupt_in_rollback sends that SIGINT when a qube is shut
-# down with --force (only rollback does that); interrupt_on_done sends it
+# down with --force (rollback, and the restart of a mirage firewall); interrupt_on_done sends it
 # as switch removes its rollback list, its last step.
 # Like the real ones: qvm-run starts a halted qube unless --no-autostart;
 # qvm-prefs takes a value that starts with "-" and has no space for an
@@ -60,7 +60,9 @@
 # a qube of that name, on that netvm, runs (started during switch's
 # prompt), so the shutdown is refused. qubesd_down_on_force_QUBE: a
 # qvm-shutdown --force of QUBE fails, and from then on qubesd does not
-# answer. hang_start_QUBE: qvm-start QUBE never returns (nor starts it);
+# answer. qubesd_down_on_start_QUBE: qvm-start QUBE fails, and from then on
+# qubesd does not answer (or, with a count in the file, not that many times).
+# hang_start_QUBE: qvm-start QUBE never returns (nor starts it);
 # interrupt_in_start: qvm-start sends Ctrl-C to the terminal's process
 # group, then hangs. late_start_QUBE: as another qube starts, QUBE comes
 # up first (a start of it that qubesd went on with after its client was
@@ -190,6 +192,10 @@ qvm-start)
   vm=${@: -1}; log "$*"
   if [ -e "$SIM/interrupt_in_start" ]; then
     rm -f "$SIM/interrupt_in_start"; kill -INT -- "-$(ps -o sid= -p $$ | tr -d ' ')"; exec /usr/bin/sleep 60; fi
+  if [ -e "$SIM/qubesd_down_on_start_$vm" ]; then
+    if [ -s "$SIM/qubesd_down_on_start_$vm" ]; then mv "$SIM/qubesd_down_on_start_$vm" "$SIM/qubesd_down_calls"
+    else rm -f "$SIM/qubesd_down_on_start_$vm"; touch "$SIM/qubesd_down"; fi
+    echo "fake: qubesd does not answer" >&2; exit 1; fi
   [ ! -e "$SIM/hang_start_$vm" ] || exec /usr/bin/sleep 60
   if [ -e "$SIM/running/$vm" ]; then [ "$1" = --skip-if-running ] && exit 0; echo "fake: $vm already running" >&2; exit 1; fi
   [ -e "$SIM/fail_start_$vm" ] && { echo "fake: $vm failed to start" >&2; exit 1; }

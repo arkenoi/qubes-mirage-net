@@ -1084,11 +1084,17 @@ bash "$S" aspm > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && [ "$(cat "$(aspmf)")" = 0 ] && on core-net && ! up core-net-u' "aspm before any switch: L1.2 off, no qube touched"
 
 # rollback restarts the running mirage firewalls it moved back (their uplink
-# may not follow core-net's return), after every client is back
+# may not follow core-net's return), after every client is back; switch and
+# try, the same after the move to core-net-u
 mfw() { mkdir -p "$SIM/prefs/$1"; echo True > "$SIM/prefs/$1/provides_network"; echo "$2" > "$SIM/prefs/$1/kernel"; }
 fresh fwrestart 'link=down uplink=[none] mac=x' "${GOOD}"
 mfw core-fw mirage-firewall; mfw vault mirage-firewall   # vault: on core-net, halted
-switch; bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+switch; r=$?
+ok '[ $r = 0 ] && on core-net-u && up core-fw && ! up vault && grep -q "^qvm-start core-fw$" "$SIM/log" && ! grep -q "^qvm-start vault$" "$SIM/log" &&
+    before "--set vault netvm '"'core-net-u'"'" "qvm-shutdown --wait --force core-fw" && before "qvm-shutdown --wait --force core-fw" "qvm-start core-fw" &&
+    grep -q "core-fw: a mirage firewall (kernel mirage-firewall), restarting it: its uplink may not follow the move to core-net-u" "$SIM/out"' \
+   "switch: the running mirage firewall it moved is restarted once every client is on core-net-u, and says why"
+: > "$SIM/log"; bash "$S" rollback > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && on core-net && up core-fw && ! saved && grep -q "^qvm-shutdown --wait --force core-fw$" "$SIM/log" &&
     grep -q "^qvm-start core-fw$" "$SIM/log" && before "qvm-shutdown --wait --force core-fw" "qvm-start core-fw"' \
    "rollback: a mirage firewall moved back is restarted (shut down, then started), and runs"
@@ -1106,8 +1112,8 @@ switch; bash "$S" rollback > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && on core-net && up core-fw && ! grep -q -- "--force core-fw" "$SIM/log"' "rollback: a mirage qube that serves no qube is not restarted"
 fresh fwnone 'link=down uplink=[none] mac=x' "${GOOD}"
 mfw core-fw mirage-firewall
-switch; LQ_MIRAGE_NET_RESTART_FW=none bash "$S" rollback > "$SIM/out" 2>&1; r=$?
-ok '[ $r = 0 ] && on core-net && up core-fw && ! grep -q -- "--force core-fw" "$SIM/log"' "LQ_MIRAGE_NET_RESTART_FW=none: the mirage firewall left running"
+LQ_MIRAGE_NET_RESTART_FW=none switch; LQ_MIRAGE_NET_RESTART_FW=none bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-fw && ! grep -q -- "--force core-fw" "$SIM/log"' "LQ_MIRAGE_NET_RESTART_FW=none: the mirage firewall left running, by switch and by rollback"
 LQ_MIRAGE_NET_RESTART_FW=yes bash "$S" status > "$SIM/out" 2>&1; r=$?
 ok '[ $r != 0 ] && grep -q "LQ_MIRAGE_NET_RESTART_FW=yes: mirage or none" "$SIM/out"' "LQ_MIRAGE_NET_RESTART_FW: another value refused"
 fresh fwfail 'link=down uplink=[none] mac=x' "${GOOD}"
@@ -1115,6 +1121,41 @@ mfw core-fw mirage-firewall
 switch; touch "$SIM/fail_start_core-fw"; bash "$S" rollback > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && on core-net && ! saved && autostart core-net True && grep -q "could not restart core-fw: qvm-shutdown --wait --force core-fw && qvm-start core-fw" "$SIM/out"' \
    "rollback: a mirage firewall that does not start again: rollback done all the same, says how to start it"
+fresh fwtry "${GOOD}"
+mfw core-fw mirage-firewall
+LQ_MIRAGE_NET_TRIAL=1h trial; r=$?; w=$(field watcher)
+ok '[ $r = 0 ] && on core-net-u && up core-fw && [ "$(grep -c "^qvm-start core-fw$" "$SIM/log")" = 1 ] &&
+    before "--set vault netvm '"'core-net-u'"'" "qvm-shutdown --wait --force core-fw" && before "qvm-start core-fw" "bash -s"' \
+   "try: the mirage firewall it moved is restarted too, before the tests"
+bash "$S" rollback > /dev/null 2>&1; waitfor "! alive $w" 10
+fresh fwint "${GOOD}"
+mfw core-fw mirage-firewall; touch "$SIM/interrupt_in_rollback"   # Ctrl-C while core-fw is shut down
+switch; r=$?
+ok '[ $r = 1 ] && on core-net && up core-fw && up core-net && ! up core-net-u && ! saved && grep -q "interrupted: rolling back to core-net" "$SIM/out"' \
+   "switch: Ctrl-C while it restarts a mirage firewall: rolled back, and that firewall runs"
+
+# qubesd that stops answering while the clients have no netvm: the rollback
+# is tried again, and if that does not help, what is left says so
+fresh downshort "${GOOD}"
+echo 3 > "$SIM/qubesd_down_on_start_core-net-u"
+switch; r=$?
+ok '[ $r = 1 ] && on core-net && up core-net && ! saved && grep -q "the rollback could not begin (attempt 1 of 5): again in 15 s" "$SIM/out"' \
+   "switch: qubesd stops answering for a while: the rollback is tried again until it goes through"
+fresh downlong "${GOOD}"
+touch "$SIM/qubesd_down_on_start_core-net-u"
+switch; r=$?
+ok '[ $r = 1 ] && on "" && [ "$(grep -c "the rollback could not begin" "$SIM/out")" = 4 ] &&
+    tail -n 2 "$SIM/out" | grep -q "^NOT rolled back: core-net may be down, and these qubes may have no netvm now: core-fw vault *$" &&
+    tail -n 1 "$SIM/out" | grep -q "^Once qvm-ls answers, run: .* rollback$"' \
+   "switch: qubesd does not come back: the last lines name the qubes without a netvm and the command that repairs it"
+rm -f "$SIM/qubesd_down"; bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-net && ! saved' "rollback after that: every qube back on core-net"
+fresh downtrial "${GOOD}"
+touch "$SIM/qubesd_down_on_start_core-net-u"
+LQ_MIRAGE_NET_TRIAL=1h LQ_MIRAGE_NET_RETRY=2 trial; r=$?; w=$(field watcher)
+ok '[ $r = 1 ] && grep -q "^The trial.s watcher tries in 2 s, too" "$SIM/out"' "try: qubesd does not come back: the watcher is told to try soon, not at the trial's end"
+rm -f "$SIM/qubesd_down"
+ok 'waitfor "! alive $w" 40 && on core-net && up core-net && ! marker' "try: the watcher then rolls back once qubesd answers"
 
 # suspend: halted before, started again after, with the firewalls behind it
 U() { echo "$SIM/systemd/lq-mirage-net-suspend.service"; }
