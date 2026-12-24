@@ -1240,5 +1240,26 @@ ok '[ -e "$(U)" ] && grep -q "left by a suspend that ended a trial, or a switch 
 bash "$(C)" sleep-post > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && ! up core-net-u && on core-net' "sleep-post after it: core-net-u not started"
 
+# What core-net-u says is its own text: cut short, printable, and never at
+# the start of a line where the script's own words are
+fresh flood "${GOOD}"; touch "$SIM/status_flood"
+short() { [ "$(wc -c < "$1")" -lt "${2:-20000}" ] && ! LC_ALL=C grep -q "[^[:print:]]" "$1"; }
+switch; r=$?
+ok '[ $r = 0 ] && on core-net-u && short "$SIM/out" && ! grep -q "forged\|xxxxxxxxxx" "$SIM/out" && grep -qxF "core-net-u: ${GOOD}" "$SIM/out"' \
+   "switch while NetStatus answers with 50 MB and lines like the script's: its first line only"
+bash "$S" status > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && short "$SIM/out" && grep -qxF "core-net-u: ${GOOD}" "$SIM/out" && ! grep -q "^done:\|^PASS\|^x" "$SIM/out"' \
+   "status then: 4 KB of it, each line marked as core-net-u's"
+rm -f "$SIM/status_flood"
+{ echo "Solo5: Bindings version v0.9.3"; echo "== a heading of the script"; printf 'rm\033[2J\n'; head -c 10000000 /dev/zero | tr '\0' y; echo; echo last; } > "$SIM/logs/guest-core-net-u.log"
+cp "$SIM/logs/guest-core-net-u.log" "$SIM/logs/guest-core-net-u-dm.log"
+bash "$S" logs > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && short "$SIM/out" && [ "$(grep -c "^  last" "$SIM/out")" = 2 ] && [ "$(grep -c "^==" "$SIM/out")" = 3 ]' \
+   "logs with a line of 10 MB in them: cut short, the qubes' lines indented"
+bash "$S" collect > "$SIM/out" 2>&1; r=$?; d=$(ls -1d "$SIM"/lqstate/reports/*/ | tail -n 1)
+ok '[ $r = 0 ] && short "$d/console.log" && short "$d/dm.log" && grep -q "^last" "$d/console.log" && grep -q "^link=1000" "$d/netstatus.txt"' \
+   "collect then: the logs it keeps are cut short too"
+bash "$S" rollback > /dev/null 2>&1
+
 echo "SUMMARY ${passes} passed, ${fails} failed"
 exit $((fails > 0))

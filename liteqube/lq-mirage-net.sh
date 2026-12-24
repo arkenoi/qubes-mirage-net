@@ -219,6 +219,21 @@ die_unchanged() { echo "lq-mirage-net: $*" >&2; exit 3; }
 run() { echo "+ $*" || true; "$@"; }
 # Text that came from a qube, without terminal control sequences.
 printable() { tr -cd '[:print:]\n'; }
+# What VM answers to liteqube.NetStatus (stderr as the caller has it), or
+# nothing. It is VM's text, so: 10 seconds, 4096 bytes, printable, and
+# whoever shows it says whose it is on every line.
+# --no-autostart: a qube that stopped must not come back up unnoticed.
+# < /dev/null: under timeout, a read from the terminal would stop the call
+# (SIGTTIN), and a key pressed now would stall every poll.
+ask_status() {
+    timeout 10 qvm-run --no-autostart --pass-io --no-gui --service "${VM}" liteqube.NetStatus < /dev/null 9<&- \
+        | head -c 4096 | printable || true
+}
+# The status itself: the first line of it, or "" if there was none
+netstatus() { ask_status 2> /dev/null | sed -n 1p; }
+# The last LINES of a console log, which a qube wrote (without line ends, if
+# it likes): 2 MB and 2000 characters a line at most, printable
+log_tail() { sudo tail -c 2000000 "$2" 2>/dev/null | tail -n "$1" | printable | cut -c 1-2000 || true; }
 # LC_ALL=C: in another locale [A-Za-z] can match letters such as é
 is_qube_name() { local LC_ALL=C; [[ "$1" =~ ^[A-Za-z][A-Za-z0-9_.-]{0,30}$ ]]; }
 for q in "${VM}" "${OLD}" "${TOR}" "${PROBE_VM}"; do is_qube_name "${q}" || die "${q}: not a qube name"; done
@@ -679,8 +694,9 @@ cmd_install() {
     # cannot send more than MAXFILE bytes a file.
     trap "rm -rf '${tmp}'" EXIT
     for f in vmlinuz initramfs modules.img SHA256SUMS; do
-        qvm-run --pass-io --no-gui "${src_vm}" "cat '${src_dir}/${f}'" < /dev/null | head -c "${MAXFILE}" > "${tmp}/${f}" \
-            || die "${f}: could not copy it from ${src_vm} (missing, or over ${MAXFILE} bytes?)"
+        # (the build qube may be started for it; --foreground: Ctrl-C ends it)
+        timeout --foreground 600 qvm-run --pass-io --no-gui "${src_vm}" "cat '${src_dir}/${f}'" < /dev/null | head -c "${MAXFILE}" > "${tmp}/${f}" \
+            || die "${f}: could not copy it from ${src_vm} (missing, over ${MAXFILE} bytes, or not done in 10 minutes?)"
     done
     # Each file against its line, computed here: no "sha256sum -c" on a list
     # the qube wrote, and nothing it wrote goes to the terminal.
@@ -771,11 +787,7 @@ cmd_install() {
 wait_healthy() {
     local deadline=$((SECONDS + WAIT)) s=""
     while [ "${SECONDS}" -lt "${deadline}" ]; do
-        # --no-autostart: a qube that stopped must not come back up unnoticed
-        # < /dev/null: under timeout, a read from the terminal would stop
-        # the call (SIGTTIN), and a key pressed now would stall every poll
-        s=$(timeout 10 qvm-run --no-autostart --pass-io --no-gui --service "${VM}" liteqube.NetStatus 2>/dev/null < /dev/null 9<&- \
-            | printable || true)
+        s=$(netstatus)
         case "${s}" in
             FAILED:*) echo "${VM}: ${s}" >&2; return 1 ;;
             *link=down*|*"uplink=[none]"*) ;;
@@ -1238,11 +1250,10 @@ collect() {
         echo "== qubes using ${VM}: $(clients_of "${VM}" | tr '\n' ' ')"
     } > "${d}/info.txt" 2>&1
     if qvm-check --quiet --running "${VM}" 2>/dev/null; then
-        timeout 10 qvm-run --no-autostart --pass-io --no-gui --service "${VM}" liteqube.NetStatus < /dev/null 2>&1 9<&- \
-            | printable | head -c 8192 > "${d}/netstatus.txt" || true
+        ask_status > "${d}/netstatus.txt" 2>&1 || true
     fi
-    sudo tail -n 20000 "${LOGDIR}/guest-${VM}.log" 2>/dev/null | since_boot | printable > "${d}/console.log" || true
-    sudo tail -n 500 "${LOGDIR}/guest-${VM}-dm.log" 2>/dev/null | printable > "${d}/dm.log" || true
+    log_tail 20000 "${LOGDIR}/guest-${VM}.log" | since_boot > "${d}/console.log" || true
+    log_tail 500 "${LOGDIR}/guest-${VM}-dm.log" > "${d}/dm.log" || true
     sudo xl dmesg 2>/dev/null | tail -n 2000 | printable > "${d}/xl-dmesg.txt" || true
     for old in $(ls -1d "${REPORTS}"/*/ 2>/dev/null | head -n -"${REPORTS_KEEP}" || true); do sudo rm -rf -- "${old}" || true; done
     echo "evidence saved in ${d}"
@@ -1412,7 +1423,7 @@ test_status() {
 
 test_console() {
     local log=${LOGDIR}/guest-${VM}.log body errs n
-    body=$(sudo tail -n 20000 "${log}" 2>/dev/null | since_boot | printable || true)
+    body=$(log_tail 20000 "${log}" | since_boot)
     if [ -z "${body}" ]; then t_line SKIP "console: ${log} empty or unreadable"; return; fi
     errs=$(grep -a -E '\[ERROR\]|Solo5: (ABORT|solo5_abort|trap|Trap|unhandled event)|^Fatal error|Assertion' <<< "${body}" || true)
     if [ -n "${errs}" ]; then
@@ -1456,9 +1467,6 @@ test_iommu() {
         t_line PASS "iommu: no DMA fault line for ${sbdf} in xl dmesg"
     fi
 }
-
-# NetStatus now, or "" (no autostart; a key pressed must not stall it)
-netstatus() { timeout 10 qvm-run --no-autostart --pass-io --no-gui --service "${VM}" liteqube.NetStatus 2>/dev/null < /dev/null 9<&- | printable | head -c 4096 || true; }
 
 test_probe() {
     local dvm out dns tcp https dl t=${PROBE_TIME}
@@ -1591,19 +1599,19 @@ cmd_status() {
     trial_report
     warn_switched
     if ! qvm-check --quiet --running "${VM}" 2>/dev/null; then echo "${VM} is not running"; return 0; fi
-    # its errors too; < /dev/null: a key pressed must not stall it (SIGTTIN)
-    local s; s=$(timeout 10 qvm-run --no-autostart --pass-io --no-gui --service "${VM}" liteqube.NetStatus 2>&1 < /dev/null 9<&- \
-        | printable | head -c 4096 || true)
+    # its errors too
+    local s; s=$(ask_status 2>&1 | sed "s/^/${VM}: /")
     echo "${s:-${VM}: no answer from liteqube.NetStatus (10 s at most; $0 logs)}"
 }
 
 cmd_logs() {
     echo "== xl dmesg (boot shim and hvmloader write to port 0xe9)"
-    sudo xl dmesg | grep -a -E 'hvmboot|d[0-9]+\) (HVM|Loading|Booting|Invoking)' | tail -n 20 | printable || true
-    echo "== /var/log/xen/console/guest-${VM}.log (the unikernel)"
-    sudo tail -n 60 "/var/log/xen/console/guest-${VM}.log" | printable || true
-    echo "== /var/log/xen/console/guest-${VM}-dm.log (stubdomain: QEMU, PCI passthrough)"
-    sudo tail -n 40 "/var/log/xen/console/guest-${VM}-dm.log" | printable || true
+    sudo xl dmesg | grep -a -E 'hvmboot|d[0-9]+\) (HVM|Loading|Booting|Invoking)' | tail -n 20 | printable | cut -c 1-2000 | sed 's/^/  /' || true
+    # the qubes' lines are indented: the headings are the script's
+    echo "== ${LOGDIR}/guest-${VM}.log (the unikernel)"
+    log_tail 60 "${LOGDIR}/guest-${VM}.log" | sed 's/^/  /'
+    echo "== ${LOGDIR}/guest-${VM}-dm.log (stubdomain: QEMU, PCI passthrough)"
+    log_tail 40 "${LOGDIR}/guest-${VM}-dm.log" | sed 's/^/  /'
 }
 
 # A switch in this boot began to shut OLD down and did not finish
