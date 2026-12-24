@@ -14,7 +14,10 @@ mkdir -p "$B"
 cp "$I"/{nic,regs,pci,watchdog}.ml "$Q"/../test-igc/*.ml "$Q"/../test-clients/mirage_{sleep,mtime}.ml "$B/"
 cd "$B"
 PKGS=lwt,lwt.unix,logs,fmt,cstruct,ipaddr,macaddr,mirage-net
-srcs=$(ocamlfind ocamldep -package $PKGS -sort *.ml)
-ocamlfind ocamlopt -package $PKGS -linkpkg -w -a $srcs -o test_igc >"$W/igc-build.log" 2>&1 \
+# memory_short.ml goes in front of the others: its Cstruct is theirs
+srcs=$(ls *.ml | grep -v '^memory_short')
+srcs=$(ocamlfind ocamldep -package $PKGS -sort $srcs)
+{ ocamlfind ocamlopt -package $PKGS -w -a -c memory_short.ml &&
+  ocamlfind ocamlopt -package $PKGS -linkpkg -w -a memory_short.cmx -open Memory_short $srcs -o test_igc; } >"$W/igc-build.log" 2>&1 \
   || { cat "$W/igc-build.log"; echo "FAIL build"; exit 1; }
 timeout 120 ./test_igc

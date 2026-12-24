@@ -16,6 +16,7 @@ let stuck = ref false (* sends nothing any more *)
 let reset_helps = ref true (* against that *)
 let paused = ref false (* by the other end, which the card obeys here *)
 let phy_dead = ref false (* answers with errors *)
+let nvm = ref true (* its address and settings are loaded after a reset; if not, all is zero *)
 
 (* What the test looks at *)
 let sent : string list ref = ref [] (* frames on the wire, the last first *)
@@ -57,15 +58,24 @@ let command = ref 0
 let bus_master () = !command land 4 <> 0
 let quiet_until = ref 0L
 let link_from = ref 0L (* autonegotiation is done *)
-let link () = !cable && now () >= !link_from
+let link () = !cable && now () >= !link_from && on Regs.ctrl Regs.ctrl_slu
 let last_link = ref false
+let flapped = ref false
+let autonegotiations = ref 0 (* asked for since the last reset *)
+let taken () = on Regs.ctrl_ext Regs.ctrl_ext_drv_load (* by the driver, from the firmware *)
 let xoffs = ref 0
+
+let mac_low = String.get_int32_le mac 0 |> Int32.to_int |> ( land ) 0xffff_ffff
+let mac_high = String.get_uint16_le mac 4 lor 0x8000_0000
 
 let power_on () =
   Hashtbl.reset regs;
-  set (Regs.ral 0) (String.get_int32_le mac 0 |> Int32.to_int |> ( land ) 0xffff_ffff);
-  set (Regs.rah 0) (String.get_uint16_le mac 4 lor 0x8000_0000);
-  set Regs.eecd Regs.eecd_auto_rd;
+  autonegotiations := 0;
+  if !nvm then begin
+    set (Regs.ral 0) mac_low;
+    set (Regs.rah 0) mac_high;
+    set Regs.eecd Regs.eecd_auto_rd
+  end;
   set Regs.i225_phpm Regs.phpm_rst_compl
 
 let receiving () = bus_master () && on Regs.rctl Regs.rctl_en && on Regs.rxdctl Regs.rxdctl_queue_enable
@@ -92,19 +102,23 @@ let transmit () =
       set Regs.tdh ((i + 1) mod (get Regs.tdlen / 16))
     done
 
-(* A frame from the wire *)
-let receive frame =
-  if link () then
+(* A frame from the wire, for this card's address; or, without [eop], the
+   part of one that filled a buffer *)
+let receive ?(eop = true) frame =
+  if link () && get (Regs.ral 0) = mac_low && get (Regs.rah 0) = mac_high then
     if not (receiving () && get Regs.rdh <> get Regs.rdt) then incr lost
     else begin
       let i = get Regs.rdh in
       let d = memory (get Regs.rdbal lor (get Regs.rdbah lsl 32) + (16 * i)) 16 in
       let len = String.length frame in
       Cstruct.blit_from_string frame 0 (memory (Int64.to_int (Cstruct.LE.get_uint64 d 0)) len) 0 len;
-      Cstruct.LE.set_uint32 d 8 (Int32.of_int (Regs.rxd_stat_dd lor Regs.rxd_stat_eop));
+      Cstruct.LE.set_uint32 d 8 (Int32.of_int (Regs.rxd_stat_dd lor if eop then Regs.rxd_stat_eop else 0));
       Cstruct.LE.set_uint16 d 12 len;
       set Regs.rdh ((i + 1) mod (get Regs.rdlen / 16))
     end
+
+(* The link goes and comes back, too soon for STATUS to be read in between *)
+let flap () = flapped := true
 
 (* A PAUSE frame from the wire *)
 let xoff () = incr xoffs
@@ -116,9 +130,11 @@ let mdic v =
   if !phy_dead then Regs.mdic_ready lor Regs.mdic_error
   else if v land Regs.mdic_op_read <> 0 then Regs.mdic_ready lor (reg lsl Regs.mdic_reg_shift) lor phy.(reg)
   else begin
-    phy.(reg) <- v land 0xffff;
-    if reg = Regs.phy_control && v land Regs.mii_cr_restart_auto_neg <> 0 then
-      link_from := Int64.add (now ()) (ms 2500);
+    phy.(reg) <- v land 0xffff land lnot (if reg = Regs.phy_control then Regs.mii_cr_restart_auto_neg else 0);
+    if reg = Regs.phy_control && v land Regs.mii_cr_restart_auto_neg <> 0 then begin
+      incr autonegotiations;
+      link_from := Int64.add (now ()) (ms 2500)
+    end;
     Regs.mdic_ready lor (v land 0x03ff_ffff)
   end
 
@@ -141,7 +157,8 @@ let read r =
     lor (if !paused then Regs.status_txoff else 0)
     lor if bus_master () && not (on Regs.ctrl Regs.ctrl_gio_master_disable) then Regs.status_gio_master_enable else 0
   else if r = Regs.icr then begin
-    let changed = link () <> !last_link in
+    let changed = !flapped || link () <> !last_link in
+    flapped := false;
     last_link := link ();
     if changed then Regs.icr_lsc else 0
   end

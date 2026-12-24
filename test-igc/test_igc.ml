@@ -76,7 +76,7 @@ let resets () = List.length !Card.resets
 type driver = { nic : N.t; received : int ref; links : string list ref }
 
 let start () =
-  Card.(cable := true; stuck := false; reset_helps := true; paused := false; phy_dead := false; xoffs := 0);
+  Card.(cable := true; stuck := false; reset_helps := true; paused := false; phy_dead := false; nvm := true; flapped := false; xoffs := 0);
   Card.power_on ();
   let nic = ref None in
   Lwt.async (fun () -> N.connect () >|= fun n -> nic := Some n);
@@ -89,6 +89,9 @@ let start () =
   Card.(sent := []; resets := []; faults := []; lost := 0);
   errors := [];
   { nic; received; links }
+
+(* The end: nothing by DMA any more, and the firmware has the card *)
+let quiet () = not Card.(bus_master () || on Regs.rctl Regs.rctl_en || on Regs.tctl Regs.tctl_en || taken ())
 
 let stop d =
   Lwt.async (fun () -> N.disconnect d.nic);
@@ -135,6 +138,33 @@ let healthy () =
     "10 minutes, %d of %d frames sent, %d received, %d restarts" (List.length !Card.sent) !n !(d.received) (resets ());
   run 600.;
   check "a card with nothing to do" (resets () = 0 && !errors = []) "10 minutes, %d restarts" (resets ());
+  let taken = Card.taken () in
+  stop d;
+  check "it is given back at the end" (taken && quiet ()) "bus mastering %s" (if Card.bus_master () then "on" else "off")
+
+let short_of_memory () =
+  let d = start () in
+  let collections = ref 0 in
+  N.on_out_of_memory d.nic (fun () -> incr collections);
+  Cstruct.fail_next := 3;
+  for i = 1 to 10 do Card.receive (frame i) done;
+  run 1.;
+  check "no memory for a frame" (!(d.received) = 7 && N.rx_oom_drops d.nic = 3 && !collections = 1)
+    "%d of 10 received, %d dropped, %d collections" !(d.received) (N.rx_oom_drops d.nic) !collections;
+  stop d
+
+(* What stood before the link went says nothing of what stands after it *)
+let link_flaps () =
+  let d = start () in
+  Card.stuck := true;
+  ignore (write d.nic 1);
+  run 4.5;
+  Card.flap ();
+  run 4.5;
+  let before = resets () in
+  run 3.;
+  check "the link goes and comes while it stands" (before = 0 && resets () = 1 && List.length !(d.links) >= 2)
+    "%d restarts 4.5 s later, %d after 3 s more" before (resets ());
   stop d
 
 let without_link () =
@@ -182,7 +212,11 @@ let stands_still () =
   (* somewhere in the ring, with frames received as well *)
   for i = 1 to 300 do ignore (write d.nic i); Card.receive (frame i); step () done;
   Card.sent := [];
-  Card.stuck := true;
+  (* the restart comes with a frame half received, and the card loses its
+     address *)
+  Card.receive ~eop:false (frame 301);
+  step ();
+  Card.(stuck := true; nvm := false);
   for i = 1 to 3 do ignore (write d.nic (1000 + i)) done;
   run 4.;
   check "4 s without a frame sent" (resets () = 0 && !errors = []) "%d restarts" (resets ());
@@ -202,8 +236,8 @@ let stands_still () =
     (List.length (sent ()));
   run 3.;
   check "the link went and came" (!(d.links) = [ "up"; "down" ]) "%s" (String.concat " after " !(d.links));
-  Card.receive (frame 0);
-  run 1.;
+  check "the card is set up as at the start" Card.(taken () && !autonegotiations = 1 && get (Regs.ral 0) = mac_low)
+    "%d autonegotiations" !Card.autonegotiations;
   let r0 = !(d.received) in
   let r = List.init 2500 (fun i -> let r = write d.nic (3000 + i) in Card.receive (frame i); step (); r) in
   run 1.;
@@ -289,6 +323,8 @@ let ends_meanwhile ms =
 let () =
   decision ();
   healthy ();
+  short_of_memory ();
+  link_flaps ();
   without_link ();
   held_back ();
   stands_still ();
