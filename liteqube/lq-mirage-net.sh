@@ -912,6 +912,7 @@ EOT
         pci_assign "${VM}" "${dev}"
     fi
     sudo mkdir -p "${STATE}"
+    halted_fws > /dev/null   # those started by hand since go off the list
     # the watcher, before the first client is disconnected: no trial without it
     [ "${mode}" = switch ] || trial_start "${dev}" \
         || die "the trial's watcher did not start: nothing switched (${dev} stays assigned to ${VM} as well)"
@@ -1751,8 +1752,8 @@ restart_mirage_fws() {
     note_fws "$@" || true
     for c in $({ cut -d' ' -f1 "${FW_STALE}"; cat "${FW_DOWN}"; } 2>/dev/null | awk '!seen[$0]++'); do
         if qvm-check --quiet --running "${c}" 2>/dev/null; then
-            if ! fw_stale "${c}"; then
-                fw_forget "${FW_STALE}" "${c}"
+            if ! fw_stale "${c}"; then   # started since, by hand, say
+                fw_forget "${FW_STALE}" "${c}"; fw_forget "${FW_DOWN}" "${c}"
                 continue
             fi
             [ "${RESTART_FW}" = mirage ] || continue
@@ -1792,10 +1793,15 @@ restart_mirage_fws() {
     done
     return 0
 }
-# Those that did not come back, each followed by a space
+# Those that did not come back, each followed by a space. One that runs again
+# goes off the list: halted later on purpose, it is not to be started. Not
+# while it still waits for its restart: it may be on its way down.
 halted_fws() {
     local c
-    for c in $(cat "${FW_DOWN}" 2>/dev/null); do qvm-check --quiet --running "${c}" 2>/dev/null || printf '%s ' "${c}"; done
+    for c in $(cat "${FW_DOWN}" 2>/dev/null); do
+        if ! qvm-check --quiet --running "${c}" 2>/dev/null; then printf '%s ' "${c}"
+        elif ! fw_stale "${c}"; then fw_forget "${FW_DOWN}" "${c}"; fi
+    done
 }
 # Those that run, but were not restarted, likewise
 stale_fws() {
@@ -1818,6 +1824,7 @@ cmd_rollback() {
     # their netvm was set to something else since
     clients=$(clients_of "${VM}") \
         || die_unchanged "could not list the qubes using ${VM} (does qubesd answer?): no qube moved back; $0 rollback again"
+    halted_fws > /dev/null   # those started by hand since go off the list
     # what shows how VM did, before it stops
     if [ -z "${EVIDENCE_SAVED}" ] && { qvm-check --quiet --running "${VM}" 2>/dev/null || [ -e "${TRIALF}" ]; }; then
         collect "${ROLLBACK_REASON:-rollback}" || echo "evidence not saved" >&2
