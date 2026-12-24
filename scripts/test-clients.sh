@@ -4,11 +4,14 @@
 # who has an address that several of them come with (address.ml), built
 # natively and run against the xenstored in memory of test-xenstore/, with
 # test-clients/'s and test-netback/'s stand-ins for mirage-xen, io-page,
-# mirage-qubes and the clock. Needs unikernel/duniverse (make pull, or a
-# build, which applies the patches). UNIKERNEL_DIR may name another
-# directory with those, NETXEN_DIR another mirage-net-xen tree
-# (mutation checks).
+# mirage-qubes and the clock. Then the client side as a whole: clients.ml
+# with all of these, the real netcore/ and the libraries it uses, on a
+# stand-in for igc/ (test-clients/whole/). Needs unikernel/duniverse (make
+# pull, or a build, which applies the patches). UNIKERNEL_DIR may name
+# another directory with the .ml files of unikernel/, NETXEN_DIR another
+# mirage-net-xen tree (mutation checks).
 set -euo pipefail
+failed=0
 Q="$(dirname "$(realpath "$0")")"
 . "$Q/env.sh"
 W=${WORKDIR:-$(mktemp -d)}
@@ -35,4 +38,22 @@ PKGS=lwt,lwt.unix,logs,fmt,ipaddr,angstrom,domain-name,duration,cstruct,macaddr,
 srcs=$(ocamlfind ocamldep -package $PKGS -sort *.mli *.ml)
 ocamlfind ocamlopt -package $PKGS -linkpkg -w -a barrier_stubs.c $srcs -o test_clients >"$W/clients-build.log" 2>&1 \
   || { cat "$W/clients-build.log"; echo "FAIL build"; exit 1; }
-timeout 60 ./test_clients
+timeout 60 ./test_clients || failed=1
+
+# The client side as a whole; arp, tcpip's ipv4, mirage-nat and the DNS
+# client come from the duniverse, as in a build
+B="$W/clients-whole"
+mkdir -p "$B"
+cp "$W"/clients-build/*.{ml,mli,c,h} "$Q"/../test-clients/whole/*.ml "$U/clients.ml" "$Q"/../netcore/*.ml* \
+   "$D"/arp/src/*.ml* "$D"/arp/mirage/*.ml* "$D"/mirage-tcpip/src/ipv4/*.ml* "$D"/mirage-nat/lib/*.ml* \
+   "$D"/ocaml-dns/client/dns_client.ml* "$B/"
+cd "$B"
+rm test_clients.ml
+for m in $(cd "$Q/../netcore" && ls *.ml); do m=${m%.ml}; echo "module ${m^} = ${m^}"; done >netcore.ml
+PKGS=$PKGS,digestif.ocaml,mirage-crypto-rng,lru,ethernet,cmdliner,tcpip,tcpip.tcp,tcpip.udp,tcpip.icmpv4
+PKGS=$PKGS,tcpip.checksum,dns,dns.cache,randomconv
+srcs=$(ocamlfind ocamldep -package $PKGS -sort *.mli *.ml)
+ocamlfind ocamlopt -package $PKGS -linkpkg -w -a barrier_stubs.c $srcs -o test_whole >"$W/clients-build.log" 2>&1 \
+  || { cat "$W/clients-build.log"; echo "FAIL build"; exit 1; }
+timeout 60 ./test_whole || failed=1
+exit "$failed"

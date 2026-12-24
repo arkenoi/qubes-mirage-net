@@ -2,39 +2,7 @@
    natively against a xenstored in memory (test-xenstore/xs_store.ml), with
    the test as dom0 and as the client qubes. *)
 open Lwt.Infix
-
-let failed = ref 0
-let passed = ref 0
-
-let check name ok fmt =
-  Printf.ksprintf
-    (fun s ->
-      incr (if ok then passed else failed);
-      Printf.printf "%s %s: %s\n%!" (if ok then "PASS" else "FAIL") name s)
-    fmt
-
-(* let everything run that can *)
-let settle () =
-  let rec go n = if n = 0 then Lwt.return_unit else Lwt.pause () >>= fun () -> go (n - 1) in
-  Lwt_main.run (go 200)
-
-(* What the unikernel logs at error level *)
-let errors = ref []
-
-let () =
-  let report _src level ~over k msgf =
-    msgf (fun ?header:_ ?tags:_ fmt ->
-        Format.kasprintf
-          (fun s ->
-            if level = Logs.Error then errors := s :: !errors;
-            over ();
-            k ())
-          fmt)
-  in
-  Logs.set_reporter { Logs.report };
-  Logs.set_level (Some Logs.Info)
-
-let second = 1_000_000_000L
+open Peer
 
 (* ---- Which clients there are (Dao) ---- *)
 
@@ -45,16 +13,6 @@ let attach domid ip =
   Xs_store.write (dir ^ "/0/ip") ip
 
 let detach domid = Xs_store.rm (Printf.sprintf "backend/vif/%d" domid)
-
-let reset () =
-  Hashtbl.reset Xs_store.nodes;
-  Xs_store.watches := [];
-  (Xs_store.before := fun _ -> ());
-  (Xs_store.refuse := fun _ -> None);
-  errors := []
-
-let state p =
-  match Lwt.state p with Lwt.Sleep -> "goes on" | Lwt.Return _ -> "has ended" | Lwt.Fail e -> "has failed: " ^ Printexc.to_string e
 
 let clients_seen seen = String.concat "," (List.map string_of_int !seen)
 
@@ -132,6 +90,19 @@ let other_errors () =
   settle ();
   check "a second later they are looked at again" (!seen = [ 5; 7 ]) "%s" (clients_seen seen);
 
+  (* the same for the address of a vif *)
+  refused := 0;
+  (Xs_store.refuse :=
+     function Xs_protocol.Request.PathOp ("backend/vif/5/0/ip", Read) -> incr refused; Some "EIO" | _ -> None);
+  attach 9 "10.137.0.9";
+  settle ();
+  check "an address that cannot be read takes no client away" (!refused > 0 && List.mem 5 !seen) "%d refused; %s" !refused
+    (clients_seen seen);
+  (Xs_store.refuse := fun _ -> None);
+  Mirage_sleep.pass second;
+  settle ();
+  check "a second later it is read" (!seen = [ 5; 7; 9 ]) "%s" (clients_seen seen);
+
   (* the watch itself is refused: xenstored's limit of watches *)
   Lwt.cancel watch;
   settle ();
@@ -145,75 +116,20 @@ let other_errors () =
   (Xs_store.refuse := fun _ -> None);
   Mirage_sleep.pass second;
   settle ();
-  check "is asked for again" (!seen = [ 5; 7 ]) "%s" (clients_seen seen);
+  check "is asked for again" (!seen = [ 5; 7; 9 ]) "%s" (clients_seen seen);
   Lwt.cancel watch;
   settle ();
   check "one watch each time" (!Xs_store.watches = []) "%d watches left" (List.length !Xs_store.watches)
 
 (* ---- One vif, from connection to connection (Client_vif, the netback) ---- *)
 
-(* The client's netfront, played by the test: what it writes to XenStore,
-   and its transmit ring, enough of it to see whether anyone reads it. *)
-let front domid = Printf.sprintf "/local/domain/%d/device/vif/0" domid
-let back domid = Printf.sprintf "backend/vif/%d/0" domid
-let back_state domid = Option.value ~default:"none" (Xs_store.read_opt (back domid ^ "/state"))
-
-(* What dom0 writes: both directories, each end's state Initialising *)
-let plug domid =
-  let b = back domid and f = front domid in
-  List.iter
-    (fun (k, v) -> Xs_store.write k v)
-    [ (b ^ "/frontend", f); (b ^ "/frontend-id", string_of_int domid); (b ^ "/online", "1"); (b ^ "/state", "1");
-      (b ^ "/ip", Printf.sprintf "10.137.0.%d" domid); (f ^ "/backend", Xs_store.home ^ b); (f ^ "/backend-id", "3");
-      (f ^ "/state", "1"); (f ^ "/mac", "00:16:3e:5e:6c:00") ]
-
-let front_state domid s = Xs_store.write (front domid ^ "/state") s
-
-type rings = { tx : (TX.Response.t, int) Ring.Rpc.Front.t; tx_page : Io_page.t; gref : int }
-
-let grefs = ref 0
-
-(* New rings for the next connection; granted, or not *)
-let connect ?(granted = true) domid =
-  grefs := !grefs + 3;
-  let gref = !grefs in
-  let tx_page = Io_page.get 1 and rx_page = Io_page.get 1 in
-  if granted then
-    List.iter (fun (g, p) -> Hashtbl.replace Xen_os.Xen.peer_pages g p) [ (gref, tx_page); (gref + 1, rx_page) ];
-  let ring page size name = Ring.Rpc.of_buf ~buf:(Io_page.to_cstruct page) ~idx_size:size ~name in
-  let tx = Ring.Rpc.Front.init ~sring:(ring tx_page TX.total_size "test.TX") in
-  ignore (ring rx_page RX.total_size "test.RX");
-  List.iter
-    (fun (k, v) -> Xs_store.write (front domid ^ k) v)
-    [ ("/tx-ring-ref", string_of_int gref); ("/rx-ring-ref", string_of_int (gref + 1)); ("/event-channel", "5");
-      ("/request-rx-copy", "1"); ("/state", "4") ];
-  { tx; tx_page; gref }
-
 (* One small frame from the client; whether it was read *)
 let frames_read = ref 0
 
 let send r =
-  let page = Io_page.get 1 in
-  Hashtbl.replace Xen_os.Xen.peer_pages (r.gref + 2) page;
-  let slot = Ring.Rpc.Front.slot r.tx (Ring.Rpc.Front.next_req_id r.tx) in
-  TX.Request.write
-    { TX.Request.gref = Int32.of_int (r.gref + 2); offset = 0; flags = Flags.empty; id = 1; size = 60; extras = [] }
-    slot;
-  ignore (Ring.Rpc.Front.push_requests_and_check_notify r.tx);
   let before = !frames_read in
-  Xen_os.Activations.kick ();
-  settle ();
-  let answered = ref 0 in
-  Ring.Rpc.Front.ack_responses r.tx (fun _ -> incr answered);
-  !frames_read = before + 1 && !answered = 1
-
-(* What the unikernel holds for its connections *)
-let held () =
-  let open Xen_os in
-  Printf.sprintf "%d rings, %d event channels, %d watches, %d sleeps"
-    (!Xen.mapped - !Xen.unmapped) !Eventchn.bound (List.length !Xs_store.watches) (List.length !Mirage_sleep.sleepers)
-
-let nothing = "0 rings, 0 event channels, 0 watches, 0 sleeps"
+  let answered = send r (String.make 60 '\000') in
+  !frames_read = before + 1 && answered
 
 (* Every state the backend writes, in order *)
 let states = ref []
@@ -319,6 +235,18 @@ let comes_back () =
   destroy 5;
   settle ();
   removed "a client destroyed once it has closed" 5 (t, served);
+  (* before it has connected; Windows' would take an InitWait that it finds
+     at Closed for another connection to close *)
+  let t, _, _ = serve 5 in
+  List.iter (fun s -> front_state 5 s; settle ()) [ "5"; "6" ];
+  let closed = written () in
+  front_state 5 "1";
+  settle ();
+  check "one that closes first: InitWait once it has left Closed" (closed = "2,5,6" && written () = "2,5,6,2")
+    "states written: %s; then %s" closed (written ());
+  Client_vif.stop t;
+  destroy 5;
+  settle ();
   (* one that does nothing else *)
   let t, _, _ = serve 5 in
   let close () = List.iter (fun s -> front_state 5 s; settle ()) [ "5"; "6"; "1" ] in
@@ -417,6 +345,20 @@ let fails () =
   settle ();
   check "a vif that goes during a pause" (held () = nothing && not (Lwt.is_sleeping served)) "%s; the thread %s" (held ())
     (state served);
+  (* A step of giving the connection back fails: the others are done *)
+  let t, served, _ = serve 5 in
+  ignore (connect 5);
+  settle ();
+  Xen_os.Eventchn.fail_unbind := true;
+  destroy 5;
+  settle ();
+  Xen_os.Eventchn.fail_unbind := false;
+  let logged = List.length !errors in
+  Mirage_sleep.pass second;
+  settle ();
+  check "a step of the teardown that fails" (logged = 1 && held () = nothing && back_state 5 = "none" && not (Lwt.is_sleeping served))
+    "%d errors logged; %s; the thread %s" logged (held ()) (state served);
+  Client_vif.stop t;
   (* XenStore refuses a read *)
   let _, _, _ = serve 5 in
   let refused = ref 0 in
