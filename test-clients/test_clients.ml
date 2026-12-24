@@ -185,7 +185,7 @@ let written () = String.concat "," (List.rev !states)
    Closed already. (libxl's libxl__initiate_device_generic_remove) *)
 let detach_vif domid =
   Xs_store.write (back domid ^ "/online") "0";
-  Xs_store.write (back domid ^ "/state") "5"
+  if back_state domid <> "6" then Xs_store.write (back domid ^ "/state") "5"
 
 let destroy domid =
   Xs_store.atomically (fun () ->
@@ -193,8 +193,9 @@ let destroy domid =
       if back_state domid <> "6" then detach_vif domid)
 
 (* The vif goes: what dom0 waits for, and that nothing is left once it has
-   (clients.ml sees that and says so) *)
-let removed name domid (t, served) =
+   (clients.ml sees that and says so). The log warned of the connections
+   that [failed], and of nothing else *)
+let removed ?(failed = 0) name domid (t, served) =
   check (name ^ ": Closed, for dom0 to see") (back_state domid = "6") "state %s" (back_state domid);
   Mirage_sleep.pass second;
   settle ();
@@ -203,7 +204,9 @@ let removed name domid (t, served) =
   if back_state domid = "none" then Client_vif.stop t;
   settle ();
   check (name ^ ": nothing is left") (held () = nothing && not (Lwt.is_sleeping served)) "%s; the thread %s" (held ())
-    (state served)
+    (state served);
+  check (name ^ ": the log") (!errors = [] && List.length !warnings = failed) "%d warnings%s" (List.length !warnings)
+    (match !errors @ !warnings with [] -> "" | last :: _ -> ", the last: " ^ last)
 
 (* A client that connects, stays and is destroyed *)
 let one_connection () =
@@ -314,15 +317,15 @@ let goes () =
   let read = send r in
   Xs_store.atomically (fun () -> detach_vif 5);
   settle ();
-  check "a vif detached: its client is waited for" (read && back_state 5 = "5") "state %s" (back_state 5);
-  front_state 5 "5";
-  settle ();
+  check "a vif detached: its client is not waited for" (read && written () = "2,4,6") "states written: %s" (written ());
   removed "a vif detached" 5 (t, served);
   let t, served, _ = serve 5 in
   ignore (connect 5);
   settle ();
   Xs_store.rm "backend/vif/5";
   Client_vif.stop t;
+  settle ();
+  Mirage_sleep.pass second;
   settle ();
   check "a directory that dom0 removed" (held () = nothing && not (Lwt.is_sleeping served) && back_state 5 = "none")
     "%s; the thread %s" (held ()) (state served);
@@ -336,19 +339,66 @@ let goes () =
   settle ();
   check "a vif that dom0 made again meanwhile stays" (back_state 5 = "1") "state %s" (back_state 5)
 
+(* A frontend that does not follow our end. Windows' stays Connected whatever
+   our state is, and goes on with the rings it has; dom0 takes the vif away
+   without asking it. And a driver may begin anew without having closed. *)
+let stays () =
+  let t, served, break = serve 5 in
+  let r = connect 5 in
+  settle ();
+  let frames n = List.length (List.filter Fun.id (List.init n (fun _ -> send r))) in
+  let first = frames 300 in
+  Mirage_sleep.pass (Int64.mul 60L second);
+  states := [];
+  break ();
+  settle ();
+  check "a client that stays connected: our end closes" (first = 300 && written () = "5,6") "%d frames; states written: %s" first
+    (written ());
+  Mirage_sleep.pass second;
+  settle ();
+  let again = frames 300 in
+  check "and serves it again, over the rings it has" (written () = "5,6,2,4" && again = 300) "states written: %s; %d frames of 300"
+    (written ()) again;
+  Mirage_sleep.pass (Int64.mul 60L second);
+  front_state 5 "1";
+  settle ();
+  let offered_again = written () in
+  let r = connect 5 in
+  settle ();
+  check "one that begins anew without a close" (offered_again = "5,6,2,4,2" && send r) "states written: %s" (written ());
+  Xs_store.atomically (fun () -> detach_vif 5);
+  settle ();
+  removed ~failed:1 "a vif taken from a client that stays connected" 5 (t, served)
+
 (* A client whose connections fail *)
 let fails () =
-  let t, served, break = serve 5 in
-  let maps = ref 0 in
   let close_and_return () = List.iter (fun s -> front_state 5 s; settle ()) [ "5"; "6"; "1" ] in
-  let try_bad () = ignore (connect ~granted:false 5); settle (); incr maps in
-  try_bad ();
-  check "rings that cannot be mapped" (back_state 5 = "5") "state %s; %s" (back_state 5) (held ());
-  for _ = 1 to 100 do Mirage_sleep.pass second; settle () done;
-  check "not tried again while the client stays connected" (back_state 5 = "5" && !Xen_os.Eventchn.bound = 0) "state %s; %s"
-    (back_state 5) (held ());
-  let pauses = List.init 8 (fun _ -> close_and_return (); let n = offered 5 in try_bad (); n) in
+  let try_bad () = ignore (connect ~granted:false 5); settle () in
   let show l = String.concat "," (List.map string_of_int l) in
+  (* a client that does nothing about it *)
+  let t, served, _ = serve 5 in
+  try_bad ();
+  check "rings that cannot be mapped" (written () = "2,5,6" && !Xen_os.Eventchn.bound = 0) "states written: %s; %s" (written ())
+    (held ());
+  let tries =
+    List.filter
+      (fun _ ->
+        states := [];
+        Mirage_sleep.pass second;
+        settle ();
+        List.mem "2" !states)
+      (List.init 200 succ)
+  in
+  check "are tried again while the client stays connected, less and less often"
+    (tries = [ 1; 3; 7; 15; 31; 63; 123; 183 ] && back_state 5 = "6" && !Xen_os.Eventchn.bound = 0)
+    "after %s s; state %s; %s" (show tries) (back_state 5) (held ());
+  Xs_store.atomically (fun () -> detach_vif 5);
+  settle ();
+  removed ~failed:9 "and the vif goes in such a pause" 5 (t, served);
+  (* one that closes, and comes back with others *)
+  let t, served, break = serve 5 in
+  try_bad ();
+  let pauses = List.init 8 (fun _ -> close_and_return (); let n = offered 5 in try_bad (); n) in
   check "a pause that grows before each next one" (pauses = [ 1; 2; 4; 8; 16; 32; 60; 60 ]) "%s s" (show pauses);
   close_and_return ();
   ignore (offered 5);
@@ -358,7 +408,7 @@ let fails () =
   Mirage_sleep.pass (Int64.mul 60L second);
   break ();
   settle ();
-  check "a connection that breaks is given back" (read && back_state 5 = "5" && !Xen_os.Eventchn.bound = 0) "state %s; %s"
+  check "a connection that breaks is given back" (read && back_state 5 = "6" && !Xen_os.Eventchn.bound = 0) "state %s; %s"
     (back_state 5) (held ());
   close_and_return ();
   let n = offered 5 in
@@ -400,7 +450,7 @@ let fails () =
      | _ -> None);
   ignore (connect 5);
   settle ();
-  let failed = back_state 5 = "5" in
+  let failed = back_state 5 = "6" in
   close_and_return ();
   ignore (offered 5);
   let r = connect 5 in
@@ -410,6 +460,23 @@ let fails () =
   destroy 5;
   settle ();
   Client_vif.stop t;
+  (* or the write that tells the client that it is connected *)
+  let refused = ref 0 in
+  let refuse = function
+    | Xs_protocol.Request.PathOp (p, Write "4") when p = back 5 ^ "/state" && !refused = 0 -> incr refused; Some "EIO"
+    | _ -> None
+  in
+  let t, served, _ = serve ~refuse 5 in
+  let r = connect 5 in
+  settle ();
+  let failed = back_state 5 = "6" && !Xen_os.Eventchn.bound = 0 in
+  Mirage_sleep.pass second;
+  settle ();
+  check "a connection that its client is not told of is made again" (!refused = 1 && failed && back_state 5 = "4" && send r)
+    "states written: %s; %s" (written ()) (held ());
+  destroy 5;
+  settle ();
+  removed ~failed:1 "and goes as any other" 5 (t, served);
   (* or a write, while the vif is offered *)
   let refused = ref 0 in
   let refuse = function
@@ -427,7 +494,7 @@ let fails () =
     (held ());
   destroy 5;
   settle ();
-  removed "a vif that was offered twice" 5 (t, served)
+  removed ~failed:1 "a vif that was offered twice" 5 (t, served)
 
 (* dom0 can take the vif away at any time: libxl fails the detach if the
    directory is not gone 10 s after its request, and does not remove it then *)
@@ -439,15 +506,29 @@ let detached () =
   in
   let break_link = ref ignore in
   let serve domid = let t, served, break = serve domid in break_link := break; (t, served) in
-  (* We ask such a client for nothing, and leave our own state as it is *)
-  let break_and_begin_anew () = ignore (connect 5); settle (); front_state 5 "1"; !break_link (); settle () in
+  (* A client that begins anew just before we look at it, to close: we ask it
+     for nothing, and leave our own state as it is *)
+  let break_and_begin_anew () =
+    ignore (connect 5);
+    settle ();
+    let before = !Xs_store.before in
+    (Xs_store.before :=
+       fun r ->
+         (match r with
+         | Xs_protocol.Request.PathOp (p, Read) when p = front 5 ^ "/state" ->
+             Xs_store.before := before;
+             front_state 5 "1"
+         | _ -> ());
+         before r);
+    !break_link ();
+    settle ();
+    if back_state 5 <> "4" then failwith ("we are at " ^ back_state 5)
+  in
   List.iter
     (fun (state, reach) ->
       let t, served = serve 5 in
       reach ();
-      Xs_store.atomically (fun () ->
-          Xs_store.write (back 5 ^ "/online") "0";
-          if back_state 5 <> "6" then Xs_store.write (back 5 ^ "/state") "5");
+      Xs_store.atomically (fun () -> detach_vif 5);
       let rec wait n =
         settle ();
         if back_state 5 = "none" || n = 100 then n else begin Mirage_sleep.pass second; wait (n + 1) end
@@ -516,6 +597,80 @@ let detached () =
     (show after_failures) (show at_connected);
   settle ()
 
+(* dom0 removes the directory without asking, or asks for the end, just
+   before one of our writes: that write must not make the directory again,
+   which nobody would remove then *)
+let taken_while_connecting () =
+  let gone () = Xs_store.read_opt "backend/vif/5" = None in
+  let at reached act =
+    let acted = ref false in
+    let t, served, _ =
+      serve 5 ~refuse:(function
+        | Xs_protocol.Request.PathOp (p, Write v) when (not !acted) && reached p v -> acted := true; act (); None
+        | _ -> None)
+    in
+    ignore (connect 5);
+    settle ();
+    (!acted, t, served)
+  in
+  let offered p _ = String.starts_with ~prefix:(back 5 ^ "/feature-") p and connected p v = p = back 5 ^ "/state" && v = "4" in
+  List.iter
+    (fun (name, reached) ->
+      let acted, t, served =
+        at reached (fun () -> List.iter Xs_store.rm [ front 5; "backend/vif/5" ])
+      in
+      let at_once = gone () in
+      Client_vif.stop t;
+      settle ();
+      Mirage_sleep.pass second;
+      settle ();
+      check ("removed while " ^ name) (acted && at_once && gone () && held () = nothing && not (Lwt.is_sleeping served))
+        "the directory is %s; %s; the thread %s" (if gone () then "gone" else "there") (held ()) (state served);
+      let acted, t, served = at reached (fun () -> Xs_store.atomically (fun () -> detach_vif 5)) in
+      if not acted then failwith "dom0 has not acted";
+      removed ("detached while " ^ name) 5 (t, served))
+    [ ("it is offered", offered); ("its client connects", connected) ]
+
+(* The connection breaks as soon as it is made, when our wait for its
+   client's close has only begun: before any answer of XenStore's *)
+let breaks_at_once () =
+  let connection ~breaks_at =
+    let requests = ref (-1) and broken = ref false and break = ref ignore in
+    let t, _, b =
+      serve 5 ~refuse:(fun r ->
+          (match r with
+          | Xs_protocol.Request.PathOp (p, Write "4") when p = back 5 ^ "/state" -> requests := 0
+          | _ -> if !requests >= 0 then incr requests);
+          if !requests = breaks_at && not !broken then begin
+            broken := true;
+            Xs_store.hold ();
+            Lwt.async (fun () -> Lwt.pause () >>= fun () -> !break (); Lwt.pause () >|= Xs_store.release)
+          end;
+          None)
+    in
+    break := b;
+    ignore (connect 5);
+    settle ();
+    Mirage_sleep.pass second;
+    settle ();
+    let holds = held () and states = written () in
+    destroy 5;
+    settle ();
+    Mirage_sleep.pass second;
+    Client_vif.stop t;
+    settle ();
+    (holds, states, held ())
+  in
+  let usual, _, _ = connection ~breaks_at:(-2) in
+  let all = List.map (fun n -> (n, connection ~breaks_at:n)) (List.init 12 succ) in
+  let broken = List.filter (fun (_, (_, states, _)) -> states <> "2,4") all in
+  let wrong = List.filter (fun (_, (holds, states, left)) -> holds <> usual || states <> "2,4,5,6,2,4" || left <> nothing) broken in
+  check "a connection that breaks as soon as it is made" (List.length broken >= 5 && wrong = [])
+    "before the answers to %s; then %s; %s" (String.concat "," (List.map (fun (n, _) -> string_of_int n) broken)) usual
+    (match wrong with
+    | [] -> "never anything else"
+    | (n, (holds, states, left)) :: _ -> Printf.sprintf "but with the %dth: states %s; %s; then %s" n states holds left)
+
 (* ---- Two connections with one address (Address) ---- *)
 
 let one_address () =
@@ -580,7 +735,10 @@ let () =
   one_connection ();
   comes_back ();
   goes ();
+  stays ();
   fails ();
   detached ();
+  taken_while_connecting ();
+  breaks_at_once ();
   Printf.printf "%d passed, %d failed\n" !passed !failed;
   exit (if !failed = 0 then 0 else 1)

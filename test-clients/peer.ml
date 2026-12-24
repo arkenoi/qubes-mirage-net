@@ -18,15 +18,19 @@ let settle () =
   let rec go n = if n = 0 then Lwt.return_unit else Lwt.pause () >>= fun () -> go (n - 1) in
   Lwt_main.run (go 200)
 
-(* What the unikernel logs at error level *)
+(* What the unikernel logs at error level, and what as a warning *)
 let errors = ref []
+let warnings = ref []
 
 let () =
   let report _src level ~over k msgf =
     msgf (fun ?header:_ ?tags:_ fmt ->
         Format.kasprintf
           (fun s ->
-            if level = Logs.Error then errors := s :: !errors;
+            (match level with
+            | Logs.Error -> errors := s :: !errors
+            | Logs.Warning -> warnings := s :: !warnings
+            | _ -> ());
             over ();
             k ())
           fmt)
@@ -43,9 +47,11 @@ let reset () =
   Hashtbl.reset Xs_store.nodes;
   Xs_store.watches := [];
   Xs_store.open_transactions := [];
+  Hashtbl.reset Xs_store.transaction;
   (Xs_store.before := fun _ -> ());
   (Xs_store.refuse := fun _ -> None);
-  errors := []
+  errors := [];
+  warnings := []
 
 (* The client's netfront, played by the test: what it writes to XenStore,
    and its transmit ring, enough of it to see whether anyone reads it. *)
@@ -99,8 +105,10 @@ let send r frame =
   ignore (Ring.Rpc.Front.push_requests_and_check_notify r.tx);
   Xen_os.Activations.kick ();
   settle ();
+  (* the page's req_prod and rsp_prod: one that went back is not for us to follow *)
+  let index at = Cstruct.LE.get_uint32 (Io_page.to_cstruct r.tx_page) at in
   let answered = ref 0 in
-  Ring.Rpc.Front.ack_responses r.tx (fun _ -> incr answered);
+  if index 8 = index 0 then Ring.Rpc.Front.ack_responses r.tx (fun _ -> incr answered);
   !answered = 1
 
 (* What the unikernel holds for its connections *)

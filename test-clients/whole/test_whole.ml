@@ -136,8 +136,9 @@ let two_vifs r5 =
    the first is due to go *)
 let made_again () =
   let taken_away () =
-    Xs_store.write (back 7 ^ "/online") "0";
-    Xs_store.write (back 7 ^ "/state") "5";
+    Xs_store.atomically (fun () ->
+        Xs_store.write (back 7 ^ "/online") "0";
+        Xs_store.write (back 7 ^ "/state") "5");
     settle ();
     front_state 7 "6";
     settle ()

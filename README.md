@@ -212,8 +212,9 @@ copies in one hypercall), `patches/mirage-net-xen-2.1.9-mtu-range.patch`
 (a client's MTU only in 576..65535),
 `patches/mirage-net-xen-2.1.9-write-now.patch` (a frame that can go out at
 once does, without Lwt), `patches/mirage-net-xen-2.1.9-again.patch` (a
-vif whose client closes and comes back is connected again, and no wait
-outlives the vif),
+vif whose client closes and comes back is connected again, no wait
+outlives the vif, and our close does not wait for a client that stays
+connected),
 `patches/mirage-xen-9.0.1-sleepers.patch` (new sleeps armed on every
 main-loop iteration), `patches/mirage-xen-9.0.1-copy-batch.patch`
 (`Xen.Import.copy_batch`: up to 32 grant copies in one GNTTABOP_copy
@@ -861,8 +862,10 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   start), with new rings once everything of the last connection is given
   back (`unikernel/client_vif.ml`). A connection that fails (rings that
   cannot be mapped, say) is given back and the vif served again after 1 s,
-  doubled each time up to 60 s, 1 s again after a connection of a minute;
-  the client has to close its end first. A client that closes is served
+  doubled each time up to 60 s, 1 s again after a connection of a minute. A
+  client that stays connected when our end closes, as Windows' driver does,
+  is not waited for: the next connection goes on with the rings it has. One
+  that begins anew without a close has closed. A client that closes is served
   again at once, but one that has closed five times without a connection of
   a minute waits like that too: each connection costs as much as one that
   fails. A pause ends when dom0 takes the vif away. dom0 owns the vif's
@@ -870,11 +873,15 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   away and waits for that, a second after our `Closed`, or when the
   frontend's `state` is gone: when dom0 destroys the client, but a
   client that removes that key itself also ends its vif, until dom0
-  attaches it again. Of several vifs with one address (an HVM and its
-  stub domain, a qube started again before its old vif is gone) the one
-  that came last has it, to send and to receive; when it ends, the one
-  that came last of the others. One that closes and connects again keeps
-  its place (`unikernel/address.ml`).
+  attaches it again. Each connected vif has two watches in XenStore, for its
+  frontend's `state` and dom0's `online`, and xenstored lets a qube have
+  only so many (oxenstored 100 by default, the C one 128): with some 49
+  clients connected the next one's connection fails, and is tried again as
+  above. (Linux's netback has three or four for each vif.) Of several vifs
+  with one address (an HVM and its stub domain, a qube started again before
+  its old vif is gone) the one that came last has it, to send and to
+  receive; when it ends, the one that came last of the others. One that
+  closes and connects again keeps its place (`unikernel/address.ml`).
   The Qubes firewall rules for each client come from QubesDB
   (`/qubes-firewall/<ip>`) and are re-read on change.
   NAT uses the uplink address. DNS sent to the virtual resolvers
@@ -1394,14 +1401,17 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   over (the unikernel ended before: 8 of the first 14 checks fail). And one
   vif from connection to connection, the test playing its frontend: it
   connects, sends, and is destroyed; closes and comes back 20 times, and
-  again and again without a pause of its own; goes before it has
-  connected, or once it has closed; is detached, in each state it can be
-  in, the pause after a failure among them; and fails to connect again and
-  again. What dom0 and the client see in XenStore at each step, the
-  pauses, and no ring, event channel, watch or sleep left over, also when
-  a step of the teardown fails (the netback without the last patch,
-  connected once: 17 of 28 checks fail). And who has an address that
-  several vifs come with (`unikernel/address.ml`). Then the
+  again and again without a pause of its own; stays connected when our end
+  closes, and goes on over the rings it has; begins anew without a close;
+  goes before it has connected, or once it has closed; is detached, in each
+  state it can be in, the pause after a failure and the time between two of
+  our writes among them; and fails to connect again and again. What dom0 and
+  the client see in XenStore at each step, the pauses, a warning for each
+  connection that fails and none for others, and no ring, event channel,
+  watch or sleep left over, also when a step of the teardown fails or the
+  link breaks while XenStore has not answered yet (the netback without the
+  last patch, connected once: 17 of 28 checks fail). And who has an address
+  that several vifs come with (`unikernel/address.ml`). Then the
   client side as a whole: `unikernel/clients.ml` with the real `netcore/`
   on a card whose wire the test holds. A client's datagram goes to the
   LAN, a connection that ends leaves nothing in the router, and of two
@@ -2305,12 +2315,8 @@ changes that break them.
   the changes marked; four of them as mirage-qubes 2.1.0 makes them (the
   request id's length check, the V3 trigger's service name, the connect
   handler's request id, and each chunk's own length in `send`).
-- `patches/mirage-net-xen-2.1.9-client-gso.patch`,
-  `patches/mirage-net-xen-2.1.9-close.patch`,
-  `patches/mirage-net-xen-2.1.9-unanswered.patch`,
-  `patches/mirage-net-xen-2.1.9-again.patch`,
-  `patches/mirage-xen-9.0.1-sleepers.patch`,
-  `patches/mirage-xen-9.0.1-end-access.patch`,
+- `patches/mirage-net-xen-2.1.9-*.patch`,
+  `patches/mirage-xen-9.0.1-*.patch`,
   `patches/mirage-solo5-0.10.0-sleepers.patch`,
   `patches/shared-memory-ring-3.2.1-*.patch`,
   `patches/charrua-client-2.1.1-server-id.patch`: changes to
