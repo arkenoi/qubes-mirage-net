@@ -1,0 +1,51 @@
+mirage-net-xen 2.1.9 (https://github.com/mirage/mirage-net-xen, ISC licence:
+the copyright notice in lib/netif.ml applies), patched for qubes-mirage-net,
+on top of mirage-net-xen-2.1.9-refused.patch: no memory for the pages that a
+frame of several slots is copied into.
+
+The backend asks for these 18 pages with a client's first such frame. If there
+was no memory for them the exception came before the answers: two of the
+frame's requests were never answered, and the client did not get their pages
+back.
+
+- netif.ml: without memory for the 18 pages the frame is copied through the
+  two pages that a client without GSO uses, with more hypercalls; the next
+  frame asks for the 18 again
+
+diff -ruN a/lib/netif.ml b/lib/netif.ml
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -740,21 +740,21 @@
+              | Ok () -> read (Io_page.to_cstruct b.rx_scratch); 0
+              | Error _ -> -1)
+           | _ :: more_after ->
+-            let scratch, pages =
++            let scratch =
+               match more_after with
+               | _ :: _ when nf.t.accepts_gso_v4 ->
+-                let big =
+-                  match b.rx_big with
+-                  | Some p -> p
+-                  | None ->
+-                    (* bound: once per device, 18 pages *)
+-                    let p = Io_page.get 18 in
+-                    b.rx_big <- Some p;
+-                    p
+-                in
+-                (big, 18)
+-              | _ -> (b.rx_scratch, Io_page.length b.rx_scratch / Io_page.page_size)
++                (match b.rx_big with
++                 | Some p -> p
++                 | None ->
++                   (* bound: once per device, 18 pages. If there is no memory
++                      for them the small one does, with more hypercalls: an
++                      exception here would leave the request unanswered. *)
++                   match Io_page.get 18 with
++                   | p -> b.rx_big <- Some p; p
++                   | exception Out_of_memory -> b.rx_scratch)
++              | _ -> b.rx_scratch
+             in
++            let pages = Io_page.length scratch / Io_page.page_size in
+             let ops = b.rx_copy_ops and status = b.rx_copy_status in
+             let n = fill_tx_copy_ops ops ~pages 0 (frag :: rest) in
+             (match

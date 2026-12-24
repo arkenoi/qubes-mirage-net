@@ -775,6 +775,36 @@ let each_client_s_own () =
     (Printf.sprintf "%d lines for 200 faults, then %d for one of the next client" many one);
   Lwt.return_unit
 
+(* The pages that a frame of several slots is copied into are asked for with
+   the first such frame. Without memory for them it takes the way of a client
+   without GSO; its first request must not stay without an answer. *)
+let no_pages () =
+  device 60 >>= fun d ->
+  let p = d.peer in
+  let frame seed = packet ~gso:1448 p (payload 9000 seed) [ 3000; 3000; 2000; 1000 ] in
+  let answers = ref [] in
+  let send ~memory seed =
+    let slots, ids = frame seed in
+    Io_page.refuse := not memory;
+    push p slots;
+    settle () >>= fun () ->
+    Io_page.refuse := false;
+    let rs = responses p in
+    let others, nulls = split rs in
+    answers := !answers @ [ summary rs ];
+    Lwt.return
+      (List.mem (payload 9000 seed, Some 1448) (got d)
+       && others = List.sort compare (List.map (fun id -> (id, TX.Response.OKAY)) ids)
+       && nulls = 1)
+  in
+  send ~memory:false 61 >>= fun without ->
+  send ~memory:true 62 >>= fun after ->
+  check (without && after && free_slots p = nr_ents p)
+    "no memory for the pages of a frame of several slots: delivered whole, answered, every slot back"
+    (Printf.sprintf "%b, answers %s; with memory again %b, %s; %d of %d slots free" without (List.nth !answers 0) after
+       (List.nth !answers 1) (free_slots p) (nr_ents p));
+  Lwt.return_unit
+
 let read_capture path =
   let ic = open_in_bin path in
   let s = really_input_string ic (in_channel_length ic) in
@@ -958,6 +988,6 @@ let () =
   Lwt_main.run
     (cost captured () >>= honest >>= bad_offset >>= failed_copy >>= first_fails >>= bad_sizes >>= many_bad >>= close_while_held
      >>= close_at_batch_end >>= cancel_while_held >>= rx_refill_race >>= rx_close_wakes >>= batched_copies >>= write_now >>= mtu_range
-     >>= not_accepted >>= few_lines >>= each_client_s_own >>= firewall captured);
+     >>= not_accepted >>= few_lines >>= each_client_s_own >>= no_pages >>= firewall captured);
   Printf.printf "SUMMARY %d passed, %d failed\n" !passed !failed;
   exit (if !failed = 0 then 0 else 1)

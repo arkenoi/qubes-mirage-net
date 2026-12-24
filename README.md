@@ -232,6 +232,8 @@ with every frame is logged the first, the tenth, the hundredth time and so
 on, not each time), `patches/mirage-net-xen-2.1.9-refused.patch` (a state
 that XenStore refuses to write ends the attempt, and the next one answers a
 client's close that was not answered),
+`patches/mirage-net-xen-2.1.9-no-pages.patch` (a frame of several slots is
+copied through two pages if there is no memory for its own 18),
 `patches/mirage-xen-9.0.1-sleepers.patch` (new sleeps armed on every
 main-loop iteration), `patches/mirage-xen-9.0.1-copy-batch.patch`
 (`Xen.Import.copy_batch`: up to 32 grant copies in one GNTTABOP_copy

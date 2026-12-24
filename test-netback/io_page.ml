@@ -6,7 +6,10 @@ type t = (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t
 
 let page_size = 4096
 
+let refuse = ref false (* there is no memory for more *)
+
 let get n =
+  if !refuse then raise Out_of_memory;
   let a = Bigarray.Array1.create Bigarray.char Bigarray.c_layout (n * page_size) in
   Bigarray.Array1.fill a '\000';
   a
