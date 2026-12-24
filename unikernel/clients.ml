@@ -59,7 +59,8 @@ class client_iface eth backend ~domid ~(gateway_ip : Ipaddr.V4.t) ~client_ip cli
     val gone = Lwt.wait ()
     method shutdown = let p, u = gone in if Lwt.is_sleeping p then Lwt.wakeup_later u ()
     method get_rules : Pf_qubes.Parse_qubes.rule list = rules
-    method set_rules new_db = rules <- Dao.read_rules new_db client_ip
+    method set_rules new_db =
+      rules <- Netcore.Rules.of_qubesdb ~root:(Dao.db_root client_ip) (Qubes.DB.KeyMap.to_seq new_db)
     method my_mac = ClientEth.mac eth
     method other_mac = client_mac
     method my_ip = gateway_ip

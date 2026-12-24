@@ -847,10 +847,11 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   queued, and holds up only those: the uplink's receive slots do not wait
   for a client's ring, and the frames still queued when a client goes are
   dropped. NAT and DNS source ports come from the seeded crypto RNG. A
-  `dsthost=` rule whose name does not resolve drops every packet that
-  reaches it with a matching protocol and port, whatever the destination
-  (fail closed); the rules before it still apply, whereas Qubes' Linux
-  firewall then blocks all of the qube's traffic. Replies to the router's
+  `drop` rule with a `dsthost=` whose name does not resolve drops every
+  packet that reaches it with a matching protocol and port, whatever the
+  destination (fail closed), and an `accept` rule with one accepts
+  nothing; the other rules still apply, whereas Qubes' Linux firewall
+  then blocks all of the qube's traffic. Replies to the router's
   own DNS client are accepted only from its resolver's port 53. Messages a
   client or the LAN can trigger per packet are logged at debug level, or
   only the first time and then one in 1024; for the libraries on the packet
@@ -1433,6 +1434,12 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
     rules, a client that leaves and a new uplink address end connections
     both ways. With Mirage_nat_lru and before the change to ICMP errors, 10
     of the 20 cases fail.
+  - `rules`: tables of a qube's rules as dom0 writes them in QubesDB, a
+    packet and the verdict, which is that of Qubes' own agent
+    (`qubesagent/firewall.py`) but for names that do not resolve:
+    `specialtarget=dns` with and without `proto=` and `dstports=`,
+    addresses, ports, ICMP types, names, gaps in the numbers, and what
+    makes the rules a refusal of everything.
 - **nat** (`test-nat.sh`, a native build): `netcore/nat_table.ml` against a
   plain model, a list of connections by age: 200,000 random operations on a
   small table (translated both ways, added, evicted, removed), the same

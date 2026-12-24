@@ -14,27 +14,86 @@ module Log = (val Logs.src_log src : Logs.LOG)
 
 let dns_port = 53
 
+(* What a qube's rules are if they cannot be understood *)
+let deny_all =
+  [
+    {
+      Q.action = Q.Drop;
+      proto = None;
+      specialtarget = None;
+      dst = `any;
+      dstports = None;
+      icmp_type = None;
+      number = 0;
+    };
+  ]
+
+(* The rules of a qube, from its keys in QubesDB below [root], in the order of
+   the keys. dom0 numbers the rules and leaves out what does not count here: a
+   rule for an IPv6 address, one that has expired. So the numbers have gaps, and
+   all that are there are read. What cannot be understood ends in deny-all. The
+   same as Qubes' own agent does (qubesagent/firewall.py). *)
+let of_qubesdb ~root (keys : (string * string) Seq.t) =
+  let root = root ^ "/" in
+  let is_digit c = c >= '0' && c <= '9' in
+  let parse number rule =
+    let n = int_of_string number in
+    Log.debug (fun f -> f "rule %d: %s" n rule);
+    match Q.parse_qubes ~number:n rule with
+    | Error e -> Error (Fmt.str "rule %d: %s" n e)
+    | Ok { proto = Some `icmp; specialtarget = Some `dns; _ } ->
+        (* dom0 lets it be written, nftables would refuse it *)
+        Error (Fmt.str "rule %d: no DNS server is asked by ICMP" n)
+    | Ok { dst = `hosts (Ipaddr.V6 _); _ } ->
+        Error (Fmt.str "rule %d: an IPv6 address for a qube's IPv4 packets" n)
+    | Ok rule -> Ok rule
+  in
+  let read l (key, value) =
+    match l with
+    | Error _ -> l
+    | Ok _ when not (String.starts_with ~prefix:root key) -> l
+    | Ok rules -> (
+        let n = String.length root in
+        match String.sub key n (String.length key - n) with
+        | "policy" -> l (* what no rule matches: dom0 knows no other than drop *)
+        | number when String.length number = 4 && String.for_all is_digit number
+          ->
+            Result.map (fun rule -> rule :: rules) (parse number value)
+        | other -> Error (Fmt.str "%S is not the number of a rule" other))
+  in
+  match Seq.fold_left read (Ok []) keys with
+  | Ok rules -> List.rev rules
+  | Error e ->
+      Log.warn (fun f ->
+          f "%s: defaulting to deny-all because of a rule that is not understood (%s)"
+            root e);
+      deny_all
+
 module Classifier = struct
   let matches_port dstports (port : int) =
     match dstports with
     | None -> true
     | Some (Q.Range_inclusive (min, max)) -> min <= port && port <= max
 
-  let matches_proto rule dns_servers packet =
-    match (rule.Q.proto, rule.Q.specialtarget) with
-    | None, None -> true
-    | None, Some `dns
-      when List.mem packet.ipv4_header.Ipv4_packet.dst dns_servers -> (
-        (* specialtarget=dns applies only to the specialtarget destination IPs, and
-         specialtarget=dns is also implicitly tcp/udp port 53 *)
+  (* specialtarget=dns: the DNS servers the qubes are given, at port 53. With any
+     other dstports= there is nothing it could match (Qubes' own agent makes no
+     nftables rule of it). *)
+  let matches_target rule dns_servers packet =
+    match (rule.Q.specialtarget, rule.Q.dstports) with
+    | None, _ -> true
+    | Some `dns, (None | Some (Q.Range_inclusive (53, 53))) -> (
+        List.mem packet.ipv4_header.Ipv4_packet.dst dns_servers
+        &&
         match packet.transport_header with
         | `TCP header -> header.Tcp.Tcp_packet.dst_port = dns_port
         | `UDP header -> header.Udp_packet.dst_port = dns_port
-        | _ -> false)
-    (* DNS rules can only match traffic headed to the specialtarget hosts, so any other destination
-   isn't a match for DNS rules *)
-    | None, Some `dns -> false
-    | Some rule_proto, _ -> (
+        | `ICMP _ -> false)
+    | Some `dns, Some _ -> false
+
+  let matches_proto rule packet =
+    match rule.Q.proto with
+    | None -> true
+    | Some rule_proto -> (
         match (rule_proto, packet.transport_header) with
         | `tcp, `TCP header ->
             matches_port rule.Q.dstports header.Tcp.Tcp_packet.dst_port
@@ -66,24 +125,28 @@ module Classifier = struct
         | Ok (_ttl, found_ips) ->
             if Ipaddr.V4.Set.mem ip found_ips then `Match rule else `No_match
         | Error (`Msg m) ->
-            (* fail closed, as Qubes' Linux firewall does with a rule set it
-               cannot resolve: an unresolvable "drop dsthost=" must not let
-               the packet fall through to a later accept *)
+            (* Nobody knows whether this packet is one the rule is about. What
+               it was to stop must not get out by a later rule, so a rule that
+               drops matches then, and one that accepts does not. *)
+            let result, so =
+              match rule.Q.action with
+              | Q.Drop -> (`Match rule, "dropping what it may be about")
+              | Q.Accept -> (`No_match, "ignoring the rule")
+            in
             unresolved := !unresolved + 1;
             if !unresolved land 1023 = 1 then
               Log.warn (fun f ->
-                  f "Could not resolve %a: dropping what it would match (%d so far)" Q.pp_rule rule !unresolved);
-            Log.debug (fun f -> f "%s" m);
-            `Unresolved rule
-        | Error _ ->
-            assert
-              false (* TODO: fix type of dns_client so that this case can go *))
+                  f "Could not resolve the name in rule %a: %s (%S) (%d so far)" Q.pp_rule rule so m !unresolved);
+            result)
 end
 
 let find_first_match dns_client dns_servers packet acc rule =
   match acc with
   | `No_match ->
-      if Classifier.matches_proto rule dns_servers packet then
+      if
+        Classifier.matches_target rule dns_servers packet
+        && Classifier.matches_proto rule packet
+      then
         Classifier.matches_dest dns_client rule packet
       else Lwt.return `No_match
   | q -> Lwt.return q
@@ -98,7 +161,6 @@ let classify_client_packet dns_client dns_servers
     `No_match rules
   >|= function
   | `No_match -> `Drop "No matching rule; assuming default drop"
-  | `Unresolved _ -> `Drop "a rule's host name could not be resolved"
   | `Match { Q.action = Q.Accept; _ } -> `Accept
   | `Match ({ Q.action = Q.Drop; _ } as rule) ->
       `Drop
