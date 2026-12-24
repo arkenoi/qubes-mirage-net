@@ -347,6 +347,11 @@ pci_assign() {
     fi
 }
 
+# NAME is a line of stdin, or the first field of one (qvm-ls --raw-data),
+# compared as it is. To the end: with grep -q, which stops at the first
+# match, what still writes a long list fails, and pipefail makes that a "no".
+has_name() { awk -F'|' -v n="$1" '($1 "") == n {f = 1} END {exit !f}'; }
+
 clients_of() {
     qvm-ls --raw-data --fields NAME,NETVM | awk -F'|' -v n="$1" '$2 == n {print $1}'
 }
@@ -1349,7 +1354,7 @@ probe_dvm() {
     fi
     is_qube_name "${d}" || { t_line SKIP "probe: ${d}: not a qube name"; return 1; }
     # a Whonix workstation reaches nothing without its gateway
-    if qvm-tags "${d}" list 2>/dev/null | grep -qx anon-vm \
+    if qvm-tags "${d}" list 2>/dev/null | has_name anon-vm \
         || [[ "$(qvm-prefs "${d}" template 2>/dev/null || true)" == *whonix* ]]; then
         t_line SKIP "probe: ${d} is a Whonix workstation; LQ_MIRAGE_NET_PROBE=NAME of another disposable template"
         return 1
@@ -1769,7 +1774,7 @@ restart_mirage_fws() {
                     if run qvm-start "${c}"; then fw_forget "${FW_DOWN}" "${c}"; continue; fi
                 fi
             fi
-        elif list=$(qvm-ls --raw-data --fields NAME) && ! cut -d'|' -f1 <<< "${list}" | grep -qxF -- "${c}"; then
+        elif list=$(qvm-ls --raw-data --fields NAME) && ! has_name "${c}" <<< "${list}"; then
             # removed since: forgotten
             fw_forget "${FW_STALE}" "${c}"; fw_forget "${FW_DOWN}" "${c}"
             continue
@@ -1884,7 +1889,7 @@ list_unused() {
     users=$(awk -F'|' -v n="${VM}" '$2 == n {print $1}' <<<"${list}" | tr '\n' ' ')
     [ -z "${users}" ] || die "still on ${VM}: ${users}- $0 rollback first, or give them another netvm; nothing was removed"
 }
-there() { cut -d'|' -f1 <<<"${list}" | grep -qxF -- "${VM}"; }
+there() { has_name "${VM}" <<<"${list}"; }
 
 # Removes what install, switch and the reports left in dom0. Not while VM
 # is in use or would start with dom0: that needs a rollback first. Run

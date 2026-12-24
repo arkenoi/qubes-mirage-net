@@ -46,6 +46,7 @@
 # copy_fail_on (a name): qvm-copy-to-vm stops after the first file of it,
 # keeping what came before. hup_in_rollback: as interrupt_in_rollback, a
 # hangup. qubesd_down_calls (a count): the next that many qvm-* calls fail.
+# many_qubes: qvm-ls lists 10000 more qubes after the others.
 # fail_save_clients: writing the state's clients list fails.
 # halt_on_start_QUBE (a qube): it stops as QUBE starts. probe_stubborn:
 # the probe keeps on (probe_slow) though it is killed.
@@ -119,7 +120,8 @@ qvm-ls)
     n=$(basename "$f"); v=$(cat "$SIM/netvm/$n" 2>/dev/null); k=""
     case "$*" in *NETVM,KERNEL*) k="|$(cat "$SIM/prefs/$n/kernel" 2>/dev/null)" ;; esac
     echo "$n|${v:--}$k"
-  done ;;
+  done
+  [ ! -e "$SIM/many_qubes" ] || seq -f "some-other-qube-%g|-|" 10000 ;;
 qvm-create)
   log "$*"; vm=${@: -1}
   [ ! -e "$SIM/vms/$vm" ] || { echo "fake: $vm exists" >&2; exit 1; }
@@ -148,7 +150,7 @@ qvm-remove)
   vm=${@: -1}; log "$*"
   [ -e "$SIM/vms/$vm" ] || { echo "fake: no $vm" >&2; exit 1; }
   rm -rf "$SIM/vms/$vm" "$SIM/prefs/$vm" "$SIM/netvm/$vm" "$SIM/features/$vm" "$SIM/running/$vm" ;;
-qvm-tags) cat "$SIM/tags_$1" 2>/dev/null || true ;;
+qvm-tags) [ ! -e "$SIM/tags_$1" ] || exec cat "$SIM/tags_$1" ;;
 notify-send) log "$*" ;;
 qvm-copy-to-vm)
   log "$*"; vm=$1; shift

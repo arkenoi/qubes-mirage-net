@@ -596,6 +596,9 @@ ok '[ $r1 = 0 ] && grep -q "^SKIP probe: no default disposable template" "$SIM/o
 mkdir -p "$SIM/prefs/ws-dvm2"; echo True > "$SIM/prefs/ws-dvm2/template_for_dispvms"; echo whonix-workstation-17 > "$SIM/prefs/ws-dvm2/template"
 LQ_MIRAGE_NET_PROBE=ws-dvm2 bash "$S" test > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && grep -q "^SKIP probe: ws-dvm2 is a Whonix workstation" "$SIM/out"' "a Whonix disposable template with no anon-vm tag (told by its template): no probe"
+mkdir -p "$SIM/prefs/ws-dvm3"; echo True > "$SIM/prefs/ws-dvm3/template_for_dispvms"; { echo anon-vm; seq 100000; } > "$SIM/tags_ws-dvm3"
+LQ_MIRAGE_NET_PROBE=ws-dvm3 bash "$S" test > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && grep -q "^SKIP probe: ws-dvm3 is a Whonix workstation" "$SIM/out"' "one with that tag before thousands of others: no probe"
 touch "$SIM/vms/lq-mirage-net-probe"; echo "" > "$SIM/netvm/lq-mirage-net-probe"; rm -f "$SIM/default_dispvm"
 bash "$S" test > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 1 ] && grep -q "^FAIL probe: lq-mirage-net-probe exists already, not as this script" "$SIM/out" && [ -e "$SIM/vms/lq-mirage-net-probe" ]' \
@@ -1183,6 +1186,11 @@ bash "$S" rollback > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && on core-net && up core-fw && ! saved && [ ! -e "$SIM/lqstate/fw-down" ] &&
     grep -q "core-fw: a mirage firewall that an earlier restart left halted, starting it" "$SIM/out"' \
    "rollback after that, a new command: starts the firewall that the switch had halted"
+fresh fwmany "${GOOD}"
+mfw core-fw mirage-firewall; touch "$SIM/many_qubes"; mkdir -p "$SIM/lqstate"; echo core-fw > "$SIM/lqstate/fw-down"; rm -f "$SIM/running/core-fw"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && up core-fw && [ ! -e "$SIM/lqstate/fw-down" ]' "rollback among thousands of qubes: a firewall left halted is not taken for a removed one"
+
 # a firewall whose netvm was changed is restarted whichever attempt of the
 # rollback goes through, and however an earlier one, or a command, ended
 restarts() { [ "$(grep -c "^qvm-start core-fw$" "$SIM/log")" = "$1" ]; }
@@ -1422,6 +1430,9 @@ ok '[ $r = 0 ] && removed && [ -z "$(ls "$SIM/policy.d")" ] && [ ! -e "$SIM/lqst
 ok '[ -e "$SIM/kdir/vmlinuz" ] && grep -q "$SIM/kdir stays: it is the kernel of other" "$SIM/out"' "uninstall: a kernel that another qube uses stays"
 echo other-kernel > "$SIM/prefs/other/kernel"; uninstall --yes; r=$?
 ok '[ $r = 0 ] && [ "$(ls "$SIM/kdir")" = mine ] && [ ! -e "$SIM/lqstate" ]' "uninstall again: the kernel goes too, a file of somebody else's stays"
+fresh uninstallmany "${GOOD}"
+touch "$SIM/many_qubes"; uninstall --yes; r=$?
+ok '[ $r = 0 ] && removed && grep -q "^core-net-u is uninstalled$" "$SIM/out"' "uninstall among thousands of qubes: core-net-u is found, and removed"
 
 echo "SUMMARY ${passes} passed, ${fails} failed"
 exit $((fails > 0))
