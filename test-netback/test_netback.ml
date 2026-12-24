@@ -716,7 +716,7 @@ let few_lines () =
     go 0 >>= fun () ->
     Xen_os.Xen.fail_copy := (fun _ -> false);
     let said = !lines - before in
-    check (said >= least && said <= 5)
+    check (said >= least && said <= 3)
       (Printf.sprintf "%d times %s: a few log lines, not one each time" rounds what)
       (Printf.sprintf "%d lines" said);
     Lwt.return_unit
@@ -748,6 +748,32 @@ let few_lines () =
   one 56 "a frame of three pages into memory that cannot be written" (written ~size:10000 3) >>= fun () ->
   one 57 "a callback that fails" ~hold:(fun _ -> Lwt.fail (Failure "test"))
     (sent (fun p -> fst (packet p (payload 400 5) [ 400 ])))
+
+(* The unikernel's own limit (Netcore.Log_limit) has one count for all: were
+   the netback's lines under it, the faults of one client would hide those of
+   the others. *)
+let each_client_s_own () =
+  Log_limit.install ();
+  let bad p = [ Req { TX.Request.gref = 0l; offset = 4097; flags = Flags.empty; id = new_id p; size = 1; extras = [] } ] in
+  let faults n rounds =
+    device n >>= fun d ->
+    let before = !lines in
+    let rec go k =
+      if k = 0 then Lwt.return (!lines - before)
+      else begin
+        push d.peer (bad d.peer);
+        Lwt_unix.sleep 0.001 >>= fun () ->
+        ignore (responses d.peer);
+        go (k - 1)
+      end
+    in
+    go rounds
+  in
+  faults 58 200 >>= fun many ->
+  faults 59 1 >>= fun one ->
+  check (many = 3 && one = 1) "a client's first fault is said, however many another had"
+    (Printf.sprintf "%d lines for 200 faults, then %d for one of the next client" many one);
+  Lwt.return_unit
 
 let read_capture path =
   let ic = open_in_bin path in
@@ -932,6 +958,6 @@ let () =
   Lwt_main.run
     (cost captured () >>= honest >>= bad_offset >>= failed_copy >>= first_fails >>= bad_sizes >>= many_bad >>= close_while_held
      >>= close_at_batch_end >>= cancel_while_held >>= rx_refill_race >>= rx_close_wakes >>= batched_copies >>= write_now >>= mtu_range
-     >>= not_accepted >>= few_lines >>= firewall captured);
+     >>= not_accepted >>= few_lines >>= each_client_s_own >>= firewall captured);
   Printf.printf "SUMMARY %d passed, %d failed\n" !passed !failed;
   exit (if !failed = 0 then 0 else 1)

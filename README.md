@@ -962,9 +962,10 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   only the first time and then one in 1024; for the libraries on the packet
   path (ARP, Ethernet, IPv4 and its fragments, ICMP, UDP, NAT, the DNS
   client), whose messages cannot be changed here, the first info or
-  warning message of each and then one in 1024, and for the netback,
-  which logs each malformed request a client puts on its rings, the first
-  warning or error and then one in 1024. solo5-xen's console writes
+  warning message of each and then one in 1024. The netback counts the
+  malformed requests, the pages it cannot read or write and the callbacks
+  that fail, each client's apart, and logs the first, the tenth, the
+  hundredth and so on. solo5-xen's console writes
   wait for xenconsoled, so a flood of them would stall the unikernel. The
   NIC's DMA is stopped when the unikernel shuts down, exits or raises; after
   a solo5 abort, a CPU fault or a kill from dom0 the driver never runs
@@ -1502,8 +1503,10 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   for delivered (without `patches/mirage-net-xen-2.1.9-accept.patch` there
   is nobody to ask). 200 malformed requests or packets of four kinds, 200
   that cannot be read, 200 small and 200 large frames for pages that cannot
-  be written, and 200 callbacks that fail: at most five log lines for each
-  kind (without `patches/mirage-net-xen-2.1.9-log-limit.patch` 200 to 600).
+  be written, and 200 callbacks that fail: at most three log lines for each
+  kind (without `patches/mirage-net-xen-2.1.9-log-limit.patch` 200 to 600),
+  and under `Netcore.Log_limit`, which the unikernel installs, the first
+  fault of the next client is said as well.
   Then a client that is a mirage firewall: `test-netback/data/fwnet-tx.cap` holds the
   transmit slots, and the bytes they name, that qubes-mirage-firewall's
   netfront wrote (its unit test `upload_replay.exe -noblank -out FILE

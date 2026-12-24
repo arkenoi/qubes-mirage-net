@@ -4,24 +4,20 @@
    ignored, a write that failed. A client or a LAN host could have them
    log once for every packet it sends. For their sources, info and warning
    messages are passed on the first time and then one in 1024 (per source).
-   Netback 2.1.9 logs each malformed request a client puts on its rings at
-   warning or error level: for its sources, warnings and errors are limited
-   the same way. Its info messages, a few for each connection, pass: a
-   client decides how many connections it makes, but client_vif.ml pauses
-   between them. Debug messages, and every other source, pass as they are. *)
+   Debug messages, and every other source, pass as they are.
+
+   The netback is not among them. It counts each client's faults apart and
+   says the first, the tenth, the hundredth and so on
+   (patches/mirage-net-xen-2.1.9-log-limit.patch); a count here is one for all
+   clients, and the faults of one would hide the first of the next. *)
 
 let packet_sources =
   [ "ARP"; "ethernet"; "ipv4"; "ipv4-fragments"; "icmpv4"; "udp"; "nat"; "nat-rewrite"; "dns_client" ]
 
-let ring_sources = [ "net-xen channel"; "assemble" ]
-
 let limited src level =
-  let name = Logs.Src.name src in
   match level with
-  | Logs.Info -> List.mem name packet_sources
-  | Logs.Warning -> List.mem name packet_sources || List.mem name ring_sources
-  | Logs.Error -> List.mem name ring_sources
-  | Logs.App | Logs.Debug -> false
+  | Logs.Info | Logs.Warning -> List.mem (Logs.Src.name src) packet_sources
+  | Logs.App | Logs.Error | Logs.Debug -> false
 
 let counts : (string, int ref) Hashtbl.t = Hashtbl.create 16
 

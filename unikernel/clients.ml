@@ -213,10 +213,11 @@ let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qube
   (* The cleanup tasks cancel both when the client goes away (a cancel that
      lands in the callback's wait for room ends the listener, see
      patches/mirage-net-xen-2.1.9-close.patch). A client controls its
-     netback rings: netback 2.1.9 logs a malformed request and goes on (the
-     log is limited, see Netcore.Log_limit), and ring indices out of range
-     are ignored (patches/shared-memory-ring-3.2.1-indices.patch), so
-     whatever it does stops its own traffic, not everyone's. *)
+     netback rings: the netback logs a malformed request (the first, the
+     tenth and so on, see patches/mirage-net-xen-2.1.9-log-limit.patch) and
+     goes on, and ring indices out of range are ignored
+     (patches/shared-memory-ring-3.2.1-indices.patch), so whatever it does
+     stops its own traffic, not everyone's. *)
   Lwt.pick [ qubesdb_updater; listener ]
 
 (* A client vif's frontend has connected (Client_vif) *)

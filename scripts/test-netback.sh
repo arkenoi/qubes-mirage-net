@@ -22,7 +22,8 @@ for f in s stats flags rX tX features extra shared_page_pool assemble netif; do
 done
 cp "$SR/lib/ring.ml" "$SR/lib/ring.mli" "$SR/lib/barrier_stubs.c" "$SR/lib/barrier.h" \
    "$SR/lwt/lwt_ring.ml" "$SR/lwt/lwt_ring.mli" "$B/"
-cp "$T/io_page.ml" "$T/xen_os.ml" "$T/xenstore.ml" "$T/fake_conf.ml" "$T/rx_peer.ml" "$T/test_netback.ml" "$B/"
+cp "$T/io_page.ml" "$T/xen_os.ml" "$T/xenstore.ml" "$T/fake_conf.ml" "$T/rx_peer.ml" "$T/test_netback.ml" \
+   "$Q/../netcore/log_limit.ml" "$B/"
 cd "$B"
 # A tree without patches/mirage-net-xen-2.1.9-unanswered.patch (a mutation
 # check) has no counters: report none, so the checks of what reaches the
