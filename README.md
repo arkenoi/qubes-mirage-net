@@ -473,11 +473,12 @@ that were moved: `rollback` says how to start it, `switch` also names it in
 its last line and exits 1, and in a trial it is a failed test. One
 that an interruption or a failure left halted is noted in
 `/var/lib/qubes/lq-mirage-net/fw-down`, and the next `rollback` (or
-`switch`) starts it. Those to restart are noted (in `fw-restart`, beside it)
-before their netvm is changed, and each until it has been restarted, by the
-script or by hand: one that a failed attempt of the rollback, a script that
-was killed, or a firewall that would not shut down left as it was is
-restarted by the next attempt or command, and `switch`'s last lines, `test`
+`switch`) starts it; started by hand, it goes off that list as soon as
+`test`, `switch`, `try` or `rollback` sees it running. Those to restart are
+noted (in `fw-restart`, beside it) before their netvm is changed, and each
+until it has been restarted, by the script or by hand: one that a failed
+attempt of the rollback, a script that was killed, or a firewall that would
+not shut down left as it was is restarted by the next attempt or command, and `switch`'s last lines, `test`
 and the notice of a trial's watcher name it until then. A
 rollback that `switch` or `try` starts and that fails (qubesd does not
 answer, or core-net does not start) is tried 5 times, 15 s apart; if none
@@ -1821,7 +1822,8 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   rollback, no start, no check of the setting) each fail a check. The same
   after a rollback that goes through at its second attempt only, that fails
   five times after the qubes are back, or that is killed then; and a
-  firewall that does not shut down: named, and restarted later.
+  firewall that does not shut down: named, and restarted later. One that
+  was started by hand and then halted on purpose is left alone.
   The suspend hook (18 checks): written and enabled by `switch` (after
   autostart is moved), `try` and `keep`, before qubesd's own unit,
   in `sleep.target`, running the script's copy; `sleep-pre` halts

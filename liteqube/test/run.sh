@@ -1150,6 +1150,21 @@ switch; r=$?
 ok '[ $r = 1 ] && on core-net-u && up core-net-u && ! up core-fw && ! saved && autostart core-net-u True &&
     tail -n 1 "$SIM/out" | grep -q "^but not running, the qubes behind them without network: core-fw - "' \
    "switch: a mirage firewall that does not start again: switched, but the last line names it, and exit 1"
+: > "$SIM/log"; rm -f "$SIM/fail_start_core-fw"; qvm-start core-fw   # by hand, as told
+LQ_MIRAGE_NET_PROBE=none bash "$S" test > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && ! grep -q "firewall:" "$SIM/out" && [ ! -e "$SIM/lqstate/fw-down" ]' "test, once it was started by hand: off the list"
+qvm-shutdown core-fw   # on purpose
+LQ_MIRAGE_NET_PROBE=none bash "$S" test > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && ! grep -q "firewall:" "$SIM/out"' "test, halted on purpose after that: no failed test"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && ! up core-fw && [ "$(grep -c "^qvm-start core-fw$" "$SIM/log")" = 1 ]' "rollback: nor is it started"
+for how in rollback switch; do
+    fresh "fwbyhand$how" "${GOOD}"
+    mfw core-fw mirage-firewall; mkdir -p "$SIM/lqstate"; echo core-fw > "$SIM/lqstate/fw-down"   # it runs: started by hand
+    [ $how = rollback ] || echo core-tor > "$SIM/netvm/core-fw"
+    if [ $how = switch ]; then switch; else bash "$S" rollback > "$SIM/out" 2>&1; fi; r=$?
+    ok '[ $r = 0 ] && up core-fw && [ ! -e "$SIM/lqstate/fw-down" ] && ! grep -q "core-fw$" "$SIM/log"' "$how: a firewall started by hand goes off the list, and is not restarted for it"
+done
 fresh fwfailtry "${GOOD}"
 mfw core-fw mirage-firewall; touch "$SIM/fail_start_core-fw"
 LQ_MIRAGE_NET_TRIAL=1h trial; r=$?; w=$(pidof_watch)
