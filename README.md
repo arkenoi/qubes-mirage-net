@@ -439,7 +439,10 @@ qube they moved that is a running mirage firewall (`provides_network`,
 (a qubes-mirage-firewall) stayed dead after the way back until it was
 restarted. The qubes behind it are without network for that while, and
 Qubes connects them again once it is up; `LQ_MIRAGE_NET_RESTART_FW=none`
-leaves it, and a restart that fails only says how to do it by hand. A
+leaves it, and a restart that fails only says how to do it by hand. One
+that an interruption or a failure left halted is noted in
+`/var/lib/qubes/lq-mirage-net/fw-down`, and the next `rollback` (or
+`switch`) starts it. A
 rollback that `switch` or `try` starts and that fails (qubesd does not
 answer, or core-net does not start) is tried 5 times, 15 s apart; if none
 goes through, the last lines name the qubes that may have no netvm and the command to run. A

@@ -62,6 +62,8 @@
 # qvm-shutdown --force of QUBE fails, and from then on qubesd does not
 # answer. qubesd_down_on_start_QUBE: qvm-start QUBE fails, and from then on
 # qubesd does not answer (either: with a count in the file, not that many times).
+# interrupt_on_halt_QUBE: Ctrl-C once qvm-shutdown has halted QUBE, and the
+# next qvm-* calls fail (the count in the file).
 # hang_start_QUBE: qvm-start QUBE never returns (nor starts it);
 # interrupt_in_start: qvm-start sends Ctrl-C to the terminal's process
 # group, then hangs. late_start_QUBE: as another qube starts, QUBE comes
@@ -253,7 +255,9 @@ qvm-shutdown)
     if [ "$(cat "$SIM/netvm/$n" 2>/dev/null)" = "$vm" ] && [ -e "$SIM/running/$n" ] && [ $force = 0 ]; then
       echo "fake: $n still connected to $vm" >&2; exit 1; fi
   done
-  rm -f "$SIM/running/$vm" ;;
+  rm -f "$SIM/running/$vm"
+  if [ -e "$SIM/interrupt_on_halt_$vm" ]; then
+    mv "$SIM/interrupt_on_halt_$vm" "$SIM/qubesd_down_calls"; kill -INT -- "-$(ps -o sid= -p $$ | tr -d ' ')"; exec /usr/bin/sleep 5; fi ;;
 qvm-pci)
   [ "${1-}" = ls ] && set -- list "${@:2}"
   if [ "${1-}" = assign ] && [ "${2-}" = --help ]; then r43 && exit 0 || exit 2; fi

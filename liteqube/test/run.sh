@@ -1136,6 +1136,11 @@ mfw core-fw mirage-firewall
 switch; touch "$SIM/fail_start_core-fw"; bash "$S" rollback > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && on core-net && ! saved && autostart core-net True && grep -q "could not restart core-fw: qvm-shutdown --wait --force core-fw && qvm-start core-fw" "$SIM/out"' \
    "rollback: a mirage firewall that does not start again: rollback done all the same, says how to start it"
+rm -f "$SIM/fail_start_core-fw"; bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-fw && [ ! -e "$SIM/lqstate/fw-down" ]' "rollback again: starts it"
+echo core-fw > "$SIM/lqstate/fw-down"; rm -f "$SIM/running/core-fw" "$SIM/vms/core-fw"; : > "$SIM/log"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && ! grep -q "^qvm-start.* core-fw" "$SIM/log" && [ ! -e "$SIM/lqstate/fw-down" ]' "rollback: a firewall removed meanwhile is forgotten"
 fresh fwtry "${GOOD}"
 mfw core-fw mirage-firewall
 LQ_MIRAGE_NET_TRIAL=1h trial; r=$?; w=$(field watcher)
@@ -1148,6 +1153,19 @@ mfw core-fw mirage-firewall; touch "$SIM/interrupt_in_rollback"   # Ctrl-C while
 switch; r=$?
 ok '[ $r = 1 ] && on core-net && up core-fw && up core-net && ! up core-net-u && ! saved && grep -q "interrupted: rolling back to core-net" "$SIM/out"' \
    "switch: Ctrl-C while it restarts a mirage firewall: rolled back, and that firewall runs"
+fresh fwinthalted "${GOOD}"
+mfw core-fw mirage-firewall; echo 0 > "$SIM/interrupt_on_halt_core-fw"
+switch; r=$?
+ok '[ $r = 1 ] && on core-net && up core-fw && up core-net && ! saved && [ ! -e "$SIM/lqstate/fw-down" ]' \
+   "switch: Ctrl-C once that firewall has halted: rolled back, and started again"
+fresh fwintlong "${GOOD}"
+mfw core-fw mirage-firewall; echo 1000 > "$SIM/interrupt_on_halt_core-fw"   # and qubesd gone for good
+switch; r=$?; rm -f "$SIM/qubesd_down_calls"
+ok '[ $r = 1 ] && ! up core-fw && saved && grep -q "^NOT rolled back" "$SIM/out"' "switch: the same, and qubesd gone: not rolled back"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-fw && ! saved && [ ! -e "$SIM/lqstate/fw-down" ] &&
+    grep -q "core-fw: a mirage firewall that an earlier restart left halted, starting it" "$SIM/out"' \
+   "rollback after that, a new command: starts the firewall that the switch had halted"
 
 # qubesd that stops answering while the clients have no netvm: the rollback
 # is tried again, and if that does not help, what is left says so

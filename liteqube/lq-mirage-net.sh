@@ -206,6 +206,8 @@ SLEEP_UNIT_NAME=lq-mirage-net-suspend.service
 SLEEP_UNIT=${SYSTEMD_DIR}/${SLEEP_UNIT_NAME}
 LOGDIR=${LQ_MIRAGE_NET_LOGDIR:-/var/log/xen/console}
 TRIALF=${STATE}/trial
+# the mirage firewalls being restarted (restart_mirage_fws), one a line
+FW_DOWN=${STATE}/fw-down
 # VM was halted for a suspend: start it on resume
 SLEEP_MARK=${STATE}/suspended
 REPORTS=${STATE}/reports
@@ -1661,26 +1663,44 @@ old_halt() {
 
 # The last step of a switch and of a rollback: restart the mirage firewalls
 # among QUBES (running, provides_network, "mirage" in their kernel's name).
-# Never fails: the qubes are moved by then. FW_DOWN: the one it had begun to
-# shut down when switch was interrupted; the rollback starts that one too.
-FW_DOWN=""
+# Never fails: the qubes are moved by then. FW_DOWN names those it has begun
+# to shut down, until they have started again: one that an interruption or a
+# failure left halted is started by the next one, whichever command that is.
 restart_mirage_fws() {
-    local c k why="${OLD}'s return"
+    local c k list down rest up why="${OLD}'s return"
     [ -z "${RESTART_WHY:-}" ] || why=${RESTART_WHY}
-    [ "${RESTART_FW}" = mirage ] || return 0
-    for c in "$@"; do
-        qvm-check --quiet --running "${c}" 2>/dev/null || [ "${c}" = "${FW_DOWN}" ] || continue
-        [ "$(qvm-prefs -- "${c}" provides_network 2>/dev/null)" = True ] || continue
-        k=$(qvm-prefs -- "${c}" kernel 2>/dev/null) || continue
-        case "${k}" in *mirage*) ;; *) continue ;; esac
-        echo "${c}: a mirage firewall (kernel ${k}), restarting it: its uplink may not follow ${why}; the qubes behind it are without network until it is up (LQ_MIRAGE_NET_RESTART_FW=none: not)"
-        FW_DOWN=${c}
-        if ! { run qvm-shutdown --wait --force "${c}" && run qvm-start "${c}"; }; then
+    down=$(cat "${FW_DOWN}" 2>/dev/null) || down=""
+    for c in $(printf '%s\n' "$@" ${down} | awk '!seen[$0]++'); do
+        rest=$(printf '%s\n' ${down} | grep -vxF -- "${c}") || true
+        up=""
+        if qvm-check --quiet --running "${c}" 2>/dev/null; then
+            [ "${RESTART_FW}" = mirage ] || continue
+            [ "$(qvm-prefs -- "${c}" provides_network 2>/dev/null)" = True ] || continue
+            k=$(qvm-prefs -- "${c}" kernel 2>/dev/null) || continue
+            case "${k}" in *mirage*) ;; *) continue ;; esac
+            echo "${c}: a mirage firewall (kernel ${k}), restarting it: its uplink may not follow ${why}; the qubes behind it are without network until it is up (LQ_MIRAGE_NET_RESTART_FW=none: not)"
+            fw_down ${rest} "${c}"
+            run qvm-shutdown --wait --force "${c}" && run qvm-start "${c}" && up=1
+        elif [ "${rest}" = "${down}" ]; then
+            continue
+        elif list=$(qvm-ls --raw-data --fields NAME) && ! cut -d'|' -f1 <<< "${list}" | grep -qxF -- "${c}"; then
+            up=1   # removed since: forgotten
+        else
+            echo "${c}: a mirage firewall that an earlier restart left halted, starting it"
+            run qvm-start --skip-if-running "${c}" && up=1
+        fi
+        if [ -n "${up}" ]; then
+            down=${rest}; fw_down ${rest}
+        else
+            down=$(printf '%s\n' ${rest} "${c}")
             echo "could not restart ${c}: qvm-shutdown --wait --force ${c} && qvm-start ${c}" >&2
         fi
-        FW_DOWN=""
     done
     return 0
+}
+# FW_DOWN's names from now on: QUBES
+fw_down() {
+    if [ $# = 0 ]; then sudo rm -f "${FW_DOWN}"; else printf '%s\n' "$@" | sudo tee "${FW_DOWN}" > /dev/null; fi || true
 }
 
 # EVIDENCE_SAVED: rollback_after's earlier attempt got past that
@@ -1791,7 +1811,7 @@ cmd_uninstall() {
         for f in vmlinuz initramfs modules.img; do sudo rm -f -- "${KDIR}/${f}"; done
         sudo rmdir -- "${KDIR}" || echo "${KDIR} stays: it holds files install did not put there" >&2
     fi
-    for f in old-stopping suspended faults-at-start probe-creating watch.log watch.log.1 build-qube lq-mirage-net.sh; do
+    for f in old-stopping fw-down suspended faults-at-start probe-creating watch.log watch.log.1 build-qube lq-mirage-net.sh; do
         sudo rm -f -- "${STATE}/${f}"
     done
     sudo rm -f -- "${STATE}"/reports-sent-*
