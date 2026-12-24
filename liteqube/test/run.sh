@@ -375,6 +375,11 @@ ok '[ $r = 0 ] && [ "$(cat "$SIM/prefs/core-net-u/kernelopts")" = "--logs=*:info
 LQ_MIRAGE_NET_NAME='my net' bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
 ok '[ $r != 0 ] && grep -q "LQ_MIRAGE_NET_NAME my net: 1 to 31" "$SIM/out" && grep -q -- "--net-n=eth0" "$SIM/prefs/core-net-u/kernelopts"' \
    "install with LQ_MIRAGE_NET_NAME='my net': refused, nothing changed"
+for n in . ..; do
+    LQ_MIRAGE_NET_NAME=$n bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
+    ok '[ $r != 0 ] && grep -q "LQ_MIRAGE_NET_NAME $n:" "$SIM/out" && grep -q -- "--net-n=eth0" "$SIM/prefs/core-net-u/kernelopts"' \
+       "install with LQ_MIRAGE_NET_NAME=$n, no name for the directory core-tor makes of it: refused, nothing changed"
+done
 LQ_MIRAGE_NET_NAME=$'eth0\033]0;owned\007\033[2J\177\x9b31m\xc2\x9b32m' bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
 ok '[ $r != 0 ] && grep -q "LQ_MIRAGE_NET_NAME eth0" "$SIM/out" && ! LC_ALL=C grep -q "[^[:print:]]" "$SIM/out"' \
    "install with an LQ_MIRAGE_NET_NAME holding control bytes (ESC, BEL, DEL, C1 raw and in UTF-8, as a hostile core-tor could give): refused, shown in printable ASCII only"
