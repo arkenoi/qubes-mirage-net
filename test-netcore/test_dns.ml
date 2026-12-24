@@ -114,6 +114,48 @@ let no_answer () =
   leaves w "the answer to that" one;
   "the packet is dropped after 5 s, and the next asks again"
 
+(* What the rules said of a packet counts only if they are still the client's
+   when the name is known, and the client is still there *)
+let while_it_waits () =
+  let table w = Fmt.str "%a" My_nat.pp_summary w.router.Router.nat in
+  let changes what ?(leaves_then = false) change =
+    let w = make () in
+    let a = client ~rules:(one_name "one.example") w a_ip in
+    let empty = table w in
+    let q = query w "A's packet" (fun () -> connect w a ~dst:one ~sport:40000) in
+    let now = change w a in
+    datagram w q (reply q one);
+    if leaves_then then leaves w what one
+    else begin
+      nothing w what;
+      if table w <> empty then bad "%s: a connection is opened, %s" what (table w);
+      connect w now ~dst:one ~sport:40000;
+      nothing w (what ^ ", the next packet")
+    end;
+    now
+  in
+  let set_rules w c rules =
+    (* as unikernel/clients.ml *)
+    c.rules := parse_rules rules;
+    My_nat.remove_connections w.router.Router.nat c.ip
+  in
+  let other w = client ~rules:[ "action=drop" ] w a_ip in
+  ignore (changes "nothing changes" ~leaves_then:true (fun _ a -> a));
+  ignore (changes "another client changes" ~leaves_then:true (fun w a ->
+      let b = client w b_ip in
+      set_rules w b [ "action=drop" ];
+      b.leave ();
+      a));
+  ignore (changes "its rules are written again as they were" ~leaves_then:true (fun _ a ->
+      a.rules := parse_rules (one_name "one.example");
+      a));
+  ignore (changes "the client may do nothing any more" (fun w a -> set_rules w a [ "action=drop" ]; a));
+  ignore (changes "the client has left" (fun w a -> a.leave (); a));
+  let c = changes "another client has its address" (fun w a -> a.leave (); other w) in
+  if not (Queue.is_empty c.got) then bad "it gets %d packets" (Queue.length c.got);
+  ignore (changes "another one waits for the address and gets it" (fun w a -> let c = other w in a.leave (); c));
+  "it is dropped, and opens no connection, if its client or the client's rules change"
+
 let udp_from w c ~dst ~sport ~dport =
   send w c (Wire.ipv4 ~src:c.ip ~dst ~proto:17 (Wire.udp ~src:c.ip ~dst ~sport ~dport "question"));
   match all w.wire with
@@ -207,6 +249,7 @@ let () =
   case "two lookups with one id, the second's answer first" (same_id false);
   case "what is not the answer" not_the_answer;
   case "no answer" no_answer;
+  case "a packet that waits for a name" while_it_waits;
   case "a client's UDP with the port of a query" port_of_another;
   case "queries of the clients' and ours at one resolver" port_at_the_resolver;
   case "more queries than ports" last_resort;

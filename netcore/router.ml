@@ -443,6 +443,20 @@ let client_rules t resolver (p : ([ `Client of client_link ], Packet.host) Packe
         | a -> a)
     | _ -> Lwt.return (`Drop "only port 53 on the virtual resolvers")
 
+(* What the client's rules say about its packet. One with a dsthost= waits for
+   the resolver, up to 5 s. If the client has other rules by then, or has left,
+   its connections were removed while the packet waited, and one that it opened
+   now would go on without the rules of now being asked. So the packet is
+   dropped; the client's next one is judged afresh. *)
+let verdict t resolver (p : ([ `Client of client_link ], Packet.host) Packet.t) =
+  let (`Client link) = p.src in
+  let rules = link#get_rules in
+  let same now = now == rules || now = rules in
+  client_rules t resolver p >|= fun action ->
+  match Client_eth.lookup t.clients link#other_ip with
+  | Some current when current == link && same link#get_rules -> action
+  | _ -> `Drop "the client or its rules changed while the packet waited"
+
 (* Packets from the LAN *)
 
 let ipv4_from_uplink t packet =
@@ -513,7 +527,7 @@ let ipv4_from_client ?gso resolver t ~src packet =
                 let dst = classify t (Ipaddr.V4 ip.Ipv4_packet.dst) in
                 match Packet.of_mirage_nat_packet ~src:(`Client src) ~dst packet with
                 | None -> Lwt.return_unit
-                | Some firewall_packet -> apply_rules ?gso t ~from:`Client (client_rules t resolver) ~dst firewall_packet)
+                | Some firewall_packet -> apply_rules ?gso t ~from:`Client (verdict t resolver) ~dst firewall_packet)
             | `NetVM | `External _ ->
                 Log.msg (level_for "client source") (fun f ->
                     f "Frame from a client has an external source address! %a" Nat_packet.pp packet);
