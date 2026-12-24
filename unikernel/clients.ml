@@ -186,7 +186,9 @@ let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qube
   let listener =
     Lwt.catch
       (fun () ->
-        Netback.listen_gso backend ~header_size:Ethernet.Packet.sizeof_ethernet (fun frame gso ->
+        Netback.listen_gso backend ~header_size:Ethernet.Packet.sizeof_ethernet
+          ~accept:(fun () -> Router.accepts_client_frame router)
+          (fun frame gso ->
             match Ethernet.Packet.of_cstruct frame with
             | _ when not iface#has_address -> Lwt.return_unit
             | Error err ->

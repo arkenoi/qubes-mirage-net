@@ -235,6 +235,36 @@ let short () =
   then bad "a packet in fragments does not arrive once there is memory again";
   "when memory is short nothing waits for fragments, and once it is there they are taken again"
 
+(* Memory is short: a frame that would only be dropped after it has been
+   copied takes memory all the same, until the next collection. So the card's
+   driver and each client's netback ask before they copy one: nothing is
+   asked of the guard for it as long as packets get through. *)
+let no_copies () =
+  let w = make () in
+  let a = client w a_ip in
+  let ping () = send w a (Wire.ipv4 ~src:a_ip ~dst:server ~proto:1 (Wire.icmp ~typ:8 "x")) in
+  let sent f = let n = Queue.length w.wire in f (); Queue.length w.wire - n in
+  let asked f = let n = !(w.looks) in let r = f () in (r, !(w.looks) - n) in
+  let from_card () = w.nic.accept () and from_client () = Router.accepts_client_frame w.router in
+  let is what want got =
+    if got <> want then bad "%s: %b, the guard asked %d times" what (fst got) (snd got) in
+  let dropped () = (Router.counters w.router).client_oom_drops in
+  is "a frame while there is memory" (true, 0) (asked from_card);
+  is "a client's while there is memory" (true, 0) (asked from_client);
+  if sent ping <> 1 then bad "a ping does not go out";
+  w.memory := false;
+  is "a frame before the guard has said no" (true, 0) (asked from_card);
+  if sent ping <> 0 then bad "a ping goes out though memory is short";
+  is "a frame after that" (false, 1) (asked from_card);
+  is "a client's after that" (false, 1) (asked from_client);
+  if dropped () <> 1 then bad "%d frames of clients counted, not 1" (dropped ());
+  w.memory := true;
+  is "the next frame once there is memory" (true, 1) (asked from_client);
+  is "and the one after it" (true, 0) (asked from_card);
+  if sent ping <> 1 then bad "a ping does not go out once there is memory again";
+  if dropped () <> 1 then bad "%d frames of clients counted at the end, not 1" (dropped ());
+  "when memory is short no frame is copied from the card's ring or a client's, and the first after it is"
+
 (* who is gone does not hold on to anything *)
 let gone () =
   let w = make () in
@@ -319,5 +349,5 @@ let () =
       case ("fragments " ^ name) f;
       Fragment_cache.clear_all ())
     [ ("whole", whole); ("peaks", peaks); ("refused", refused); ("others", others); ("overlap", overlap);
-      ("time", time); ("short", short); ("gone", gone); ("limits", limits) ];
+      ("time", time); ("short", short); ("no copies", no_copies); ("gone", gone); ("limits", limits) ];
   finish ()

@@ -129,7 +129,7 @@ The memory guard (`unikernel/memory_pressure.ml`, from
 qubes-mirage-firewall) measures free memory as the part of the guest's
 heap that malloc has not handed out. At or below 25% free it forces a full
 collection, and a compaction if that is not enough, and returns freed memory
-to malloc; below 12% free after them, all traffic is dropped until later ones
+to malloc; below 20% free after them, all traffic is dropped until later ones
 free more. The firewall's version, as first built here, forced one every 256 packets while at or
 below 25%, and on the hardware (see *First runs*) the heap sat at exactly
 25% for hours, so the collections never stopped, a cost in CPU and in
@@ -139,18 +139,29 @@ most of it was still there without them). Now
 forced at most once every 5 s (a collection that frees less than a point
 doubles the wait, up to 60 s, until one frees more or memory is above
 25% again: with the NAT table full, free memory stayed at 16% for hours
-and every collection freed nothing), once a second while critical; below 12%
-free, even before any collection, traffic is dropped at once and a
-collection forced at most every 100 ms (the 5 s limit let the third trial
-run out of memory, see *First runs*). A frame whose buffer cannot be
-allocated is dropped (`rx_oom_drops`), and the guard looked at at most every
-100 ms, instead of ending the unikernel.
+and every collection freed nothing), once a second while critical; below 20%
+free, even before any collection, one is forced at once, at most every 100
+ms, and traffic is dropped until one has freed enough (the 5 s limit let the
+third trial run out of memory, see *First runs*).
+
+While memory is critical no frame gets a buffer: the card's driver and each
+client's netback ask the guard before they copy one, and drop it
+(`rx_oom_drops`, `client_oom_drops`; a client's requests are answered
+`ERROR`, as Linux's netback answers when it has no memory). Before, each was
+copied and dropped by the router, and those copies used up what was left
+between two forced collections. In a program that fills the heap of a 48 MB
+guest (ocaml-solo5's allocator) with blocks of eight kinds, at 35 and at 200
+frames a millisecond, 2 of 16 runs survived with that and the limit of 12%
+free that stood here before, 6 with 20%, 14 with 12% and no copies, and all
+16 with 20% and no copies, the least free 15.7%. A frame from the card whose
+buffer cannot be allocated all the same is dropped as well, and the guard
+looked at at most every 100 ms, instead of ending the unikernel.
 
 OCaml 5 keeps the heap space a collection frees for its own reuse, and what
 it keeps is not free here: on the hardware its heap halved (2.9 to 1.6
 million words) while free memory stayed at 16%. Only `Gc.compact` gives it
 back. Without one, a heap that had once grown until less than 12% was left
-had every packet dropped from then on, though it was all but empty again,
+(the limit then) had every packet dropped from then on, though it was all but empty again,
 until the qube was restarted. So where a collection leaves 25% or less free,
 a compaction follows, at most once a second. After a forced collection of
 either kind OCaml's own collector rests until the program has allocated
@@ -214,7 +225,8 @@ copies in one hypercall), `patches/mirage-net-xen-2.1.9-mtu-range.patch`
 once does, without Lwt), `patches/mirage-net-xen-2.1.9-again.patch` (a
 vif whose client closes and comes back is connected again, no wait
 outlives the vif, and our close does not wait for a client that stays
-connected),
+connected), `patches/mirage-net-xen-2.1.9-accept.patch` (a client's frame is
+copied only if there is memory for it, else answered `ERROR`),
 `patches/mirage-xen-9.0.1-sleepers.patch` (new sleeps armed on every
 main-loop iteration), `patches/mirage-xen-9.0.1-copy-batch.patch`
 (`Xen.Import.copy_batch`: up to 32 grant copies in one GNTTABOP_copy
@@ -360,7 +372,7 @@ How it differs from `switch`:
   `test` prints one line per check:
   - liteqube.NetStatus: link and address. A WARN for each counter that
     should stay 0 and is not (`bad_checksum`, `client_tx_null`,
-    `tx_hold_timeouts`, `tx_stalls` and the like), and for less than 10%
+    `tx_hold_timeouts`, `tx_stalls` and the like), and for less than 20%
     memory free.
   - The unikernel's console since its last boot: any `[ERROR]` line (a NIC
     that stood still writes one, see `igc/watchdog.ml` below) or solo5
@@ -1189,8 +1201,9 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   `client_tx_null` (TX requests from clients that nothing else answered,
   answered NULL: malformed requests),
   `client_tx_unreadable` (client packets dropped because a fragment's
-  grant copy failed), `async_errors`, free
-  memory, and the notifications: last state sent, calls, failures, refused
+  grant copy failed), `rx_oom_drops` and `client_oom_drops` (frames from
+  the card and from clients for which there was no memory), `async_errors`,
+  free memory, and the notifications: last state sent, calls, failures, refused
   dom0 services, refused `TorSetAP` calls or `torsetap=off`; or
   `FAILED: why`). A service name may come with a `+argument`. Calls from
   dom0 only: one from another qube is refused without connecting (see the
@@ -1386,8 +1399,9 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   started again once it is ending. After the reset the card has neither
   its address nor a link until the driver has set it up; a frame half
   received before it is forgotten. A frame for which there is no memory is
-  dropped and the next ones received, and at the end the card is quiet and
-  given back to the firmware. 38 checks; the driver without the watchdog
+  dropped and the next ones received; while memory is short, 3000 are
+  dropped without a buffer for any; and at the end the card is quiet and
+  given back to the firmware. 39 checks; the driver without the watchdog
   fails 13 of the first 31.
 - **xenstore** (`test-xenstore.sh`): the vendored XenStore client as
   patched, built natively, against a xenstored in memory
@@ -1405,8 +1419,8 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   that is answered, refused, not answered, answered too late, or answered
   without a hello; the longest service name; the end of the vchan to dom0.
   The pages a client has unmapped are out of reach there: with vchan 6.0.2
-  as it is, or a message of an unknown kind and the agent as it was, the
-  test ends at one, as the unikernel did. 29 checks.
+  as it is the test ends at one, as the unikernel did at a message of an
+  unknown kind; with the agent as it was, 3 of the 29 checks fail.
 - **clients** (`test-clients.sh`): `unikernel/dao.ml` and
   `unikernel/client_vif.ml`, with the vendored netback, built natively
   against the same xenstored in memory, the test playing dom0: a client, or
@@ -1425,13 +1439,14 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   the client see in XenStore at each step, the pauses, a warning for each
   connection that fails and none for others, and no ring, event channel,
   watch or sleep left over, also when a step of the teardown fails or the
-  link breaks while XenStore has not answered yet (the netback without the
-  last patch, connected once: 17 of 28 checks fail). And who has an address
+  link breaks while XenStore has not answered yet (the netback without
+  `-again`, connected once: 17 of 28 checks fail). And who has an address
   that several vifs come with (`unikernel/address.ml`). Then the
   client side as a whole: `unikernel/clients.ml` with the real `netcore/`
   on a card whose wire the test holds. A client's datagram goes to the
-  LAN, a connection that ends leaves nothing in the router, and of two
-  vifs with one address the one that has it is heard and answered.
+  LAN, a connection that ends leaves nothing in the router, of two vifs
+  with one address the one that has it is heard and answered, and while
+  memory is short a packet is refused before it is copied.
 - **netback** (`test-netback.sh`): the vendored netback as patched
   (mirage-net-xen's library, with the patched ring) built natively, with
   stand-ins for mirage-xen (grant copy and mapping, event channels) and
@@ -1472,8 +1487,11 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   no flags, as one port of this path had, it fails), and one written while
   another waits for requests going after it; a client's MTU of 48, 575,
   576, 9000 and 70000 taken as 1500, 1500, 576, 9000 and 1500 (without
-  `patches/mirage-net-xen-2.1.9-mtu-range.patch` it fails). Then a client
-  that is a mirage firewall: `test-netback/data/fwnet-tx.cap` holds the
+  `patches/mirage-net-xen-2.1.9-mtu-range.patch` it fails). While memory is
+  short, 100 frames in 250 slots: no copy, each request answered `ERROR`
+  with its id, each extra slot `NULL`, and the next frame there is memory
+  for delivered (without `patches/mirage-net-xen-2.1.9-accept.patch` there
+  is nobody to ask). Then a client that is a mirage firewall: `test-netback/data/fwnet-tx.cap` holds the
   transmit slots, and the bytes they name, that qubes-mirage-firewall's
   netfront wrote (its unit test `upload_replay.exe -noblank -out FILE
   data/core-tor-tx.cap`): for a Linux client's upload in frames of up to
@@ -1484,7 +1502,7 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   for which the firewall cuts them. Each is put in the ring as it stood
   there: every frame handed on once, whole, with its descriptor's size or
   none; every slot answered in place, a NULL for each descriptor; no fault
-  counted; a grant copy a request, a hypercall a frame. 38 checks, the
+  counted; a grant copy a request, a hypercall a frame. 40 checks, the
   last 10 these: with the descriptor's size lost or its bytes swapped, its
   NULL late or missing, the descriptor taken for a request or the last
   request lost, 8 or 9 of the 10 fail; with a piece copied to the wrong
@@ -1581,7 +1599,8 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
     later nothing, though nothing more comes; nothing kept of a fragment
     without payload, beyond the longest packet, or with a source address
     that is not the sender's; another client's packets in part and the
-    server's complete all the same; nothing waits while memory is short.
+    server's complete all the same; nothing waits while memory is short,
+    and no frame, from the LAN or from a client, is taken then.
   - `arp`: 65,000 pings from the LAN from as many addresses, each of which
     answers ARP (at most 400 KB in use for them, 10 MB before), and a client
     that sends to random addresses: 50 looked up a second, the gateway, the
@@ -1649,23 +1668,23 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   debounce and rate limit, 11 of the first 13 failed; the 4 added with the
   fixes below fail against the notifier before them (91a8df6).
 - **memory** (`test-memory.sh`, a native build): `unikernel/memory_policy.ml`
-  against a fake clock and a fake heap, 33 checks: nothing forced above 25%
+  against a fake clock and a fake heap, 35 checks: nothing forced above 25%
   free; at 25%, one collection, then none for 5 s (100000 packets), the
-  next at 5 s, one per 5 s over 6 minutes stuck there; below 12% after
-  one, critical (traffic dropped); while critical between 12% and 25%,
-  the next after 1 s; below 12% before any collection, critical at once
+  next at 5 s, one per 5 s over 6 minutes stuck there; below 20% after
+  one, critical (traffic dropped); while critical between 20% and 25%,
+  the next after 1 s; below 20% before any collection, critical at once
   and a collection, then one per 100 ms and no more (10 s of packets);
   the third trial's crash replayed (25% to 34%, then 11% 2 s later:
   critical and collected at once, not 3 s later); back above 25%, ok at
   once with no collection; the count, time and before/after figures kept.
-  Without the 100 ms path, 7 checks fail; without "critical at once", 1.
+  Without the 100 ms path, 9 checks fail; without "critical at once", 1.
   The backoff: stuck at 25% with nothing freed, waits of 10, 20, 40, then
   60 s over 6 minutes; a collection that frees 2 points, the next 5 s
   later; memory above 25% for a moment, back to 5 s. Without the backoff,
   7 fail; without its cap, 5; without either reset, 1 or 2 (of the first
   26 checks). The compaction: only where a collection leaves 25% or less,
   one a second at most, as rare as the collections where it frees nothing,
-  and the time counts from its end; without it, 8 fail. And
+  and the time counts from its end; without it, 9 fail. And
   `unikernel/forced_gc.ml` against OCaml's own collector, 3 checks: at least
   3 more cycles while ten times the heap is allocated, 1 or 2 after a bare
   `Gc.full_major` or `Gc.compact` (2 fail).

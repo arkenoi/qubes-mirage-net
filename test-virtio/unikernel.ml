@@ -1393,7 +1393,10 @@ module Main (Client : Mirage_net.S) = struct
     Lwt.async sleep_unit;
     Lwt.async client_frames_unit;
     Lwt.async (fun () ->
-        let* res = Uplink.listen uplink ~rx_batch:(Router.uplink_batch r) ~ipv4:(Router.uplink_ipv4 r) in
+        let* res =
+          Uplink.listen uplink ~rx_batch:(Router.uplink_batch r) ~accept:(fun () -> Router.accepts_frame r)
+            ~ipv4:(Router.uplink_ipv4 r)
+        in
         (match res with Ok () -> () | Error e -> Log.err (fun m -> m "uplink listen: %a" N.pp_error e));
         Lwt.return_unit);
     let on_change () =

@@ -13,6 +13,7 @@ let lan_mac = Macaddr.of_string_exn "02:00:00:00:00:aa"
 let server = ip "198.51.100.7"
 let address = "10.137.0.77"
 let db = ref Qubes.DB.KeyMap.empty
+let memory = ref true (* what the guard says *)
 let rule n v = Lwt.async (fun () -> Qubes.DB.write db (Printf.sprintf "/qubes-firewall/%s/%04d" address n) v); settle ()
 
 let nic, router =
@@ -23,7 +24,7 @@ let nic, router =
     (let* uplink = Uplink.connect () in
      let router =
        Router.create ~config:{ Router.client_gw; virtual_dns = [] } ~nat:(My_nat.create ~max_entries:1000) ~uplink
-         ~memory_ok:(fun () -> true) ()
+         ~memory_ok:(fun () -> !memory) ()
      in
      let* () =
        Uplink.set_addr uplink { Uplink.cidr = Ip.Prefix.make 24 us; gateway = Some lan_gateway; dns = [] }
@@ -114,6 +115,20 @@ let one_client () =
   check "or while it is closed" (last <> None && last <> other) "%s, then %s" (shown other) (shown last);
   r
 
+(* The first packet finds out that memory is short, the next is not copied *)
+let no_memory r =
+  let drops () = router.Router.counters.Router.client_oom_drops in
+  memory := false;
+  let first = port_on_the_lan 5 r in
+  let copied = drops () = 0 in
+  let second = port_on_the_lan 5 r in
+  let refused = drops () = 1 in
+  memory := true;
+  let third = port_on_the_lan 5 r in
+  check "while memory is short its packets are refused before they are copied"
+    (first = None && copied && second = None && refused && third <> None && drops () = 1)
+    "the first %s, the second %s; %d refused; with memory again %s" (shown first) (shown second) (drops ()) (shown third)
+
 (* An HVM's stub domain (5) and the HVM itself (6) *)
 let two_vifs r5 =
   plug ~ip:address 6;
@@ -165,7 +180,9 @@ let made_again () =
     (back_state 7) (receiver ())
 
 let () =
-  two_vifs (one_client ());
+  let r = one_client () in
+  no_memory r;
+  two_vifs r;
   made_again ();
   Printf.printf "%d passed, %d failed\n" !passed !failed;
   exit (if !failed = 0 then 0 else 1)

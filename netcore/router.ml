@@ -58,6 +58,7 @@ type counters = {
   mutable gso_refused : int; (* client GSO frames sent the plain way instead *)
   mutable gro_frames : int; (* coalesced packets sent to clients (Gro) *)
   mutable gro_segments : int; (* the uplink segments they held *)
+  mutable client_oom_drops : int; (* client frames dropped for lack of memory, before they were copied *)
 }
 
 type t = {
@@ -67,6 +68,7 @@ type t = {
   uplink : Uplink.t;
   mutable uplink_frags : Fragment_cache.t;
   memory_ok : unit -> bool;
+  mutable short : bool; (* its last answer was no *)
   dns_responses : (Udp_packet.t * string) Lwt_mvar.t;
   counters : counters;
   gro : Gro.t option; (* coalescing toward clients, EXPERIMENTAL *)
@@ -125,9 +127,22 @@ let is_internal t ip =
 
 (* Memory for one more packet? If not, what waits for fragments goes too. *)
 let memory_ok t =
-  t.memory_ok ()
+  let ok = t.memory_ok () in
+  t.short <- not ok;
+  if not ok then Fragment_cache.clear_all ();
+  ok
+
+(* Asked before a frame is copied out of the card's ring or a client's: while
+   memory is short a frame gets no buffer. One that is only dropped later has
+   used up memory all the same, until the next collection, and the frames
+   between two of them (100 ms) used up what was left. Costs nothing while
+   the guard's last answer was yes: the packet asks it then. *)
+let accepts_frame t = (not t.short) || memory_ok t
+
+let accepts_client_frame t =
+  accepts_frame t
   || begin
-       Fragment_cache.clear_all ();
+       t.counters.client_oom_drops <- t.counters.client_oom_drops + 1;
        false
      end
 
@@ -157,10 +172,11 @@ let create ?(gro = false) ~config ~nat ~uplink ~memory_ok () =
       uplink;
       uplink_frags = Fragment_cache.create ~accept:(fun _ -> false) ~dropped:ignore;
       memory_ok;
+      short = false;
       dns_responses = Lwt_mvar.create_empty ();
       counters =
         { bad_checksum = 0; unparseable = 0; dns_redirected = 0; gso_frames = 0; gso_refused = 0; gro_frames = 0;
-          gro_segments = 0 };
+          gro_segments = 0; client_oom_drops = 0 };
       gro = (if gro then Some (Gro.create ()) else None);
       gro_sink = None;
     }

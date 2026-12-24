@@ -13,6 +13,14 @@
    memory went from 34% free (after a collection) to none within 4 s of a
    burst, while the next collection was still 5 s away, and the unikernel
    died (Out_of_memory allocating a receive buffer).
+   [critical_below] is well above nothing, as what is free is in pieces: an
+   aligned 32 KB pool of OCaml's heap takes 36 KB, so that a ninth of the
+   memory can count as free and not hold one pool more, and one minor
+   collection can promote 2 MB, a twentieth of a 48 MB guest's. At 12%, as
+   it was, a heap that filled up fast ended the unikernel in the next minor
+   collection. While it is critical no frame may take a buffer either
+   (Netcore.Router.accepts_frame): what is dropped only after it has been
+   copied uses up the rest before the next collection, at any limit.
    Between [critical_below] and [ok_above], a collection that frees less
    than a point doubles the wait for the next, up to [max_interval_ns]:
    on the hardware, with the NAT table full, free memory stayed at 16% for
@@ -59,7 +67,7 @@ type t = {
   mutable after : float;
 }
 
-let create ?(ok_above = 0.25) ?(critical_below = 0.12) ?(interval_ns = 5_000_000_000L)
+let create ?(ok_above = 0.25) ?(critical_below = 0.20) ?(interval_ns = 5_000_000_000L)
     ?(critical_interval_ns = 1_000_000_000L) ?(urgent_interval_ns = 100_000_000L)
     ?(max_interval_ns = 60_000_000_000L) ?(compact_interval_ns = 1_000_000_000L) () =
   { ok_above; critical_below; interval_ns; critical_interval_ns; urgent_interval_ns; max_interval_ns;

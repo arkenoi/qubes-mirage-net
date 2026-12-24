@@ -75,7 +75,7 @@ let resets () = List.length !Card.resets
 (* The driver on a card as good as new, its receive loop running *)
 type driver = { nic : N.t; received : int ref; links : string list ref }
 
-let start () =
+let start ?accept () =
   Card.(cable := true; stuck := false; reset_helps := true; paused := false; phy_dead := false; nvm := true; flapped := false; xoffs := 0);
   Card.power_on ();
   let nic = ref None in
@@ -84,7 +84,7 @@ let start () =
   let nic = Option.get !nic in
   let received = ref 0 and links = ref [] in
   N.on_link_change nic (fun l -> links := (match l with None -> "down" | Some _ -> "up") :: !links);
-  Lwt.async (fun () -> N.listen nic ~header_size:14 (fun _ -> incr received; Lwt.return_unit) >|= ignore);
+  Lwt.async (fun () -> N.listen_csum ?accept nic (fun _ _ -> incr received; Lwt.return_unit) >|= ignore);
   run 2.;
   Card.(sent := []; resets := []; faults := []; lost := 0);
   errors := [];
@@ -151,6 +151,28 @@ let short_of_memory () =
   run 1.;
   check "no memory for a frame" (!(d.received) = 7 && N.rx_oom_drops d.nic = 3 && !collections = 1)
     "%d of 10 received, %d dropped, %d collections" !(d.received) (N.rx_oom_drops d.nic) !collections;
+  stop d
+
+(* Whoever listens says before each frame whether it may have a buffer: more
+   frames than the ring has places, and none is made for them *)
+let not_accepted () =
+  let accepts = ref true and asked = ref 0 in
+  let d = start ~accept:(fun () -> incr asked; !accepts) () in
+  let burst n =
+    let made = !Cstruct.made and received = !(d.received) and dropped = N.rx_oom_drops d.nic and before = !asked in
+    for i = 1 to n do Card.receive (frame i); if i mod 50 = 0 then run 0.01 done;
+    run 1.;
+    (!Cstruct.made - made, !(d.received) - received, N.rx_oom_drops d.nic - dropped, !asked - before)
+  in
+  let first = burst 10 in
+  accepts := false;
+  let short = burst 3000 in
+  accepts := true;
+  let again = burst 10 in
+  let pp (made, received, dropped, asked) =
+    Printf.sprintf "%d buffers, %d received, %d dropped, asked %d times" made received dropped asked in
+  check "frames nobody has room for" (first = (10, 10, 0, 10) && short = (0, 0, 3000, 3000) && again = (10, 10, 0, 10) && !errors = [])
+    "3000: %s; 10 before: %s; 10 after: %s" (pp short) (pp first) (pp again);
   stop d
 
 (* What stood before the link went says nothing of what stands after it *)
@@ -324,6 +346,7 @@ let () =
   decision ();
   healthy ();
   short_of_memory ();
+  not_accepted ();
   link_flaps ();
   without_link ();
   held_back ();

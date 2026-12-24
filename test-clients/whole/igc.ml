@@ -31,7 +31,7 @@ module Nic = struct
 
   let write_tso t ~mss:_ frame = Queue.add (Cstruct.to_string frame) t.sent; Lwt.return (Ok ())
   let wait_room _ = Lwt.return_unit
-  let listen_csum ?rx_batch:_ t fn = t.receive <- fn; fst (Lwt.wait ())
+  let listen_csum ?rx_batch:_ ?accept:_ t fn = t.receive <- fn; fst (Lwt.wait ())
   let listen t ~header_size:_ fn = listen_csum t (fun frame _ -> fn frame)
   let disconnect _ = Lwt.return_unit
 end

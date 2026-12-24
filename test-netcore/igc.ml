@@ -11,6 +11,7 @@ module Nic = struct
     mutable link : string option;
     mutable link_hooks : (string option -> unit) list;
     mutable receive : Cstruct.t -> bool -> unit Lwt.t;
+    mutable accept : unit -> bool; (* asked before a frame is copied *)
     sent : string Queue.t; (* frames, on their way to the LAN *)
     stats : Mirage_net.stats;
   }
@@ -26,7 +27,7 @@ module Nic = struct
   let connect ?qemu_igb:_ ?rx_test:_ ?idle_poll_ms:_ () =
     Lwt.return
       { mac = Macaddr.of_string_exn "02:00:00:00:00:01"; link = Some "up"; link_hooks = [];
-        receive = (fun _ _ -> Lwt.return_unit); sent = Queue.create (); stats = Mirage_net.Stats.create () }
+        receive = (fun _ _ -> Lwt.return_unit); accept = (fun () -> true); sent = Queue.create (); stats = Mirage_net.Stats.create () }
 
   let put t size fill =
     if t.link = None then Lwt.return (Error `Disconnected)
@@ -49,8 +50,9 @@ module Nic = struct
 
   let wait_room _ = Lwt.return_unit
 
-  let listen_csum ?rx_batch:_ t fn =
+  let listen_csum ?rx_batch:_ ?(accept = fun () -> true) t fn =
     t.receive <- fn;
+    t.accept <- accept;
     fst (Lwt.wait ())
 
   let listen t ~header_size:_ fn = listen_csum t (fun frame _ -> fn frame)

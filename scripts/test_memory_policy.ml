@@ -48,7 +48,7 @@ let () =
   ok (!collections = 0 && t.state = `Ok) "above 25% free: no collection";
   free := 0.25; after := 0.25;
   let s = step t in
-  ok (!collections = 1 && s = `Ok) "at 25%: one collection, ok (above 12% after it)";
+  ok (!collections = 1 && s = `Ok) "at 25%: one collection, ok (above 20% after it)";
   for _ = 1 to 100_000 do ignore (step t) done;
   ok (!collections = 1) "stuck at 25%, 100000 packets within the same 5 s: no other collection (was one per 256)";
   at_s 4.9; ignore (step t);
@@ -70,20 +70,20 @@ let () =
   ok (!collections = 12) "one that freed nothing (wait 10 s), then memory above 25% for a moment: back to 5 s (6 s after the last)";
   (* critical *)
   let t = Memory_policy.create () in
-  collections := 0; at_s 0.; free := 0.10; after := 0.10;
+  collections := 0; at_s 0.; free := 0.18; after := 0.18;
   let s = step t in
-  ok (s = `Memory_critical && !collections = 1) "below 12% after a collection: critical";
-  at_s 0.5; free := 0.15;
-  ok (step t = `Memory_critical && !collections = 1) "critical, 0.5 s later at 15% (between 12% and 25%): still critical, no collection";
-  at_s 1.0; after := 0.20;
-  ok (step t = `Ok && !collections = 2) "critical, 1 s later: collects again; 20% after it: ok again";
-  at_s 1.5; free := 0.10; after := 0.10;
+  ok (s = `Memory_critical && !collections = 1) "below 20% after a collection: critical";
+  at_s 0.5; free := 0.22;
+  ok (step t = `Memory_critical && !collections = 1) "critical, 0.5 s later at 22% (between 20% and 25%): still critical, no collection";
+  at_s 1.0; after := 0.22;
+  ok (step t = `Ok && !collections = 2) "critical, 1 s later: collects again; 22% after it: ok again";
+  at_s 1.5; free := 0.18; after := 0.18;
   ok (step t = `Memory_critical && !collections = 3)
-    "ok, then below 12% before any collection: critical at once, and it collects (0.5 s since the last)";
-  at_s 1.55; ok (step t = `Memory_critical && !collections = 3) "50 ms later, still below 12%: critical, no collection yet";
+    "ok, then below 20% before any collection: critical at once, and it collects (0.5 s since the last)";
+  at_s 1.55; ok (step t = `Memory_critical && !collections = 3) "50 ms later, still below 20%: critical, no collection yet";
   at_s 1.6; ok (step t = `Memory_critical && !collections = 4) "100 ms after the last: the next one";
   for i = 1 to 1000 do clock := Int64.add 1_600_000_000L (Int64.mul (Int64.of_int i) 10_000_000L); ignore (step t) done;
-  ok (!collections = 4 + 100) "10 s below 12%, a packet every 10 ms: one collection per 100 ms, no more";
+  ok (!collections = 4 + 100) "10 s below 20%, a packet every 10 ms: one collection per 100 ms, no more";
   at_s 12.0; free := 0.40;
   ok (step t = `Ok && !collections = 104) "memory back above 25% (dropping packets let it recover): ok at once, no collection";
   (* the hardware's crash: 25% -> 34% after a collection, then a burst used
@@ -91,7 +91,7 @@ let () =
   let t = Memory_policy.create () in
   collections := 0; at_s 0.; free := 0.25; after := 0.34;
   ok (step t = `Ok && !collections = 1) "the hardware's crash: at 25%, a collection, 34% after it";
-  at_s 1.0; free := 0.20; ok (step t = `Ok && !collections = 1) "1 s later, 20%: ok, the next collection 5 s after the last";
+  at_s 1.0; free := 0.21; ok (step t = `Ok && !collections = 1) "1 s later, 21%: ok, the next collection 5 s after the last";
   at_s 2.0; free := 0.11; after := 0.05;
   ok (step t = `Memory_critical && !collections = 2)
     "2 s later, 11%: critical at once (packets dropped), and a collection now, not 3 s later";
@@ -122,14 +122,24 @@ let () =
   ok (!compactions = 2) "at 5% again every 10 ms for a second: one more compaction, at its end";
   at_s 5.; free := 0.05; after := 0.30;
   ok (step t = `Ok && !compactions = 2) "a collection that is enough by itself: no compaction";
-  at_s 10.; free := 0.13; after := 0.13;
-  ok (step t = `Ok && !compactions = 3 && !free = 0.60) "at 13%, where packets still pass, and the same after a collection: compacted";
+  at_s 10.; free := 0.21; after := 0.21;
+  ok (step t = `Ok && !compactions = 3 && !free = 0.60) "at 21%, where packets still pass, and the same after a collection: compacted";
   (* the memory is really in use: the compactions get as rare as the collections *)
   let t = Memory_policy.create () in
-  collections := 0; compactions := 0; compacted := None; free := 0.16; after := 0.16;
+  collections := 0; compactions := 0; compacted := None; free := 0.21; after := 0.21;
   for i = 0 to 3600 do at_s (float i *. 0.1); ignore (step t) done;
   ok (!compactions = 8 && !collections = 8 && t.state = `Ok)
-    "stuck at 16% for 6 min, all of it in use: compactions at 0, 10, 30, 70, 130, 190, 250 and 310 s only";
+    "stuck at 21% for 6 min, all of it in use: compactions at 0, 10, 30, 70, 130, 190, 250 and 310 s only";
+  (* less than that left, all the rest in use: nothing passes, and it does
+     not collect or compact more often than it may *)
+  let t = Memory_policy.create () in
+  collections := 0; compactions := 0; free := 0.16; after := 0.16;
+  let passed = ref 0 in
+  for i = 0 to 1000 do at_s (float i *. 0.01); if step t = `Ok then incr passed done;
+  ok (!passed = 0 && !collections = 101 && !compactions = 11)
+    "stuck at 16% for 10 s, all of it in use: critical all the time, 10 collections and 1 compaction a second";
+  at_s 10.05; free := 0.30;
+  ok (step t = `Ok) "and ok as soon as more than 25% is free";
   real_collector ();
   Printf.printf "SUMMARY %d passed, %d failed\n" !passes !fails;
   exit (if !fails > 0 then 1 else 0)

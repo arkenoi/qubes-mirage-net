@@ -1,0 +1,97 @@
+mirage-net-xen 2.1.9 (https://github.com/mirage/mirage-net-xen, ISC licence:
+the copyright notice in lib/netif.ml applies), patched for qubes-mirage-net,
+on top of mirage-net-xen-2.1.9-again.patch: whoever listens says before a
+client's frame is copied whether there is memory for it.
+
+The backend copies each frame of a client into a buffer of its own, up to
+64 KB, and hands it to the callback, and the router dropped it there while
+memory was critical. The buffer is garbage until the next collection, and
+between two forced ones (100 ms) a fast client could use up what was left:
+the unikernel ended with "allocation failure during minor GC".
+
+- listen_gso takes [accept], asked for each whole packet before its buffer
+  is made. If it says no, the packet is dropped: its requests are answered
+  ERROR, each with its own id, its extra slots NULL right after the first,
+  as Linux' netback answers when it cannot allocate an skb (xenvif_tx_err).
+- discard_packet: the answers to a packet that is not read, in one place;
+  a device that closes in the middle of a batch used the same lines.
+
+diff -ruN a/lib/netif.ml b/lib/netif.ml
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -1200,7 +1200,18 @@
+ 
+   let direction nf = match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend"
+ 
+-  let rx_poll nf callback =
++  (* Patched for qubes-mirage-net: drop a packet none of whose fragments has
++     been read: its requests are answered in the order [rx_poll] answers
++     those of a packet it takes. *)
++  let discard_packet nf packet =
++    match packet.Assemble.fragments with
++    | first :: more ->
++      Unified_RX_Ops.discard_fragments nf [first] >>= fun () ->
++      Unified_RX_Ops.release_extra_slots nf packet.Assemble.extra_ids >>= fun () ->
++      Unified_RX_Ops.discard_fragments nf more
++    | [] -> Unified_RX_Ops.release_extra_slots nf packet.Assemble.extra_ids
++
++  let rx_poll nf ~accept callback =
+     (* Reading must not take the listen loop down: everything here is driven by
+        data the peer controls. *)
+     match Unified_RX_Ops.read_packets nf with
+@@ -1224,6 +1235,9 @@
+         Log.warn (fun f -> f "[%s-RX] Dropping unassembled packet (%d fragments)"
+           (direction nf) (List.length frags));
+         Unified_RX_Ops.discard_fragments nf frags
++      | Ok packet when not (accept ()) ->
++        (* Patched for qubes-mirage-net: see listen_gso in netif.mli. *)
++        discard_packet nf packet
+       | Ok packet ->
+         (* Patched for qubes-mirage-net: a fragment that cannot be read (a
+            grant copy that fails) no longer ends the packet there. Its other
+@@ -1311,13 +1325,7 @@
+         later := [];
+         rest |> Lwt_list.iter_s (function
+           | Error frags -> Unified_RX_Ops.discard_fragments nf frags
+-          | Ok packet ->
+-            match packet.Assemble.fragments with
+-            | first :: more ->
+-              Unified_RX_Ops.discard_fragments nf [first] >>= fun () ->
+-              Unified_RX_Ops.release_extra_slots nf packet.Assemble.extra_ids >>= fun () ->
+-              Unified_RX_Ops.discard_fragments nf more
+-            | [] -> Unified_RX_Ops.release_extra_slots nf packet.Assemble.extra_ids)
++          | Ok packet -> discard_packet nf packet)
+         >|= fun () ->
+         Unified_RX_Ops.answer_owed nf;
+         Unified_RX_Ops.notify_if_needed nf
+@@ -1328,9 +1336,9 @@
+         | Lwt.Canceled as ex -> answer_rest () >>= fun () -> Lwt.fail ex
+         | ex -> Lwt.fail ex)
+ 
+-  let listen_gso nf ~header_size:_ callback =
++  let listen_gso ?(accept = fun () -> true) nf ~header_size:_ callback =
+     let rec loop after =
+-      rx_poll nf callback >>= fun () ->
++      rx_poll nf ~accept callback >>= fun () ->
+       (* Patched: as in rx_poll, after a callback that may have slept;
+          post_receive and notify_if_needed touch the rings with no yield in
+          between for a backend. *)
+diff -ruN a/lib/netif.mli b/lib/netif.mli
+--- a/lib/netif.mli
++++ b/lib/netif.mli
+@@ -34,9 +34,14 @@
+       [disconnect], and what it held is given back. Does not fail. *)
+ 
+   val listen_gso :
++    ?accept:(unit -> bool) ->
+     t -> header_size:int -> (Cstruct.t -> int option -> unit Lwt.t) -> (unit, error) result Lwt.t
+   (** [listen], also handing the callback the frame's GSO segment size (the
+-      payload per TCP segment) if the peer sent it as a GSO frame. *)
++      payload per TCP segment) if the peer sent it as a GSO frame.
++
++      [accept] is asked before each frame is copied into a buffer of its
++      own: a frame it does not want is dropped without one, its requests
++      answered ERROR, as Linux's netback answers when it has no memory. *)
+   val frontend_mac : t -> Macaddr.t
+ 
+   val write_gso :

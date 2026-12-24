@@ -185,12 +185,12 @@ type dev = {
   backend : B.t;
 }
 
-let device ?(hold = fun _ -> Lwt.return_unit) ?(accept_gso = true) n =
+let device ?(hold = fun _ -> Lwt.return_unit) ?accept ?(accept_gso = true) n =
   let peer = new_peer () in
   B.make_backend ~accept_gso ~domid:7 ~device_id:n () >>= fun backend ->
   let received = ref [] in
   let listener =
-    B.listen_gso backend ~header_size:14 (fun data gso ->
+    B.listen_gso ?accept backend ~header_size:14 (fun data gso ->
         received := (Cstruct.to_string data, gso) :: !received;
         hold (List.length !received))
   in
@@ -312,6 +312,39 @@ let first_fails () =
     "the first fragment's grant copy fails: its ERROR, then its extra slot's NULL, then the other fragments, in ring order; the packet dropped and counted"
     (Printf.sprintf "responses %s; delivered %d; tx_faults +%d,+%d; %d of %d free" (summary rs) (List.length (got d))
        (n1 - n0) (u1 - u0) (free_slots p) (nr_ents p));
+  Lwt.return_unit
+
+(* Frames for which there is no memory: nothing is copied for them, and
+   their requests are answered as Linux's netback answers them then. *)
+let not_accepted () =
+  let accepts = ref false in
+  device ~accept:(fun () -> !accepts) 10 >>= fun d ->
+  let p = d.peer in
+  let f0 = faults () and c0 = !Xen_os.Xen.copies in
+  let error id = { TX.Response.id; status = TX.Response.ERROR } in
+  let want = ref [] in
+  for k = 1 to 50 do
+    let s1, ids1 = packet p (payload 200 k) [ 200 ] in
+    let s2, ids2 = packet ~gso:1448 p (payload 3000 k) [ 1000; 1000; 1000 ] in
+    let null = { TX.Response.id = 0; status = TX.Response.NULL } in
+    want := !want @ List.map error ids1 @ (error (List.hd ids2) :: null :: List.map error (List.tl ids2));
+    push p (s1 @ s2)
+  done;
+  settle () >>= fun () ->
+  let rs = responses p in
+  check
+    (rs = !want && got d = [] && !Xen_os.Xen.copies = c0 && faults () = f0 && free_slots p = nr_ents p)
+    "100 frames there is no memory for: nothing copied, each request answered ERROR with its own id, an extra slot NULL right after the first"
+    (Printf.sprintf "%d answers, %s ...; delivered %d, %d copies; %d of %d free" (List.length rs)
+       (summary (List.filteri (fun i _ -> i < 5) rs)) (List.length (got d)) (!Xen_os.Xen.copies - c0) (free_slots p) (nr_ents p));
+  accepts := true;
+  let s, ids = packet ~gso:1448 p (payload 3000 7) [ 1500; 1500 ] in
+  push p s;
+  settle () >>= fun () ->
+  let others, nulls = split (responses p) in
+  check
+    (got d = [ (payload 3000 7, Some 1448) ] && others = List.sort compare (List.map (fun id -> (id, TX.Response.OKAY)) ids) && nulls = 1)
+    "and once there is memory again they are delivered" (Printf.sprintf "%d delivered" (List.length (got d)));
   Lwt.return_unit
 
 (* A GSO packet whose sizes do not add up is dropped as malformed: ERROR for
@@ -842,6 +875,6 @@ let () =
   Lwt_main.run
     (cost captured () >>= honest >>= bad_offset >>= failed_copy >>= first_fails >>= bad_sizes >>= many_bad >>= close_while_held
      >>= close_at_batch_end >>= cancel_while_held >>= rx_refill_race >>= rx_close_wakes >>= batched_copies >>= write_now >>= mtu_range
-     >>= firewall captured);
+     >>= not_accepted >>= firewall captured);
   Printf.printf "SUMMARY %d passed, %d failed\n" !passed !failed;
   exit (if !failed = 0 then 0 else 1)

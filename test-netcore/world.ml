@@ -70,7 +70,8 @@ type t = {
   wire : string Queue.t; (* the IPv4 packets the LAN got *)
   mutable asked : Ipaddr.V4.t list; (* by our ARP requests, last first *)
   mutable frames : (Macaddr.t * string) list; (* the last few whole frames: to whom *)
-  memory : bool ref;
+  memory : bool ref; (* what the guard says *)
+  looks : int ref; (* how often it was asked *)
 }
 
 (* What [f] does, a frame that comes in say, takes a microsecond *)
@@ -123,18 +124,19 @@ let make ?(max_entries = 1000) ?(cidr = "192.168.1.50/24") ?(gateway = Some gate
      let open Lwt.Syntax in
      let* uplink = Uplink.connect () in
      let nat = My_nat.create ~max_entries in
-     let memory = ref true in
+     let memory = ref true and looks = ref 0 in
      let router =
-       Router.create ~config:{ Router.client_gw; virtual_dns = vdns } ~nat ~uplink ~memory_ok:(fun () -> !memory) () in
+       Router.create ~config:{ Router.client_gw; virtual_dns = vdns } ~nat ~uplink ~memory_ok:(fun () -> incr looks; !memory) () in
      let* () = Uplink.set_addr uplink { Uplink.cidr = Ipaddr.V4.Prefix.of_string_exn cidr; gateway; dns } in
-     Lwt.async (fun () -> Uplink.listen uplink ~ipv4:(Router.uplink_ipv4 router));
+     Lwt.async (fun () ->
+         Uplink.listen uplink ~accept:(fun () -> Router.accepts_frame router) ~ipv4:(Router.uplink_ipv4 router));
      let hosts = Hashtbl.create 16 in
      Hashtbl.replace hosts (ip4 "192.168.1.1") gateway_mac;
      Hashtbl.replace hosts resolver_ip resolver_mac;
      result :=
        Some
          { nic = Uplink.nic uplink; uplink; router; resolver = Router.dns_resolver router; hosts; everyone = false;
-           wire = Queue.create (); asked = []; frames = []; memory };
+           wire = Queue.create (); asked = []; frames = []; memory; looks };
      Lwt.return_unit);
   let w = Option.get !result in
   turn w;

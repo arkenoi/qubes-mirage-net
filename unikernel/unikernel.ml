@@ -211,7 +211,7 @@ let status uplink router nat notifier () =
   Fmt.str
     "link=%s uplink=[%a] mac=%a rx_pkts=%lu tx_pkts=%lu rx_errors=%d rx_busy_drops=%d link_flaps=%d hw=[%a] offload=[%a] poll=[%a] bad_checksum=%d csum_offloaded=%d csum_by_nic=%d \
      gso_frames=%d gso_refused=%d gro_frames=%d gro_segments=%d unparseable=%d dns_redirected=%d arp_drops=%d link_down_drops=%d uplink_write_errors=%d \
-     tx_holds=%d tx_hold_timeouts=%d tx_stalls=%d tx_restarts=%d client_busy_drops=%d client_tx_null=%d client_tx_unreadable=%d log_held=%d async_errors=%d mem_free=%.0f%% gc=[%a] ocaml=[%a] nat=%a rx_oom_drops=%d%s %s"
+     tx_holds=%d tx_hold_timeouts=%d tx_stalls=%d tx_restarts=%d client_busy_drops=%d client_tx_null=%d client_tx_unreadable=%d log_held=%d async_errors=%d mem_free=%.0f%% gc=[%a] ocaml=[%a] nat=%a rx_oom_drops=%d client_oom_drops=%d%s %s"
     (Option.value ~default:"down" (Igc.Nic.link nic))
     Fmt.(option ~none:(any "none") Uplink.pp_addr)
     (Uplink.addr uplink) Macaddr.pp (Uplink.mac uplink) s.Mirage_net.rx_pkts s.Mirage_net.tx_pkts
@@ -224,7 +224,7 @@ let status uplink router nat notifier () =
     (100. *. Memory_pressure.fraction_free ())
     Memory_pressure.pp_gc ()
     Memory_pressure.pp_ocaml ()
-    Netcore.My_nat.pp_summary nat (Igc.Nic.rx_oom_drops nic)
+    Netcore.My_nat.pp_summary nat (Igc.Nic.rx_oom_drops nic) c.Router.client_oom_drops
     (if Netcore.Alloc_prof.enabled () then Fmt.str " alloc=[%a]" Netcore.Alloc_prof.pp () else "")
     (notify_status notifier)
 
@@ -307,7 +307,11 @@ let start () =
               ~nat ~uplink ~memory_ok:Memory_pressure.ok ~gro:(Clients.client_gro ()) ()
           in
           let uplink_listener =
-            let* r = Uplink.listen uplink ~rx_batch:(Router.uplink_batch router) ~ipv4:(Router.uplink_ipv4 router) in
+            let* r =
+              Uplink.listen uplink ~rx_batch:(Router.uplink_batch router)
+                ~accept:(fun () -> Router.accepts_frame router)
+                ~ipv4:(Router.uplink_ipv4 router)
+            in
             (match r with
              | Ok () -> Log.err (fun f -> f "uplink receive loop stopped")
              | Error e -> Log.err (fun f -> f "uplink receive loop failed: %a" Igc.Nic.pp_error e));

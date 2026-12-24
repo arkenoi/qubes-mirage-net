@@ -342,7 +342,7 @@ type t = {
   mutable rx_multi : int; (* frames dropped for spanning RX buffers *)
   mutable rx_inflight : int; (* frames handed to the listener, not finished *)
   mutable rx_busy_drops : int; (* frames dropped at the [max_rx_inflight] cap *)
-  mutable rx_oom_drops : int; (* frames dropped when their buffer could not be allocated *)
+  mutable rx_oom_drops : int; (* frames dropped for lack of memory, without a buffer *)
   mutable rx_oom_gc : int64; (* when [free_memory] was last called for one *)
   mutable free_memory : unit -> unit; (* see [on_out_of_memory] *)
   mutable tx_waiters : int; (* writers waiting for a free TX descriptor *)
@@ -816,7 +816,7 @@ let rx_l4_ok t staterr =
   else if staterr land (Regs.rxd_stat_tcpcs lor Regs.rxd_stat_udpcs) = 0 then (t.csum_ip <- t.csum_ip + 1; false)
   else (t.csum_good <- t.csum_good + 1; true)
 
-let rx_poll t budget fn =
+let rx_poll t budget ~accept fn =
   let rec go n last =
     if n >= budget then (n, last)
     else
@@ -839,6 +839,7 @@ let rx_poll t budget fn =
                 || len > t.rx_limit
         then t.rx_errors <- t.rx_errors + 1
         else if t.rx_inflight >= max_rx_inflight then t.rx_busy_drops <- t.rx_busy_drops + 1
+        else if not (accept ()) then t.rx_oom_drops <- t.rx_oom_drops + 1
         else begin
           match Cstruct.create_unsafe len with
           | exception Out_of_memory ->
@@ -849,7 +850,7 @@ let rx_poll t budget fn =
                  exception end the unikernel (as it did on the hardware). *)
               t.rx_oom_drops <- t.rx_oom_drops + 1;
               let now = Mirage_mtime.elapsed_ns () in
-              if t.rx_oom_drops = 1 || Int64.sub now t.rx_oom_gc >= 100_000_000L then begin
+              if t.rx_oom_gc = 0L || Int64.sub now t.rx_oom_gc >= 100_000_000L then begin
                 t.free_memory ();
                 t.rx_oom_gc <- Mirage_mtime.elapsed_ns ();
                 Log.warn (fun m -> m "out of memory for a received frame: dropped (%d so far)" t.rx_oom_drops)
@@ -1072,14 +1073,16 @@ let long_sleep t =
    [deep_idle_after], then [long_sleep]. The link is sampled by the clock,
    as a round takes from microseconds to [t.idle_poll_us]. *)
 (* [listen], with each frame the NIC's TCP/UDP checksum verdict
-   ([rx_l4_ok]). *)
-let listen_csum ?(rx_batch = fun poll -> poll ()) t fn =
+   ([rx_l4_ok]). [accept] is asked before each frame is copied into a buffer
+   of its own: one it does not want is dropped without a buffer
+   ([rx_oom_drops]). *)
+let listen_csum ?(rx_batch = fun poll -> poll ()) ?(accept = fun () -> true) t fn =
   let start = Mirage_mtime.elapsed_ns () in
   let last_link = ref start and last_traffic = ref start in
   let rec loop fast =
     if not t.active then Lwt.return (Ok ())
     else begin
-      let n = rx_batch (fun () -> rx_poll t 64 fn) in
+      let n = rx_batch (fun () -> rx_poll t 64 ~accept fn) in
       tx_reclaim t;
       let now = Mirage_mtime.elapsed_ns () in
       let stands_still =
