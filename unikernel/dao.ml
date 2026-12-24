@@ -149,13 +149,13 @@ let watch_clients fn =
    does nothing about it itself until those have passed; but it also fails if
    the directory is gone before it has read the state, so that stays there
    for a second. One that is no longer Closed is another vif's, which dom0
-   has made since. The transaction's body does not fail: xenstored would
-   keep the transaction open. *)
+   has made since: true then. The transaction's body does not fail:
+   xenstored would keep the transaction open. *)
 let finish_removal { ClientVif.domid; device_id } =
   let path = Fmt.str "backend/vif/%d/%d" domid device_id in
   let failed ex =
     Log.warn (fun f -> f "Cannot remove %s: %s" path (Printexc.to_string ex));
-    Lwt.return_unit
+    Lwt.return_false
   in
   Mirage_sleep.ns (Duration.of_sec 1) >>= fun () ->
   Xen_os.Xs.make () >>= fun xs ->
@@ -165,8 +165,9 @@ let finish_removal { ClientVif.domid; device_id } =
           Lwt.catch
             (fun () ->
               Xen_os.Xs.read handle (path ^ "/state") >>= fun state ->
-              if Xen_os.Device_state.(of_string state = Closed) then Xen_os.Xs.rm handle path else Lwt.return_unit)
-            (function Xs_protocol.Enoent _ -> Lwt.return_unit | ex -> failed ex)))
+              if Xen_os.Device_state.(of_string state = Closed) then Xen_os.Xs.rm handle path >|= fun () -> false
+              else Lwt.return_true)
+            (function Xs_protocol.Enoent _ -> Lwt.return_false | ex -> failed ex)))
     failed
 
 type netvm_config = {

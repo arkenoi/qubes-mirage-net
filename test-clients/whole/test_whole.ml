@@ -121,7 +121,39 @@ let two_vifs r5 =
   let p5 = port_on_the_lan 5 r5 in
   check "it closes: the first has it again" (p5 <> None && receiver () = 5) "%s; the answers to dom%d" (shown p5) (receiver ())
 
+(* dom0 takes a vif away, and has another in its place before the directory of
+   the first is due to go *)
+let made_again () =
+  let taken_away () =
+    Xs_store.write (back 7 ^ "/online") "0";
+    Xs_store.write (back 7 ^ "/state") "5";
+    settle ();
+    front_state 7 "6";
+    settle ()
+  in
+  plug ~ip:"10.137.0.78" 7;
+  settle ();
+  ignore (connect 7);
+  taken_away ();
+  let closed = back_state 7 in
+  (* too fast for us to see that it was gone *)
+  Xs_store.atomically (fun () -> Xs_store.rm (back 7); plug ~ip:address 7);
+  settle ();
+  Mirage_sleep.pass second;
+  settle ();
+  let state = back_state 7 in
+  let r = connect 7 in
+  let p = port_on_the_lan 7 r in
+  check "a vif made again within the second is served" (closed = "6" && state = "2" && p <> None && receiver () = 7)
+    "the first at state %s, the new one at %s; %s; the answers to dom%d" closed state (shown p) (receiver ());
+  taken_away ();
+  Mirage_sleep.pass second;
+  settle ();
+  check "and goes as any other" (back_state 7 = "none" && receiver () = 5 && !errors = []) "state %s; the answers to dom%d"
+    (back_state 7) (receiver ())
+
 let () =
   two_vifs (one_client ());
+  made_again ();
   Printf.printf "%d passed, %d failed\n" !passed !failed;
   exit (if !failed = 0 then 0 else 1)

@@ -75,10 +75,10 @@ let rec connections t ~accept_gso run ~closes pause =
   let closes, pause = if lasted then (0, first_pause) else (closes, pause) in
   let after_pause ~closes =
     wait_pause t pause >>= fun () ->
-    if is_gone t then Lwt.return_unit
+    if is_gone t then Lwt.return_false
     else connections t ~accept_gso run ~closes (min longest_pause (Int64.mul 2L pause))
   in
-  if is_gone t then Lwt.return_unit
+  if is_gone t then Lwt.return_false
   else
     match ended with
     | `Removed ->
@@ -99,8 +99,8 @@ let rec connections t ~accept_gso run ~closes pause =
 
 (* [run backend ~cleanup_tasks] is what is done with a connection: it ends
    with it, or fails if it cannot go on. [cleanup_tasks] are performed then,
-   or when the vif goes. The thread ends once the vif has gone, and does not
-   fail. *)
+   or when the vif goes. The thread ends once the vif has gone, with true if
+   dom0 has made another in its place by then, and does not fail. *)
 let serve vif ~accept_gso run =
   let t = { vif; gone = Lwt.wait () } in
   let served =
@@ -108,7 +108,7 @@ let serve vif ~accept_gso run =
       (fun () -> connections t ~accept_gso run ~closes:0 first_pause)
       (fun ex ->
         Log.err (fun f -> f "client vif %a: %s: no longer served" Dao.ClientVif.pp vif (Printexc.to_string ex));
-        Lwt.return_unit)
+        Lwt.return_false)
   in
   (t, served)
 
