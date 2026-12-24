@@ -425,13 +425,17 @@ closed terminal (bash ignores Ctrl-\ as well: it ends only the command
 running at that moment; `kill -KILL` stops the script). `rollback` moves back the
 qubes that use core-net-u, and those a switch that did not finish had
 moved, unless their netvm was set to something else since; it turns
-core-net-u's autostart off and core-net's on. Last, it restarts each
-qube it moved back that is a running mirage firewall (`provides_network`,
+core-net-u's autostart off and core-net's on. `switch` and `try`, after
+the move, and `rollback`, as its last step, restart each
+qube they moved that is a running mirage firewall (`provides_network`,
 "mirage" in its kernel's name): on the hardware, fw-net's uplink
 (a qubes-mirage-firewall) stayed dead after the way back until it was
 restarted. The qubes behind it are without network for that while, and
 Qubes connects them again once it is up; `LQ_MIRAGE_NET_RESTART_FW=none`
 leaves it, and a restart that fails only says how to do it by hand. A
+rollback that `switch` or `try` starts and that cannot begin because qubesd
+does not answer is tried 5 times, 15 s apart; if it still cannot, the last
+lines name the qubes that may have no netvm and the command to run. A
 `switch` that did not finish leaves its list (in
 `/var/lib/qubes/lq-mirage-net`), and `switch` refuses until `rollback` has run. The NIC stays assigned to core-net-u as
 well (it can only start while core-net is down), so remove that assignment
@@ -1594,8 +1598,9 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   write ending the switch, no 1, skipped when it reads 0, no sudo, no
   drop-in, not removed, its directory left, run as the unit's user, no
   reload, no `aspm`, `check`'s hint under `keep`) each fail a check.
-  The restart of mirage firewalls after a rollback: after every client is
-  back and autostart is set; a halted one, a Linux one and a mirage qube
+  A rollback that cannot begin: tried again, and what is said when it
+  stays so. The restart of mirage firewalls after a switch, a try and a
+  rollback: after every client is back and autostart is set; a halted one, a Linux one and a mirage qube
   that serves no qube left alone; `LQ_MIRAGE_NET_RESTART_FW=none`; one
   that does not start again (rollback done, says how); 9 changes that
   break these (no call, the call before autostart, `provides_network`,

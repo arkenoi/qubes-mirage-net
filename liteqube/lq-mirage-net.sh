@@ -55,8 +55,8 @@
 # when core-net-u autostarts at boot (rollback removes it). aspm does it
 # by hand (after a restart of dom0 with core-net-u started by hand).
 # LQ_MIRAGE_NET_ASPM=keep leaves the link alone.
-# rollback restarts each qube it moved back that is a running mirage
-# firewall (provides_network, a kernel whose name has "mirage" in it):
+# switch, try and rollback restart each qube they moved that is a running
+# mirage firewall (provides_network, a kernel whose name has "mirage" in it):
 # a mirage firewall's uplink (fw-net's) was seen to stay dead after its
 # netvm went away and came back, until it restarted. The qubes behind it lose their
 # network for that while; Qubes connects them again once it is up.
@@ -93,6 +93,9 @@
 # it tries twice more, LQ_MIRAGE_NET_RETRY (60) seconds apart, and tells
 # dom0's desktop how each attempt went. A rollback that cannot begin (qubesd
 # does not answer, or its list cannot be saved) moves no qube and exits 3.
+# One that a failed switch or try began is tried again, up to 5 times 15
+# seconds apart: the switch may have left qubes without a netvm. After
+# that a trial's watcher goes on trying, as above.
 # The watcher rolls back with sudo and no terminal: if sudo asks for a
 # password there, it does not start, and try does not switch. If it stops
 # other than at the trial's end (a signal other than KILL, a failure), it
@@ -837,7 +840,7 @@ switch_common() {
     qid=$(qvm_id_of "${dev}")
     [ -n "${qid}" ] || die "${dev}: qvm-pci lists no such device; name it as qvm-pci list does"
     [ "${qid}" = "${dev}" ] || { echo "${dev} is ${qid} for this dom0's qvm-pci"; dev=${qid}; }
-    local how=""
+    local how="" restarts=""
     [ "${NO_STRICT_RESET}" = "True" ] && how=", no-strict-reset as liteqube sets for ${OLD} (LQ_NET_NO_STRICT_RESET=False: require a reset)"
     clients=$(clients_of "${OLD}")
     [ -n "${clients}" ] || die "no qube uses ${OLD} as its netvm: nothing to switch"
@@ -848,12 +851,13 @@ About to:
   - shut down ${OLD} (any other device it holds, such as WiFi, goes with it)
   - start ${VM} and wait up to ${WAIT}s for a link and an address
 EOT
+    [ "${RESTART_FW}" = none ] || restarts="; restart the mirage firewalls among them"
     if [ "${mode}" = switch ]; then
-        echo "  - connect those clients to it; autostart: ${VM} on, ${OLD} off"
+        echo "  - connect those clients to it${restarts}; autostart: ${VM} on, ${OLD} off"
     else
         dvm=""; ! probe_dvm > /dev/null || dvm=${DVM}
         cat <<EOT
-  - connect those clients to it; autostart unchanged (after a restart of dom0, ${OLD}
+  - connect those clients to it${restarts}; autostart unchanged (after a restart of dom0, ${OLD}
     autostarts as before, and $0 rollback moves the clients back to it)
   - test it: NetStatus, its console, xl dmesg$([ -z "${dvm}" ] || echo "; a disposable of ${dvm}, connected straight to it")
   - roll back at once if a test fails (LQ_MIRAGE_NET_ON_FAIL=${ON_FAIL}), and in any case
@@ -879,6 +883,10 @@ EOT
     # "| tee" that died with it): back to OLD, as on a failure
     trap 'rollback_after "interrupted"' INT TERM HUP PIPE
     switch_over "${clients}" "$(sbdf_of "${dev}")" || rollback_after "switch failed (see: $0 logs)"
+    # before the trial's time starts, and while an interruption still rolls back
+    RESTART_WHY="the move to ${VM}"
+    restart_mirage_fws ${clients}
+    RESTART_WHY=""
     if [ "${mode}" = switch ]; then
         autostart_to_vm || rollback_after "${AUTOSTART_FAILED}"
     else
@@ -989,11 +997,29 @@ cmd_extend() {
 
 # From switch: back to OLD, whatever comes. A second Ctrl-C, or a terminal
 # that is gone (writes fail), must not stop the rollback half-way.
+# Nor must a qubesd that does not answer for a moment: the clients may have
+# no netvm already, and after switch nobody else tries again. Each attempt is
+# in a subshell: a die in it ends only that attempt (3: nothing was moved).
 rollback_after() {
     trap '' INT TERM HUP PIPE
     set +e
     echo "$1: rolling back to ${OLD}" >&2
-    cmd_rollback
+    local n
+    for n in 1 2 3 4 5; do
+        ( cmd_rollback )
+        [ $? = 3 ] || exit 1
+        [ "${n}" = 5 ] || { echo "the rollback could not begin (attempt ${n} of 5): again in 15 s" >&2; sleep 15; }
+    done
+    if [ -s "${STATE}/clients" ]; then
+        echo "NOT rolled back: ${OLD} may be down, and these qubes may have no netvm now: $(tr "\n" " " < "${STATE}/clients")" >&2
+    else
+        echo "NOT rolled back: ${OLD}'s qubes still use ${VM}" >&2
+    fi
+    echo "Once qvm-ls answers, run: $0 rollback" >&2
+    # the trial's watcher holds on: it tries next, as when the time is up
+    if [ -e "${TRIALF}" ] && trial_deadline "${RETRY_S}"; then
+        echo "The trial's watcher tries in ${RETRY_S} s, too (${STATE}/watch.log)" >&2
+    fi
     exit 1
 }
 
@@ -1610,22 +1636,26 @@ old_halt() {
     qvm-check --quiet "${OLD}" 2>/dev/null && ! qvm-check --quiet --running "${OLD}" 2>/dev/null
 }
 
-# rollback's last step: restart the mirage firewalls among QUBES (running,
-# provides_network, "mirage" in their kernel's name). Never fails: rollback
-# is done by then.
+# The last step of a switch and of a rollback: restart the mirage firewalls
+# among QUBES (running, provides_network, "mirage" in their kernel's name).
+# Never fails: the qubes are moved by then. FW_DOWN: the one it had begun to
+# shut down when switch was interrupted; the rollback starts that one too.
+FW_DOWN=""
 restart_mirage_fws() {
     local c k why="${OLD}'s return"
     [ -z "${RESTART_WHY:-}" ] || why=${RESTART_WHY}
     [ "${RESTART_FW}" = mirage ] || return 0
     for c in "$@"; do
-        qvm-check --quiet --running "${c}" 2>/dev/null || continue
+        qvm-check --quiet --running "${c}" 2>/dev/null || [ "${c}" = "${FW_DOWN}" ] || continue
         [ "$(qvm-prefs -- "${c}" provides_network 2>/dev/null)" = True ] || continue
         k=$(qvm-prefs -- "${c}" kernel 2>/dev/null) || continue
         case "${k}" in *mirage*) ;; *) continue ;; esac
         echo "${c}: a mirage firewall (kernel ${k}), restarting it: its uplink may not follow ${why}; the qubes behind it are without network until it is up (LQ_MIRAGE_NET_RESTART_FW=none: not)"
+        FW_DOWN=${c}
         if ! { run qvm-shutdown --wait --force "${c}" && run qvm-start "${c}"; }; then
             echo "could not restart ${c}: qvm-shutdown --wait --force ${c} && qvm-start ${c}" >&2
         fi
+        FW_DOWN=""
     done
     return 0
 }
@@ -1639,7 +1669,7 @@ cmd_rollback() {
     # an unfinished switch or rollback moved (it left their list) unless
     # their netvm was set to something else since
     clients=$(clients_of "${VM}") \
-        || die_unchanged "could not list the qubes using ${VM} (does qubesd answer?): no qube moved; $0 rollback again"
+        || die_unchanged "could not list the qubes using ${VM} (does qubesd answer?): no qube moved back; $0 rollback again"
     # what shows how VM did, before it stops
     if qvm-check --quiet --running "${VM}" 2>/dev/null || [ -e "${TRIALF}" ]; then
         collect "${ROLLBACK_REASON:-rollback}" || echo "evidence not saved" >&2
@@ -1657,7 +1687,7 @@ cmd_rollback() {
     # can be run again without forgetting anyone
     if [ -n "${clients}" ]; then
         { sudo mkdir -p "${STATE}" && echo ${clients} | sudo tee "${STATE}/clients" > /dev/null; } \
-            || die_unchanged "could not save the list of qubes to move (${STATE}/clients): no qube moved"
+            || die_unchanged "could not save the list of qubes to move (${STATE}/clients): no qube moved back"
     fi
     # from now on (no step above changed anything) TOR's
     # liteqube.WifiRequestAP goes to OLD again
