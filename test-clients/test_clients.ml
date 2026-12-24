@@ -390,6 +390,8 @@ let fails () =
   Xs_store.rm "backend/vif/5";
   Client_vif.stop t;
   settle ();
+  Mirage_sleep.pass second;
+  settle ();
   check "a vif that goes during a pause" (held () = nothing && not (Lwt.is_sleeping served)) "%s; the thread %s" (held ())
     (state served);
   (* XenStore refuses a read *)
@@ -409,6 +411,57 @@ let fails () =
   check "an error of XenStore's does not lose the vif" (!refused = 1 && failed && send r) "state %s; %s"
     (back_state 5) (held ());
   destroy 5;
+  settle ()
+
+(* dom0 can take the vif away at any time: libxl fails the detach if the
+   directory is not gone 10 s after its request, and does not remove it then *)
+let detached () =
+  let bad () = ignore (connect ~granted:false 5); settle () in
+  let front_goes = List.iter (fun s -> front_state 5 s; settle ()) in
+  let fail_and_return n =
+    for i = 1 to n do bad (); front_goes [ "5"; "6"; "1" ]; if i < n then ignore (offered 5) done
+  in
+  List.iter
+    (fun (state, reach) ->
+      let t, served, _ = serve 5 in
+      reach ();
+      Xs_store.atomically (fun () ->
+          Xs_store.write (back 5 ^ "/online") "0";
+          if back_state 5 <> "6" then Xs_store.write (back 5 ^ "/state") "5");
+      let rec wait n =
+        settle ();
+        if back_state 5 = "none" || n = 100 then n else begin Mirage_sleep.pass second; wait (n + 1) end
+      in
+      let n = wait 0 in
+      Client_vif.stop t;
+      settle ();
+      check ("detached " ^ state) (n <= 2 && held () = nothing && not (Lwt.is_sleeping served))
+        "the directory is gone after %d s; %s; the thread %s" n (held ())
+        (if Lwt.is_sleeping served then "goes on" else "has ended"))
+    [
+      ("while its client has not connected", ignore);
+      ("after its client has closed", fun () -> ignore (connect 5); settle (); front_goes [ "5"; "6" ]);
+      ("while its client stays on rings that failed", bad);
+      ("in the pause after connections that failed", fun () -> fail_and_return 7);
+    ];
+  (* What else can end the wait for that must not end the pause *)
+  let t, _, _ = serve 5 in
+  fail_and_return 4;
+  let refused = ref 0 in
+  let refuse = !Xs_store.refuse in
+  (Xs_store.refuse :=
+     function
+     | Xs_protocol.Request.PathOp (p, Read) when p = back 5 ^ "/online" -> incr refused; Some "EIO"
+     | r -> refuse r);
+  Xs_store.write (back 5 ^ "/online") "1";
+  settle ();
+  Xs_store.refuse := refuse;
+  let n = offered 5 in
+  check "an error of XenStore's does not shorten the pause" (!refused = 1 && n = 8) "%d refused; offered after %d s" !refused n;
+  destroy 5;
+  settle ();
+  Client_vif.stop t;
+  Mirage_sleep.pass second;
   settle ()
 
 (* ---- Two connections with one address (Address) ---- *)
@@ -466,5 +519,6 @@ let () =
   comes_back ();
   goes ();
   fails ();
+  detached ();
   Printf.printf "%d passed, %d failed\n" !passed !failed;
   exit (if !failed = 0 then 0 else 1)

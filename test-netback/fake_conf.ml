@@ -11,6 +11,7 @@ let mtu = ref 1500
 let read_mtu _ = Lwt.return !mtu
 
 let wait_frontend_ready _ = Lwt.return_unit
+let wait_removed _ = fst (Lwt.wait ())
 
 let read_frontend_configuration _ =
   match !frontend with Some f -> Lwt.return f | None -> Lwt.fail_with "no frontend configuration"

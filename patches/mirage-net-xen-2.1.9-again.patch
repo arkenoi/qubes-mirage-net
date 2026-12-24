@@ -21,6 +21,8 @@ it had for as long as its frontend stayed.
   "online" to 0.
 - read_frontend_configuration answers a frontend that closes first, then
   offers the vif again (InitWait).
+- wait_removed waits for the end of the vif alone, for whoever pauses before
+  the next connection.
 - make_backend starts with a frontend that is not still closing the last
   connection, so it can be called again for the same vif. closed tells when:
   a connection has ended, for whatever reason, and what it held is given
@@ -178,7 +180,7 @@ diff -ruN a/lib/netif.mli b/lib/netif.mli
 diff -ruN a/lib/s.ml b/lib/s.ml
 --- a/lib/s.ml
 +++ b/lib/s.ml
-@@ -37,15 +37,25 @@
+@@ -37,15 +37,29 @@
    feature_requests: Features.t;
  }
  
@@ -198,6 +200,10 @@ diff -ruN a/lib/s.ml b/lib/s.ml
 +      new connection, not still closing the last one, or closed. Fails with
 +      [Vif_removed]. *)
 +
++  val wait_removed: id -> unit Lwt.t
++  (** Patched for qubes-mirage-net: waits until the vif goes, that is, for
++      what ends a backend's other waits with [Vif_removed]. *)
++
    val read_frontend_configuration: id -> frontend_configuration Lwt.t
    (** Waits for the frontend configuration to become available
 -      and returns it. *)
@@ -205,7 +211,7 @@ diff -ruN a/lib/s.ml b/lib/s.ml
  
    val write_frontend_configuration: id -> frontend_configuration -> unit Lwt.t
  
-@@ -58,7 +68,9 @@
+@@ -58,7 +72,9 @@
    (** Set the frontend state to Closed. *)
  
    val disconnect_backend: id -> unit Lwt.t
@@ -219,7 +225,7 @@ diff -ruN a/lib/s.ml b/lib/s.ml
 diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
 --- a/lib/xenstore.ml
 +++ b/lib/xenstore.ml
-@@ -157,30 +157,107 @@
+@@ -157,30 +157,112 @@
        write_features h frontend `Client f.feature_requests
      ))
  
@@ -288,6 +294,11 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
 +      Xen_os.Device_state.(function Initialising | Initialised | Connected -> true | _ -> false)
 +    >|= ignore
 +
++  let wait_removed id =
++    Lwt.catch
++      (fun () -> wait_frontend id (fun _ -> false) >|= ignore)
++      (function Vif_removed -> return () | e -> fail e)
++
 +  (* Our state, unless dom0 has removed our directory, which a write would
 +     make again. The transaction's body does not fail: xenstored would keep
 +     the transaction open. *)
@@ -345,7 +356,7 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
      Xs.(immediate xsc
        (fun h ->
          read h (frontend / "tx-ring-ref")
-@@ -313,9 +390,12 @@
+@@ -313,9 +395,12 @@
  
    let description = "Configuration information will be shared via Xenstore keys"
  
@@ -360,7 +371,7 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
      Xs.wait xsc (fun h ->
          Lwt.try_bind
            (fun () ->
-@@ -332,8 +412,8 @@
+@@ -332,8 +417,8 @@
            )
      )
  
@@ -371,7 +382,7 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
  
    let disconnect_frontend id =
      Xs.make ()
-@@ -344,19 +424,22 @@
+@@ -344,19 +429,22 @@
        write h (path / "state") Xen_os.Device_state.(to_string Closed)
      ))
  
