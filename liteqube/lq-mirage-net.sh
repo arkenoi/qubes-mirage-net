@@ -95,9 +95,9 @@
 # it tries twice more, LQ_MIRAGE_NET_RETRY (60) seconds apart, and tells
 # dom0's desktop how each attempt went. A rollback that cannot begin (qubesd
 # does not answer, or its list cannot be saved) moves no qube and exits 3.
-# One that a failed switch or try began is tried again, up to 5 times 15
-# seconds apart: the switch may have left qubes without a netvm. After
-# that a trial's watcher goes on trying, as above.
+# One that a failed switch or try began is tried 5 times, 15 seconds
+# apart, however it failed: the switch may have left qubes without a netvm.
+# After that a trial's watcher goes on trying, as above.
 # The watcher rolls back with sudo and no terminal: if sudo asks for a
 # password there, it does not start, and try does not switch. If it stops
 # other than at the trial's end (a signal other than KILL, a failure), it
@@ -1030,15 +1030,19 @@ rollback_after() {
     local n
     for n in 1 2 3 4 5; do
         ( cmd_rollback )
-        [ $? = 3 ] || exit 1
-        [ "${n}" = 5 ] || { echo "the rollback could not begin (attempt ${n} of 5): again in 15 s" >&2; sleep 15; }
+        case $? in
+            0) exit 1 ;;   # rolled back; the switch has failed all the same
+            3) ;;
+            *) EVIDENCE_SAVED=1 ;;
+        esac
+        [ "${n}" = 5 ] || { echo "the rollback failed (attempt ${n} of 5): again in 15 s" >&2; sleep 15; }
     done
     if [ -s "${STATE}/clients" ]; then
         echo "NOT rolled back: ${OLD} may be down, and these qubes may have no netvm now: $(tr "\n" " " < "${STATE}/clients")" >&2
     else
         echo "NOT rolled back: ${OLD}'s qubes still use ${VM}" >&2
     fi
-    echo "Once qvm-ls answers, run: $0 rollback" >&2
+    echo "Once that is repaired and qvm-ls answers, run: $0 rollback" >&2
     # the trial's watcher holds on: it tries next, as when the time is up
     if [ -e "${TRIALF}" ] && trial_deadline "${RETRY_S}"; then
         echo "The trial's watcher tries in ${RETRY_S} s, too (${STATE}/watch.log)" >&2
@@ -1679,6 +1683,8 @@ restart_mirage_fws() {
     return 0
 }
 
+# EVIDENCE_SAVED: rollback_after's earlier attempt got past that
+EVIDENCE_SAVED=""
 cmd_rollback() {
     local clients c n failed="" auto_failed=""
     # test's disposable goes (it is not moved to OLD)
@@ -1690,7 +1696,7 @@ cmd_rollback() {
     clients=$(clients_of "${VM}") \
         || die_unchanged "could not list the qubes using ${VM} (does qubesd answer?): no qube moved back; $0 rollback again"
     # what shows how VM did, before it stops
-    if qvm-check --quiet --running "${VM}" 2>/dev/null || [ -e "${TRIALF}" ]; then
+    if [ -z "${EVIDENCE_SAVED}" ] && { qvm-check --quiet --running "${VM}" 2>/dev/null || [ -e "${TRIALF}" ]; }; then
         collect "${ROLLBACK_REASON:-rollback}" || echo "evidence not saved" >&2
     fi
     for c in $(cat "${STATE}/clients" 2>/dev/null || true); do

@@ -467,9 +467,9 @@ qube they moved that is a running mirage firewall (`provides_network`,
 restarted. The qubes behind it are without network for that while, and
 Qubes connects them again once it is up; `LQ_MIRAGE_NET_RESTART_FW=none`
 leaves it, and a restart that fails only says how to do it by hand. A
-rollback that `switch` or `try` starts and that cannot begin because qubesd
-does not answer is tried 5 times, 15 s apart; if it still cannot, the last
-lines name the qubes that may have no netvm and the command to run. A
+rollback that `switch` or `try` starts and that fails (qubesd does not
+answer, or core-net does not start) is tried 5 times, 15 s apart; if none
+goes through, the last lines name the qubes that may have no netvm and the command to run. A
 `switch` that did not finish leaves its list (in
 `/var/lib/qubes/lq-mirage-net`), and `switch` refuses until `rollback` has run. The NIC stays assigned to core-net-u as
 well (it can only start while core-net is down), so remove that assignment

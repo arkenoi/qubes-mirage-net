@@ -61,7 +61,7 @@
 # prompt), so the shutdown is refused. qubesd_down_on_force_QUBE: a
 # qvm-shutdown --force of QUBE fails, and from then on qubesd does not
 # answer. qubesd_down_on_start_QUBE: qvm-start QUBE fails, and from then on
-# qubesd does not answer (or, with a count in the file, not that many times).
+# qubesd does not answer (either: with a count in the file, not that many times).
 # hang_start_QUBE: qvm-start QUBE never returns (nor starts it);
 # interrupt_in_start: qvm-start sends Ctrl-C to the terminal's process
 # group, then hangs. late_start_QUBE: as another qube starts, QUBE comes
@@ -230,7 +230,8 @@ qvm-shutdown)
     q=$(cat "$SIM/late_client"); rm -f "$SIM/late_client"; touch "$SIM/vms/$q" "$SIM/running/$q"; echo "$vm" > "$SIM/netvm/$q"; fi
   if [ $force = 0 ] && [ -e "$SIM/fail_shutdown_$vm" ]; then rm -f "$SIM/fail_shutdown_$vm"; echo "fake: Failed to shut down: $vm" >&2; exit 1; fi
   if [ $force = 1 ] && [ -e "$SIM/qubesd_down_on_force_$vm" ]; then
-    rm -f "$SIM/qubesd_down_on_force_$vm"; touch "$SIM/qubesd_down"; echo "fake: qubesd does not answer" >&2; exit 1; fi
+    if [ -s "$SIM/qubesd_down_on_force_$vm" ]; then mv "$SIM/qubesd_down_on_force_$vm" "$SIM/qubesd_down_calls"
+    else rm -f "$SIM/qubesd_down_on_force_$vm"; touch "$SIM/qubesd_down"; fi; echo "fake: qubesd does not answer" >&2; exit 1; fi
   if [ $force = 1 ] && [ -e "$SIM/interrupt_in_rollback" ]; then rm -f "$SIM/interrupt_in_rollback"; ctrl_c; fi
   if [ $force = 1 ] && [ -e "$SIM/hup_in_rollback" ]; then rm -f "$SIM/hup_in_rollback"; ctrl_c HUP; fi
   [ ! -e "$SIM/stuck_shutdown_$vm" ] || { echo "fake: $vm did not shut down" >&2; exit 1; }
