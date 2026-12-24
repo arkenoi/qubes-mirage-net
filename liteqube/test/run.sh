@@ -1154,14 +1154,14 @@ ok '[ $r = 1 ] && on core-net && up core-fw && up core-net && ! up core-net-u &&
 fresh downshort "${GOOD}"
 echo 3 > "$SIM/qubesd_down_on_start_core-net-u"
 switch; r=$?
-ok '[ $r = 1 ] && on core-net && up core-net && ! saved && grep -q "the rollback could not begin (attempt 1 of 5): again in 15 s" "$SIM/out"' \
+ok '[ $r = 1 ] && on core-net && up core-net && ! saved && grep -q "the rollback failed (attempt 1 of 5): again in 15 s" "$SIM/out"' \
    "switch: qubesd stops answering for a while: the rollback is tried again until it goes through"
 fresh downlong "${GOOD}"
 touch "$SIM/qubesd_down_on_start_core-net-u"
 switch; r=$?
-ok '[ $r = 1 ] && on "" && [ "$(grep -c "the rollback could not begin" "$SIM/out")" = 4 ] &&
+ok '[ $r = 1 ] && on "" && [ "$(grep -c "the rollback failed" "$SIM/out")" = 4 ] &&
     tail -n 2 "$SIM/out" | grep -q "^NOT rolled back: core-net may be down, and these qubes may have no netvm now: core-fw vault *$" &&
-    tail -n 1 "$SIM/out" | grep -q "^Once qvm-ls answers, run: .* rollback$"' \
+    tail -n 1 "$SIM/out" | grep -q "^Once that is repaired and qvm-ls answers, run: .* rollback$"' \
    "switch: qubesd does not come back: the last lines name the qubes without a netvm and the command that repairs it"
 rm -f "$SIM/qubesd_down"; bash "$S" rollback > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && on core-net && up core-net && ! saved' "rollback after that: every qube back on core-net"
@@ -1171,6 +1171,20 @@ LQ_MIRAGE_NET_TRIAL=1h LQ_MIRAGE_NET_RETRY=2 trial; r=$?; w=$(field watcher)
 ok '[ $r = 1 ] && grep -q "^The trial.s watcher tries in 2 s, too" "$SIM/out"' "try: qubesd does not come back: the watcher is told to try soon, not at the trial's end"
 rm -f "$SIM/qubesd_down"
 ok 'waitfor "! alive $w" 40 && on core-net && up core-net && ! marker' "try: the watcher then rolls back once qubesd answers"
+# the same, but it stops answering only once the rollback has begun
+fresh downlate "${GOOD}"
+touch "$SIM/fail_start_core-net-u"; echo 9 > "$SIM/qubesd_down_on_force_core-net-u"
+switch; r=$?
+ok '[ $r = 1 ] && on core-net && up core-net && ! saved && grep -q "the rollback failed (attempt 1 of 5): again in 15 s" "$SIM/out"' \
+   "switch: qubesd stops answering after the rollback has begun: tried again until it goes through"
+fresh downlatetrial "${GOOD}"
+touch "$SIM/fail_start_core-net-u" "$SIM/qubesd_down_on_force_core-net-u"
+LQ_MIRAGE_NET_TRIAL=1h LQ_MIRAGE_NET_RETRY=2 trial; r=$?; w=$(field watcher)
+ok '[ $r = 1 ] && [ "$(grep -c "the rollback failed" "$SIM/out")" = 4 ] && grep -q "^NOT rolled back: core-net may be down" "$SIM/out" &&
+    grep -q "^The trial.s watcher tries in 2 s, too" "$SIM/out" && [ "$(ls -d "$SIM"/lqstate/reports/*-rollback-* | wc -l)" = 1 ]' \
+   "try: qubesd stops answering after the rollback has begun, for good: tried again, one report, and the watcher told to try soon"
+rm -f "$SIM/qubesd_down"
+ok 'waitfor "! alive $w" 40 && on core-net && up core-net && ! marker' "try: that watcher, too, rolls back once qubesd answers"
 
 # suspend: halted before, started again after, with the firewalls behind it
 U() { echo "$SIM/systemd/lq-mirage-net-suspend.service"; }
