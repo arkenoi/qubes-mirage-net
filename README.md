@@ -198,7 +198,10 @@ main-loop iteration), `patches/mirage-xen-9.0.1-copy-batch.patch`
 hypercall, a status each), `patches/shared-memory-ring-3.2.1-indices.patch`
 (ring indices bounded and wrapped) and
 `patches/shared-memory-ring-3.2.1-take-requests.patch` (requests taken
-without re-arming req_event); `test-virtio/Makefile.user` applies
+without re-arming req_event) and
+`patches/xenstore-2.4.0-watch-events.patch` (a delivered watch event is
+forgotten; a client can cause as many as it likes);
+`test-virtio/Makefile.user` applies
 `patches/mirage-solo5-0.10.0-sleepers.patch`, the main-loop fix, to the
 test image. Each patch's header says why. The lists are in
 `scripts/prepare-build.sh`, which both `Makefile.user`s call and which
@@ -1244,6 +1247,12 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   taking what `ack_requests` takes, within the same bounds, and leaving
   `req_event` alone: 16 checks; unpatched, 8 of the first 12 fail (the
   other 4 need `take_requests`).
+- **xenstore** (`test-xenstore.sh`): the vendored XenStore client as
+  patched, built natively, against a xenstored in memory
+  (`test-xenstore/xs_store.ml`): 20000 writes of a client's frontend state,
+  which netback watches, and 20000 late events of a watch that has ended,
+  leave nothing behind (unpatched, 232 bytes each); requests are answered
+  after them, and the wait ends when the state says so.
 - **netback** (`test-netback.sh`): the vendored netback as patched
   (mirage-net-xen's library, with the patched ring) built natively, with
   stand-ins for mirage-xen (grant copy and mapping, event channels) and
@@ -2090,6 +2099,8 @@ changes that break them.
   shared-memory-ring 3.2.1 and charrua-client 2.1.1, all ISC, under the
   notices of the files they change. The charrua one does what upstream
   charrua 3.2.1 does (PR #157), and adds the client identifier.
+- `patches/xenstore-2.4.0-watch-events.patch`: a change to
+  ocaml-xenstore 2.4.0, LGPL-2.1 with a linking exception.
 - Everything else is new and has no licence chosen yet.
 - Linux's igc driver and QEMU's igb model (GPL) were read as references
   only. No code was copied from them.

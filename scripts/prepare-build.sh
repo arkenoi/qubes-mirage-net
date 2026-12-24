@@ -39,6 +39,8 @@ case $dir in
     # req_event.
     p shared-memory-ring $P/shared-memory-ring-3.2.1-indices.patch \
       $P/shared-memory-ring-3.2.1-take-requests.patch
+    # The XenStore client forgets a watch event once it is delivered.
+    p ocaml-xenstore $P/xenstore-2.4.0-watch-events.patch
     # charrua-client 2.1.1 named the OFFER's siaddr as the server of its
     # DHCPREQUEST, which servers that set siaddr otherwise never answer.
     p charrua $P/charrua-client-2.1.1-server-id.patch
