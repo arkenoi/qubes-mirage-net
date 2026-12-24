@@ -1477,11 +1477,10 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   table does not have, both ways; a flow that is added again 500 times, as
   when more of its packets came while the rules waited for the DNS, keeps
   its port and every other flow its own; one added again with no hop left
-  is refused. 19 checks; without the look-up before mirage-nat's `add`,
-  which draws ports for a flow it knows until one is in use for the same
-  server, 6 fail (500 times later the flow has had 196 ports, and 194 of 499
-  other flows no longer get their answers), and with an expired packet
-  answered as an unknown flow's, 3.
+  is refused. 19 checks; without the look-up before `add`, which refuses
+  a flow that the table knows, 3 fail (none of the 500 is let through; no
+  other flow loses its port), and with an expired packet answered as an
+  unknown flow's, 3.
 - **router-plain** (`test-peer.sh router-plain`): the router suite in the
   default configuration, `--client-gro` off, since the suite above runs
   with it on: the same checks, with GRO's replaced by one that nothing was
