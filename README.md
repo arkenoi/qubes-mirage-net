@@ -834,7 +834,8 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   back (`unikernel/client_vif.ml`). A connection that fails (rings that
   cannot be mapped, say) is given back and the vif served again after 1 s,
   doubled each time up to 60 s, 1 s again after a connection of a minute;
-  the client has to close its end first. dom0 owns the vif's XenStore
+  the client has to close its end first. A pause ends when dom0 takes the
+  vif away. dom0 owns the vif's XenStore
   directory; it is removed here only when dom0 takes the vif away and
   waits for that, a second after our `Closed`. Of several vifs with one
   address (an HVM and its stub domain, a qube started again before its old
@@ -1351,8 +1352,9 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   second later (the unikernel ended before: 8 of 14 checks fail). And one
   vif from connection to connection, the test playing its frontend: it
   connects, sends, and is destroyed; closes and comes back 20 times;
-  goes before it has connected, or once it has closed; is detached; and
-  fails to connect again and again. What dom0 and the client see in
+  goes before it has connected, or once it has closed; is detached, in each
+  state it can be in, the pause after a failure among them; and fails to
+  connect again and again. What dom0 and the client see in
   XenStore at each step, the pauses, and no ring, event channel, watch or
   sleep left over (the netback without the last patch, connected once: 17
   of 28 checks fail). And who has an address that several vifs come with

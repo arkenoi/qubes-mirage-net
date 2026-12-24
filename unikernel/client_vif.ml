@@ -8,7 +8,8 @@
    been given back. *)
 
 open Lwt.Infix
-module Netback = Netif.Make (Xenstore.Make (Xen_os.Xs))
+module Store = Xenstore.Make (Xen_os.Xs)
+module Netback = Netif.Make (Store)
 
 let src = Logs.Src.create "client-vif" ~doc:"Client vifs"
 
@@ -53,6 +54,18 @@ let connection t ~accept_gso run =
       | Netif.Vif_removed -> Lwt.return (`Removed, false)
       | ex -> Lwt.return (`Failed ex, false))
 
+(* A pause also ends when dom0 takes the vif away: libxl gives us 10 s to be
+   done with it. The next connection then ends at once, with Vif_removed. An
+   error of the wait for that ends nothing: the pause would be none. *)
+let wait_pause t pause =
+  let { Dao.ClientVif.domid; device_id } = t.vif in
+  let removed =
+    Lwt.catch
+      (fun () -> Store.wait_removed (`Server (domid, device_id)))
+      (function Lwt.Canceled -> Lwt.fail Lwt.Canceled | _ -> fst (Lwt.task ()))
+  in
+  Lwt.pick [ Mirage_sleep.ns pause; fst t.gone; removed ]
+
 let rec connections t ~accept_gso run pause =
   connection t ~accept_gso run >>= fun (ended, lasted) ->
   let pause = if lasted then first_pause else pause in
@@ -69,7 +82,7 @@ let rec connections t ~accept_gso run pause =
         Log.warn (fun f ->
             f "client vif %a: failed (%s): disconnected, to be served again in %a" Dao.ClientVif.pp t.vif
               (Printexc.to_string ex) Duration.pp pause);
-        Lwt.pick [ Mirage_sleep.ns pause; fst t.gone ] >>= fun () ->
+        wait_pause t pause >>= fun () ->
         if is_gone t then Lwt.return_unit else connections t ~accept_gso run (min longest_pause (Int64.mul 2L pause))
 
 (* [run backend ~cleanup_tasks] is what is done with a connection: it ends
