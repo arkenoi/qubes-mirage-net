@@ -340,7 +340,7 @@ How it differs from `switch`:
     lines are not faults, nor is the first line of `xl dmesg` (once the
     ring has wrapped, the tail of an older line).
   - The mirage firewalls restarted after the move: one that did not start
-    again fails.
+    again fails, and one that runs but was not restarted.
   - A probe: a disposable, `lq-mirage-net-probe`, from the default
     disposable template (`qubes-prefs default_dispvm`;
     `LQ_MIRAGE_NET_PROBE=NAME` for another, `none` for no probe; a Whonix
@@ -446,10 +446,16 @@ that were moved: `rollback` says how to start it, `switch` also names it in
 its last line and exits 1, and in a trial it is a failed test. One
 that an interruption or a failure left halted is noted in
 `/var/lib/qubes/lq-mirage-net/fw-down`, and the next `rollback` (or
-`switch`) starts it. A
+`switch`) starts it. Those to restart are noted (in `fw-restart`, beside it)
+before their netvm is changed, and each until it has been restarted, by the
+script or by hand: one that a failed attempt of the rollback, a script that
+was killed, or a firewall that would not shut down left as it was is
+restarted by the next attempt or command, and `switch`'s last lines, `test`
+and the notice of a trial's watcher name it until then. A
 rollback that `switch` or `try` starts and that fails (qubesd does not
 answer, or core-net does not start) is tried 5 times, 15 s apart; if none
-goes through, the last lines name the qubes that may have no netvm and the command to run. A
+goes through, the last lines name the qubes that may have no netvm (or say
+that all are back, and a later step failed) and the command to run. A
 `switch` that did not finish leaves its list (in
 `/var/lib/qubes/lq-mirage-net`), and `switch` refuses until `rollback` has run. The NIC stays assigned to core-net-u as
 well (it can only start while core-net is down), so remove that assignment
@@ -1620,7 +1626,10 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   that does not start again (rollback done, says how); 9 changes that
   break these (no call, the call before autostart, `provides_network`,
   the kernel's name, `none` or `running` ignored, a failure ending the
-  rollback, no start, no check of the setting) each fail a check.
+  rollback, no start, no check of the setting) each fail a check. The same
+  after a rollback that goes through at its second attempt only, that fails
+  five times after the qubes are back, or that is killed then; and a
+  firewall that does not shut down: named, and restarted later.
   The suspend hook (18 checks): written and enabled by `switch` (after
   autostart is moved), `try` and `keep`, before qubesd's own unit,
   in `sleep.target`, running the script's copy; `sleep-pre` halts
