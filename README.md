@@ -1318,8 +1318,9 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   against the same xenstored in memory, the test playing dom0: a client, or
   one of its vifs, that is removed between two of our reads takes only
   itself away; any other error of XenStore's, and a refused watch, is
-  logged, leaves the clients as they are and has them looked at again a
-  second later (the unikernel ended before: 8 of 14 checks fail). And one
+  logged once, leaves the clients it is about as they are, keeps no other
+  from being served, and has all looked at again each second until it is
+  over (the unikernel ended before: 8 of the first 14 checks fail). And one
   vif from connection to connection, the test playing its frontend: it
   connects, sends, and is destroyed; closes and comes back 20 times, and
   again and again without a pause of its own; goes before it has

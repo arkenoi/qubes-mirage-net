@@ -6,8 +6,9 @@ open Peer
 
 (* ---- Which clients there are (Dao) ---- *)
 
-(* What dom0 writes for a client's vif *)
+(* What dom0 writes for a client's vif, in one transaction *)
 let attach domid ip =
+  Xs_store.atomically @@ fun () ->
   let dir = Printf.sprintf "backend/vif/%d" domid in
   Xs_store.write (dir ^ "/0/frontend") (Printf.sprintf "/local/domain/%d/device/vif/0" domid);
   Xs_store.write (dir ^ "/0/ip") ip
@@ -80,15 +81,29 @@ let other_errors () =
   settle ();
   check "another error does not end the watch" (!refused > 0 && Lwt.is_sleeping watch) "%d refused; the watch %s" !refused
     (state watch);
-  check "nor take a client away" (!seen = [ 5 ]) "%s" (clients_seen seen);
-  check "it is logged" (!errors <> []) "%d errors logged" (List.length !errors);
+  check "nor take a client away, nor keep the next one out" (!seen = [ 5; 7 ]) "%s" (clients_seen seen);
+  check "it is logged" (List.length !errors = 1) "%d errors logged" (List.length !errors);
   let r = !refused in
   settle ();
   check "and not repeated without a pause" (!refused = r) "%d more" (!refused - r);
+  let asked = ref 0 in
+  (Xs_store.before := function PathOp ("backend/vif/5", Directory) -> incr asked | _ -> ());
+  for _ = 1 to 10 do Mirage_sleep.pass second; settle () done;
+  check "while it lasts, asked again each second, logged once" (!asked = 10 && List.length !errors = 1 && !seen = [ 5; 7 ])
+    "asked %d times in 10 s, %d errors logged; %s" !asked (List.length !errors) (clients_seen seen);
+  detach 7;
+  Mirage_sleep.pass second;
+  settle ();
+  check "one that goes meanwhile is seen to go" (!seen = [ 5 ]) "%s" (clients_seen seen);
+  attach 7 "10.137.0.7";
   (Xs_store.refuse := fun _ -> None);
   Mirage_sleep.pass second;
   settle ();
-  check "a second later they are looked at again" (!seen = [ 5; 7 ]) "%s" (clients_seen seen);
+  asked := 0;
+  Mirage_sleep.pass second;
+  settle ();
+  check "once it is over, they are looked at when something changes" (!seen = [ 5; 7 ] && !asked = 0) "%s; asked %d times"
+    (clients_seen seen) !asked;
 
   (* the same for the address of a vif *)
   refused := 0;
@@ -96,12 +111,12 @@ let other_errors () =
      function Xs_protocol.Request.PathOp ("backend/vif/5/0/ip", Read) -> incr refused; Some "EIO" | _ -> None);
   attach 9 "10.137.0.9";
   settle ();
-  check "an address that cannot be read takes no client away" (!refused > 0 && List.mem 5 !seen) "%d refused; %s" !refused
-    (clients_seen seen);
+  check "an address that cannot be read takes no client away" (!refused > 0 && !seen = [ 5; 7; 9 ]) "%d refused; %s"
+    !refused (clients_seen seen);
   (Xs_store.refuse := fun _ -> None);
   Mirage_sleep.pass second;
   settle ();
-  check "a second later it is read" (!seen = [ 5; 7; 9 ]) "%s" (clients_seen seen);
+  check "a second later it is read" (!seen = [ 5; 7; 9 ] && !refused = 1 && List.length !errors = 2) "%s" (clients_seen seen);
 
   (* the watch itself is refused: xenstored's limit of watches *)
   Lwt.cancel watch;
@@ -113,6 +128,8 @@ let other_errors () =
   settle ();
   check "a watch that is refused" (Lwt.is_sleeping watch && !errors <> []) "the watch %s; %d errors logged" (state watch)
     (List.length !errors);
+  for _ = 1 to 10 do Mirage_sleep.pass second; settle () done;
+  check "also logged once" (List.length !errors = 1) "%d errors logged in 10 s" (List.length !errors);
   (Xs_store.refuse := fun _ -> None);
   Mirage_sleep.pass second;
   settle ();
