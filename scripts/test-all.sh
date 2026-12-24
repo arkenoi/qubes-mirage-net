@@ -36,6 +36,7 @@ suite router-idle "$Q/test-peer.sh" router-idle
 suite router-gro "$Q/test-peer.sh" router-gro
 suite router-gso "$Q/test-peer.sh" router-gso
 suite ring "$Q/test-ring.sh"
+suite xenstore "$Q/test-xenstore.sh"
 suite netback "$Q/test-netback.sh"
 suite gro "$Q/test-gro.sh"
 suite copy-batch "$Q/test-copy-batch.sh"

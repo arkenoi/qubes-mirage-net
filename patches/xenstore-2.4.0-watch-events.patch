@@ -1,0 +1,40 @@
+xenstore 2.4.0's client: a delivered watch event is forgotten.
+
+For qubes-mirage-net (EXPERIMENTAL), applied by unikernel/Makefile.user.
+The client's reader called itself twice for a watch event, once in the
+branch that delivers it and once in the bind after that, so each event left
+a pending bind that nothing ever resolves: 232 bytes for the life of the
+unikernel. Netback watches each client's own frontend state for as long as
+the vif is up, and the client may write that key as often as it likes. The
+first hunk is the comment; the second lets both branches (an event for a
+watch we have, one for a watch that has ended) return and leaves going on
+to the one bind after them. qubes-mirage-tor has the same change.
+
+Test: scripts/test-xenstore.sh.
+
+diff -ruN a/client_lwt/xs_client_lwt.ml b/client_lwt/xs_client_lwt.ml
+--- a/client_lwt/xs_client_lwt.ml
++++ b/client_lwt/xs_client_lwt.ml
+@@ -176,6 +176,12 @@
+           return ())
+       >>= fun () -> Lwt.fail e
+ 
++    (* Patched for qubes-mirage-net: a watch event's branch called
++       [dispatcher] itself, and so did the bind after it, so every event left
++       a pending bind behind for the life of the client, 232 bytes each. A
++       client qube can write its own frontend's state, which netback watches
++       for the life of the vif, as often as it likes. The branch now returns,
++       and only the bind after it goes on. *)
+     let rec dispatcher t =
+       Lwt.catch (fun () -> recv_one t) (handle_exn t) >>= fun pkt ->
+       match get_ty pkt with
+@@ -186,8 +192,7 @@
+               (* We may get old watches: silently drop these *)
+               if Hashtbl.mem t.watchevents token then
+                 Watcher.put (Hashtbl.find t.watchevents token) path
+-                >>= fun () -> dispatcher t
+-              else dispatcher t
++              else return ()
+           | _ -> handle_exn t Malformed_watch_event)
+           >>= fun () -> dispatcher t
+       | _ -> (
