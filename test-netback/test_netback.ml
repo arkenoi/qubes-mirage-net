@@ -26,6 +26,9 @@ module B = Netif.Make (Fake_conf)
 let passed = ref 0
 let failed = ref 0
 
+(* log lines at info and above, see [main]'s reporter *)
+let lines = ref 0
+
 let check ok what detail =
   if ok then incr passed else incr failed;
   Printf.printf "%s %s: %s\n%!" (if ok then "PASS" else "FAIL") what detail
@@ -693,6 +696,59 @@ let mtu_range () =
    one, does not take blank checksums in ordinary frames). Of each case: its
    frames, each of them its slots, 12 bytes as they stood in the ring, with
    the bytes the request named in its page ("" for a descriptor). *)
+(* What a client can make happen with every frame is not printed for every
+   frame: the console is slow, and dom0 keeps what comes out of it. *)
+let few_lines () =
+  let rounds = 200 in
+  let soon () = Lwt_unix.sleep 0.001 in
+  let one ?hold ?(least = 1) n what round =
+    device ?hold n >>= fun d ->
+    let rx = rx_peer d in
+    let before = !lines in
+    let rec go k =
+      if k = rounds then Lwt.return_unit
+      else
+        round d rx >>= fun () ->
+        ignore (responses d.peer);
+        ignore (Rx_peer.frames rx);
+        go (k + 1)
+    in
+    go 0 >>= fun () ->
+    Xen_os.Xen.fail_copy := (fun _ -> false);
+    let said = !lines - before in
+    check (said >= least && said <= 5)
+      (Printf.sprintf "%d times %s: a few log lines, not one each time" rounds what)
+      (Printf.sprintf "%d lines" said);
+    Lwt.return_unit
+  in
+  let sent slots d _ = push d.peer (slots d.peer); soon () in
+  let written ~size n d rx =
+    Rx_peer.post rx ~fresh_gref ~kick:Xen_os.Activations.kick n;
+    soon () >>= fun () ->
+    Xen_os.Xen.fail_copy := (fun _ -> true);
+    B.write d.backend ~size (fun _ -> size) >|= fun _ -> Xen_os.Xen.fail_copy := (fun _ -> false)
+  in
+  one 50 "a request that does not parse"
+    (sent (fun p -> [ Req { TX.Request.gref = 0l; offset = 4097; flags = Flags.empty; id = new_id p; size = 1; extras = [] } ]))
+  >>= fun () ->
+  one 51 "a packet whose sizes do not add up"
+    (sent (fun p -> fst (packet ~gso:1448 ~size_delta:(-1500) p (payload 2000 5) [ 1000; 1000 ])))
+  >>= fun () ->
+  one 52 "a packet without its last slot"
+    (sent (fun p -> [ List.hd (fst (packet p (payload 2000 5) [ 1000; 1000 ])) ]))
+  >>= fun () ->
+  (* that one is no fault: it goes through *)
+  one ~least:0 53 "a descriptor announced and not sent"
+    (sent (fun p -> [ List.hd (fst (packet ~gso:1448 p (payload 1000 5) [ 1000 ])) ]))
+  >>= fun () ->
+  one 54 "a packet from memory that cannot be read"
+    (sent (fun p -> fst (packet ~fail:[ 0 ] p (payload 400 5) [ 400 ])))
+  >>= fun () ->
+  one 55 "a small frame into memory that cannot be written" (written ~size:100 1) >>= fun () ->
+  one 56 "a frame of three pages into memory that cannot be written" (written ~size:10000 3) >>= fun () ->
+  one 57 "a callback that fails" ~hold:(fun _ -> Lwt.fail (Failure "test"))
+    (sent (fun p -> fst (packet p (payload 400 5) [ 400 ])))
+
 let read_capture path =
   let ic = open_in_bin path in
   let s = really_input_string ic (in_channel_length ic) in
@@ -868,6 +924,7 @@ let () =
           msgf (fun ?header:_ ?tags:_ fmt ->
               Format.kasprintf
                 (fun s ->
+                  incr lines;
                   if not quiet then Printf.eprintf "[%s] %s: %s\n%!" (Logs.level_to_string (Some level)) (Logs.Src.name src) s;
                   over ();
                   k ())
@@ -875,6 +932,6 @@ let () =
   Lwt_main.run
     (cost captured () >>= honest >>= bad_offset >>= failed_copy >>= first_fails >>= bad_sizes >>= many_bad >>= close_while_held
      >>= close_at_batch_end >>= cancel_while_held >>= rx_refill_race >>= rx_close_wakes >>= batched_copies >>= write_now >>= mtu_range
-     >>= not_accepted >>= firewall captured);
+     >>= not_accepted >>= few_lines >>= firewall captured);
   Printf.printf "SUMMARY %d passed, %d failed\n" !passed !failed;
   exit (if !failed = 0 then 0 else 1)

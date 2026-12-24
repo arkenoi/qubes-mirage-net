@@ -1,0 +1,222 @@
+mirage-net-xen 2.1.9 (https://github.com/mirage/mirage-net-xen, ISC licence:
+the copyright notice in lib/netif.ml applies), patched for qubes-mirage-net,
+on top of mirage-net-xen-2.1.9-accept.patch: what a client can cause with
+every frame is not logged for every frame.
+
+A malformed request or packet, a grant copy that fails (to the client's page
+or from it) and a callback that raises were one to three lines each, at warn
+or err. A client can send such frames as fast as any, or offer pages that
+cannot be written while it downloads: the lines cost more than the frames,
+and all of them end in dom0's log of this qube's console.
+
+- count_fault: the faults of a device's other end are counted per device, and
+  the first, the tenth, the hundredth and so on are said, with the number so
+  far and the last one's reason. Callbacks that fail are counted apart.
+- Assemble says what is wrong with a slot or a packet at debug.
+
+What is answered, dropped and counted in tx_faults stays as it is.
+
+diff -ruN a/lib/assemble.ml b/lib/assemble.ml
+--- a/lib/assemble.ml
++++ b/lib/assemble.ml
+@@ -129,6 +129,10 @@
+ 
+ module Make_Reader(C : CHANNEL) = struct
+ 
++  (* Patched for qubes-mirage-net: what is wrong with a slot or a packet is
++     said at debug here, as the other end can send any number of them; Netif
++     counts them per device, and says so now and then. *)
++
+   (* A descriptor sits in the slot after the message it qualifies and carries no
+      data, so it has to be recognised rather than read as another message. *)
+   let collect_messages ~with_extras ack_fn =
+@@ -142,7 +146,7 @@
+         | Some base_msg ->
+             begin match Extra.read slot with
+             | Error e ->
+-                Log.warn (fun f -> f "[%s] Drop bad extra_info: %s" C.name e);
++                Log.debug (fun f -> f "[%s] Drop bad extra_info: %s" C.name e);
+                 messages := base_msg :: !messages;
+                 pending_msg := None;
+                 pending_extras := []
+@@ -157,7 +161,7 @@
+             end
+         | None ->
+             match C.read slot with
+-            | Error e -> Log.warn (fun f -> f "[%s] Bad msg: %s" C.name e)
++            | Error e -> Log.debug (fun f -> f "[%s] Bad msg: %s" C.name e)
+             | Ok msg ->
+                 if Flags.(mem extra_info) (C.flags msg) then
+                   pending_msg := Some msg
+@@ -165,14 +169,14 @@
+                   messages := msg :: !messages
+       ) else (
+         match C.read slot with
+-        | Error e -> Log.warn (fun f -> f "[%s] Bad msg: %s" C.name e)
++        | Error e -> Log.debug (fun f -> f "[%s] Bad msg: %s" C.name e)
+         | Ok msg -> messages := msg :: !messages
+       )
+     );
+     if with_extras then (
+       match !pending_msg with
+       | Some base_msg ->
+-          Log.warn (fun f -> f "[%s] Orphan message recovered" C.name);
++          Log.debug (fun f -> f "[%s] Orphan message recovered" C.name);
+           messages := C.set_extras base_msg (List.rev !pending_extras) :: !messages
+       | None -> ());
+     List.rev !messages
+@@ -190,7 +194,7 @@
+               make_packet msg frags :: group_into_packets remaining
+           | Error frags ->
+               (* Nothing left to resynchronise on: report what we hold and stop. *)
+-              Log.warn (fun f -> f "[%s] Truncated fragment chain, dropping %d messages"
++              Log.debug (fun f -> f "[%s] Truncated fragment chain, dropping %d messages"
+                 C.name (1 + List.length frags));
+               [ Error (List.map fragment_of_msg (msg :: frags)) ]
+         end else
+@@ -212,7 +216,7 @@
+     match declared_size, List.partition_map (function Ok x -> Left x | Error e -> Right e) rest_sizes with
+     | Ok _, (_, (_ :: _ as es))
+     | Error _, (_, es) ->
+-      Log.warn (fun f -> f "[%s] Dropping packet: %d/%d messages carry an error status"
++      Log.debug (fun f -> f "[%s] Dropping packet: %d/%d messages carry an error status"
+         C.name
+         (List.length es + if Result.is_error declared_size then 1 else 0)
+         (List.length rest_sizes + 1));
+@@ -228,7 +232,7 @@
+       (* The TX subtraction goes negative if the peer announces sizes that do
+          not add up. *)
+       if total_size < 0 || first_fragment_size < 0 then begin
+-        Log.warn (fun f -> f "[%s] Dropping packet with inconsistent sizes (total=%d first=%d)"
++        Log.debug (fun f -> f "[%s] Dropping packet with inconsistent sizes (total=%d first=%d)"
+           C.name total_size first_fragment_size);
+         Error (List.map fragment_of_msg (first_msg :: continuation_msgs))
+       end else
+diff -ruN a/lib/netif.ml b/lib/netif.ml
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -123,6 +123,10 @@
+      pages and touching them after that is a use after free. *)
+   mutable closed: bool;
+   ending : ending;
++  (* Patched for qubes-mirage-net: what the peer did wrong on this device so
++     far, and how often the listener's callback failed (see [count_fault]). *)
++  mutable faults: int;
++  mutable failed: int;
+ 
+   (* The two halves of feature-gso-tcpv4, which the protocol keeps separate.
+      [peer_accepts_gso_v4] is what the other end advertised, so it gates what we
+@@ -155,6 +159,19 @@
+ 
+ let check_open t = if t.closed then raise Netback_shutdown
+ 
++(* Patched for qubes-mirage-net: what a peer can make happen with every
++   frame is said for the first, the tenth, the hundredth time and so on. A
++   line for each filled dom0's log of our console, and writing them took
++   more time than the frames. *)
++let rec power_of_ten n = n = 1 || (n mod 10 = 0 && power_of_ten (n / 10))
++
++let count_fault t why =
++  t.faults <- t.faults + 1;
++  if power_of_ten t.faults then
++    Log.warn (fun f -> f "[%s] dom:%d/vif:%d: %d fault(s) of its other end, the last: %s"
++      (match t.ending with Front _ -> "Frontend" | Back _ -> "Backend")
++      t.peer_domid t.vif_id t.faults (why ()))
++
+ (* Patched for qubes-mirage-net: a writer waiting for receive requests
+    (backend_get_n_grefs) is woken, to find the device closed. *)
+ let mark_closed t =
+@@ -462,9 +479,8 @@
+               let resp_size =
+                 if status.(i) = 0 then Ok to_copy
+                 else begin
+-                  Log.err (fun f ->
+-                      f "[Backend-TX] grant copy failed for id %d: status %d"
+-                        req.RX.Request.id status.(i));
++                  count_fault t (fun () ->
++                      Printf.sprintf "a page of its own for a frame cannot be written (status %d)" status.(i));
+                   Error netif_rsp_error
+                 end
+               in
+@@ -588,9 +604,8 @@
+         respond_tx nf { TX.Response.id = 0; status = TX.Response.NULL }
+       done;
+       tx_answered_null := !tx_answered_null + n;
+-      Log.warn (fun f -> f "[Backend-RX] dom%d: %d request(s) taken and not answered, \
+-                            answered NULL (%d so far, all peers)"
+-                   nf.t.peer_domid n !tx_answered_null)
++      count_fault nf.t (fun () ->
++          Printf.sprintf "%d request(s) of no use, answered NULL (%d so far, all peers)" n !tx_answered_null)
+     | Back b when b.tx_owed < 0 ->
+       Log.err (fun f -> f "[Backend-RX] dom%d: %d more responses than requests"
+                   nf.t.peer_domid (- b.tx_owed));
+@@ -845,7 +860,7 @@
+       rx_id = 0;
+       free_pages = Io_page.to_pages (Io_page.get 256);
+       evtchn; stats = Mirage_net.Stats.create (); closed = false;
+-      ending;
++      ending; faults = 0; failed = 0;
+       peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
+       accepts_gso_v4 = Features.supported.gso_tcpv4;
+     }
+@@ -885,7 +900,7 @@
+       rx_id = 0;
+       free_pages = [];
+       evtchn = channel; stats = Mirage_net.Stats.create (); closed = false;
+-      ending;
++      ending; faults = 0; failed = 0;
+       peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
+       accepts_gso_v4;
+     }
+@@ -1142,7 +1157,7 @@
+           with
+           | Ok () -> Ok len
+           | Error (`Msg m) ->
+-            Log.err (fun f -> f "[Backend-TX] grant copy failed for id %d: %s" req.RX.Request.id m);
++            count_fault nf.t (fun () -> "a page of its own for a frame cannot be written: " ^ m);
+             Error netif_rsp_error
+         in
+         let slot = Ring.Rpc.Back.(slot rx_ring (next_res_id rx_ring)) in
+@@ -1217,8 +1232,7 @@
+     match Unified_RX_Ops.read_packets nf with
+     | exception Netback_shutdown -> Lwt.fail Netback_shutdown
+     | exception ex ->
+-      Log.err (fun f -> f "[%s-RX] Failed to read the ring: %s"
+-        (direction nf) (Printexc.to_string ex));
++      count_fault nf.t (fun () -> "its ring cannot be read: " ^ Printexc.to_string ex);
+       Lwt.return_unit
+     | packets ->
+     (* Patched for qubes-mirage-net: the packets of the batch after the one
+@@ -1232,8 +1246,7 @@
+       check_open nf.t;
+       match packet with
+       | Error frags ->
+-        Log.warn (fun f -> f "[%s-RX] Dropping unassembled packet (%d fragments)"
+-          (direction nf) (List.length frags));
++        count_fault nf.t (fun () -> Printf.sprintf "a malformed packet of %d piece(s), dropped" (List.length frags));
+         Unified_RX_Ops.discard_fragments nf frags
+       | Ok packet when not (accept ()) ->
+         (* Patched for qubes-mirage-net: see listen_gso in netif.mli. *)
+@@ -1289,8 +1302,7 @@
+           match !unreadable with
+           | Some ex ->
+             tx_packets_unreadable := !tx_packets_unreadable + 1;
+-            Log.warn (fun f -> f "[%s-RX] Dropping a packet: a fragment could not be read: %s"
+-              (direction nf) (Printexc.to_string ex));
++            count_fault nf.t (fun () -> "a packet with a piece that cannot be read, dropped: " ^ Printexc.to_string ex);
+             Lwt.return_unit
+           | None ->
+           Stats.rx nf.t.stats (Int64.of_int packet.Assemble.total_size);
+@@ -1305,8 +1317,10 @@
+             (if nf.t.closed then Lwt.return_unit else answer_unreached ()) >>= fun () ->
+             Lwt.fail ex
+           | ex ->
+-          Log.err (fun f -> f "[%s-RX] Callback FAILED with exception: %s"
+-            (direction nf) (Printexc.to_string ex));
++          nf.t.failed <- nf.t.failed + 1;
++          if power_of_ten nf.t.failed then
++            Log.err (fun f -> f "[%s-RX] dom:%d/vif:%d: %d callback(s) FAILED with an exception, the last: %s"
++              (direction nf) nf.t.peer_domid nf.t.vif_id nf.t.failed (Printexc.to_string ex));
+           (* Patched: what the packet had not reached yet (an exception before
+              its first fragment, such as a failed allocation). *)
+           answer_unreached ())

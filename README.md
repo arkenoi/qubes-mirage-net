@@ -227,6 +227,9 @@ vif whose client closes and comes back is connected again, no wait
 outlives the vif, and our close does not wait for a client that stays
 connected), `patches/mirage-net-xen-2.1.9-accept.patch` (a client's frame is
 copied only if there is memory for it, else answered `ERROR`),
+`patches/mirage-net-xen-2.1.9-log-limit.patch` (what a client can cause
+with every frame is logged the first, the tenth, the hundredth time and so
+on, not each time),
 `patches/mirage-xen-9.0.1-sleepers.patch` (new sleeps armed on every
 main-loop iteration), `patches/mirage-xen-9.0.1-copy-batch.patch`
 (`Xen.Import.copy_batch`: up to 32 grant copies in one GNTTABOP_copy
@@ -1497,7 +1500,11 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   short, 100 frames in 250 slots: no copy, each request answered `ERROR`
   with its id, each extra slot `NULL`, and the next frame there is memory
   for delivered (without `patches/mirage-net-xen-2.1.9-accept.patch` there
-  is nobody to ask). Then a client that is a mirage firewall: `test-netback/data/fwnet-tx.cap` holds the
+  is nobody to ask). 200 malformed requests or packets of four kinds, 200
+  that cannot be read, 200 small and 200 large frames for pages that cannot
+  be written, and 200 callbacks that fail: at most five log lines for each
+  kind (without `patches/mirage-net-xen-2.1.9-log-limit.patch` 200 to 600).
+  Then a client that is a mirage firewall: `test-netback/data/fwnet-tx.cap` holds the
   transmit slots, and the bytes they name, that qubes-mirage-firewall's
   netfront wrote (its unit test `upload_replay.exe -noblank -out FILE
   data/core-tor-tx.cap`): for a Linux client's upload in frames of up to
@@ -1508,7 +1515,7 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   for which the firewall cuts them. Each is put in the ring as it stood
   there: every frame handed on once, whole, with its descriptor's size or
   none; every slot answered in place, a NULL for each descriptor; no fault
-  counted; a grant copy a request, a hypercall a frame. 40 checks, the
+  counted; a grant copy a request, a hypercall a frame. 48 checks, the
   last 10 these: with the descriptor's size lost or its bytes swapped, its
   NULL late or missing, the descriptor taken for a request or the last
   request lost, 8 or 9 of the 10 fail; with a piece copied to the wrong
