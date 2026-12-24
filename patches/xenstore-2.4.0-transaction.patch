@@ -1,0 +1,39 @@
+xenstore 2.4.0's client: a transaction whose body fails is ended.
+
+For qubes-mirage-net (EXPERIMENTAL), applied by scripts/prepare-build.sh.
+When the body given to [transaction] raised or was cancelled, the client went
+away without a word to xenstored, which keeps the transaction open for the
+life of the domain and refuses a guest that has ten of them the next one.
+Now it is ended without its changes, and the body's exception goes on to the
+caller; an error of that last request is ignored. mirage-net-xen's own
+transactions here return their errors and raise them later, so only
+ocaml-vchan's were open to this. qubes-mirage-tor and qubes-mirage-firewall
+have the same change.
+
+Test: scripts/test-xenstore.sh.
+
+diff -ruN a/client_lwt/xs_client_lwt.ml b/client_lwt/xs_client_lwt.ml
+--- a/client_lwt/xs_client_lwt.ml
++++ b/client_lwt/xs_client_lwt.ml
+@@ -457,7 +457,20 @@
+         Request.Transaction_start Unmarshal.int32
+       >>= fun tid ->
+       let h = Xs_handle.transaction client tid in
+-      f h >>= fun result ->
++      (* Patched for qubes-mirage-net: a body that raised ended here without
++         a word to xenstored. It kept the transaction open, and refuses a
++         guest that has ten of them every further one. *)
++      Lwt.catch
++        (fun () -> f h)
++        (fun ex ->
++          Lwt.catch
++            (fun () ->
++              rpc "transaction_end" h (Request.Transaction_end false)
++                Unmarshal.string
++              >>= fun _ -> return ())
++            (fun _ -> return ())
++          >>= fun () -> Lwt.fail ex)
++      >>= fun result ->
+       Lwt.catch
+         (fun () ->
+           rpc "transaction_end" h (Request.Transaction_end true)

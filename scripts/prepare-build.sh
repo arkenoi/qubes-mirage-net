@@ -45,8 +45,10 @@ case $dir in
     p shared-memory-ring $P/shared-memory-ring-3.2.1-indices.patch \
       $P/shared-memory-ring-3.2.1-take-requests.patch \
       $P/shared-memory-ring-3.2.1-attach.patch
-    # The XenStore client forgets a watch event once it is delivered.
-    p ocaml-xenstore $P/xenstore-2.4.0-watch-events.patch
+    # The XenStore client forgets a watch event once it is delivered, and
+    # ends a transaction whose body fails.
+    p ocaml-xenstore $P/xenstore-2.4.0-watch-events.patch \
+      $P/xenstore-2.4.0-transaction.patch
     # An end of a vchan that has been closed is not touched again.
     p ocaml-vchan $P/vchan-6.0.2-closed-end.patch
     # charrua-client 2.1.1 named the OFFER's siaddr as the server of its

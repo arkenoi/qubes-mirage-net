@@ -65,7 +65,38 @@ let watch_events () =
   check "the wait still ends" (Lwt.state closed = Lwt.Return ()) "the state is Closed";
   check "and takes its watch back" (!Xs_store.watches = []) "%d watches" (List.length !Xs_store.watches)
 
+(* ---- The client: transactions ---- *)
+
+(* xenstored keeps a transaction open until it is told of its end, and refuses a
+   domain that has ten of them the next: one whose body fails is ended. *)
+let transactions () =
+  let path = "/local/domain/7/data/note" in
+  let c = Lwt_main.run (Xs.make ()) in
+  let run ?(cancel = false) body =
+    Xs_store.write path "0";
+    let t = Lwt.catch (fun () -> Xs.transaction c (fun h -> Xs.write h path "1" >>= fun () -> body h)) Lwt.fail in
+    settle ();
+    if cancel then Lwt.cancel t;
+    settle ();
+    let left = List.length !Xs_store.open_transactions in
+    Xs_store.open_transactions := [];
+    let how = match Lwt.state t with Lwt.Return s -> s | Lwt.Fail ex -> Printexc.to_string ex | Lwt.Sleep -> "goes on" in
+    (how, Option.get (Xs_store.read_opt path), left)
+  in
+  let is name (how, v, left) expected =
+    check name ((how, v, left) = expected) "%s; the key is %s; %d transactions open" how v left in
+  let exit = Printexc.to_string Exit in
+  is "a transaction" (run (fun h -> Xs.read h path)) ("1", "1", 0);
+  is "one whose body fails" (run (fun h -> Xs.read h path >>= fun _ -> Lwt.fail Exit)) (exit, "0", 0);
+  is "one whose body raises" (run (fun _ -> raise Exit)) (exit, "0", 0);
+  is "one that is given up" (run ~cancel:true (fun _ -> fst (Lwt.task ()))) (Printexc.to_string Lwt.Canceled, "0", 0);
+  Xs_store.refuse := (function Xs_protocol.Request.Transaction_end _ -> Some "EIO" | _ -> None);
+  let how, v, _ = run (fun _ -> Lwt.fail Exit) in
+  Xs_store.refuse := (fun _ -> None);
+  check "one whose body fails, and xenstored refuses its end" (how = exit && v = "0") "%s; the key is %s" how v
+
 let () =
   watch_events ();
+  transactions ();
   Printf.printf "%d passed, %d failed\n" !passed !failed;
   exit (if !failed = 0 then 0 else 1)

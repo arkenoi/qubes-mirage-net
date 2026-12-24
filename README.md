@@ -239,7 +239,9 @@ without re-arming req_event),
 `patches/shared-memory-ring-3.2.1-attach.patch` (a ring that a back end has
 served before is taken over where that one stopped),
 `patches/xenstore-2.4.0-watch-events.patch` (a delivered watch event is
-forgotten; a client can cause as many as it likes) and
+forgotten; a client can cause as many as it likes),
+`patches/xenstore-2.4.0-transaction.patch` (a transaction whose body fails is
+ended: xenstored keeps an open one, and allows a guest ten) and
 `patches/vchan-6.0.2-closed-end.patch` (an end of a vchan that has been
 closed is not touched again);
 `test-virtio/Makefile.user` applies
@@ -1409,6 +1411,10 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   which netback watches, and 20000 late events of a watch that has ended,
   leave nothing behind (unpatched, 232 bytes each); requests are answered
   after them, and the wait ends when the state says so.
+  A transaction whose body fails, raises or is given up is ended without
+  its changes, and the body's exception reaches the caller, also when
+  XenStore refuses that last request (without the patch xenstored keeps
+  the transaction open).
 - **qrexec** (`test-qrexec.sh`): `unikernel/qrexec_agent.ml`, with the
   vendored mirage-qubes' messages and vchan as patched, built natively over
   vchans in memory (`test-qrexec/`), the test playing dom0's daemon and the
@@ -2358,7 +2364,8 @@ changes that break them.
   shared-memory-ring 3.2.1 and charrua-client 2.1.1, all ISC, under the
   notices of the files they change. The charrua one does what upstream
   charrua 3.2.1 does (PR #157), and adds the client identifier.
-- `patches/xenstore-2.4.0-watch-events.patch`: a change to
+- `patches/xenstore-2.4.0-watch-events.patch`,
+  `patches/xenstore-2.4.0-transaction.patch`: changes to
   ocaml-xenstore 2.4.0, LGPL-2.1 with a linking exception.
 - `patches/vchan-6.0.2-closed-end.patch`: a change to ocaml-vchan 6.0.2,
   ISC, under the notice of the file it changes.
