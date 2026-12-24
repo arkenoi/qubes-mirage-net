@@ -229,7 +229,11 @@ forgotten; a client can cause as many as it likes);
 `patches/mirage-solo5-0.10.0-sleepers.patch`, the main-loop fix, to the
 test image. Each patch's header says why. The lists are in
 `scripts/prepare-build.sh`, which both `Makefile.user`s call and which
-applies each library's patches with no fuzz (`scripts/patch-duniverse.sh`);
+applies each library's patches with no fuzz (`scripts/patch-duniverse.sh`)
+and, on every build, checks the hashes of the patches and of the files they
+changed, kept in the library's `.core-net-u-patches`: a library or a patch
+changed since stops the build with a message
+(`scripts/test-patch-duniverse.sh` tests it);
 `scripts/build.sh unikernel` (or `test-virtio`) prepares the tree and runs
 dune, without make.
 
