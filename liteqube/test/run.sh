@@ -9,7 +9,7 @@ S=${LQ_SCRIPT:-$T/../lq-mirage-net.sh}   # LQ_SCRIPT: another version, for negat
 W=${WORKDIR:-$(mktemp -d)}
 mkdir -p "$W/bin"
 for c in qvm-check qvm-ls qvm-create qvm-prefs qvm-start qvm-shutdown qvm-pci qvm-run qvm-features qubes-prefs \
-         lspci sudo xl sleep systemctl qubes-policy-lint qvm-kill qvm-remove qvm-tags qvm-copy-to-vm setsid notify-send; do
+         lspci sudo xl sleep systemctl qubes-policy-lint qvm-kill qvm-remove qvm-tags qvm-copy-to-vm setsid notify-send timeout; do
     ln -sf "$T/fake" "$W/bin/$c"
 done
 export PATH="$W/bin:$PATH"
@@ -415,6 +415,16 @@ head -c 100 /dev/urandom >> "$K/modules.img"
 bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
 ok '[ $r != 0 ] && grep -q "modules.img: checksum does not match" "$SIM/out" && empty' \
    "install: a damaged copy is refused, copies removed"
+# the build qube sends nothing, and qrexec-client holds the pipe
+gone() { local i; for i in {1..10}; do kill -0 "$1" 2>/dev/null || return 0; /usr/bin/sleep 0.1; done; return 1; }
+touch "$SIM/copy_hangs"; t=$SECONDS
+setsid -w bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 1 ] && [ $((SECONDS - t)) -lt 15 ] && grep -q "vmlinuz: could not copy it from buildqube" "$SIM/out" && empty && gone "$(cat "$SIM/client")"' \
+   "install: a build qube that sends nothing: given up after ten minutes, nothing of the copy left running"
+rm -f "$SIM/copy_hangs" "$SIM/client"; touch "$SIM/interrupt_in_copy"; t=$SECONDS
+setsid -w bash "$S" install buildqube "$K" > "$SIM/out" 2>&1; r=$?
+ok '[ $r != 0 ] && [ $((SECONDS - t)) -lt 15 ] && empty && gone "$(cat "$SIM/client")"' \
+   "install: Ctrl-C while the build qube sends nothing: ended at once, and the copy too"
 unset TMPDIR
 
 # try: a trial that rolls back by itself unless kept; keep, extend, test, report

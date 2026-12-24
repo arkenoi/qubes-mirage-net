@@ -694,11 +694,19 @@ cmd_install() {
     local tmp f want got; tmp=$(mktemp -d)
     # /tmp is dom0 memory: the copies go however install ends, and a qube
     # cannot send more than MAXFILE bytes a file.
-    trap "rm -rf '${tmp}'" EXIT
+    COPY=""
+    trap "[ -z \"\${COPY}\" ] || kill \"\${COPY}\" 2>/dev/null || true; rm -rf '${tmp}'" EXIT
     for f in vmlinuz initramfs modules.img SHA256SUMS; do
-        # (the build qube may be started for it; --foreground: Ctrl-C ends it)
-        timeout --foreground 600 qvm-run --pass-io --no-gui "${src_vm}" "cat '${src_dir}/${f}'" < /dev/null | head -c "${MAXFILE}" > "${tmp}/${f}" \
-            || die "${f}: could not copy it from ${src_vm} (missing, over ${MAXFILE} bytes, or not done in 10 minutes?)"
+        # (the build qube may be started for it) timeout ends its whole
+        # process group: qvm-run alone would leave its qrexec-client, which
+        # holds the pipe open for as long as the build qube sends nothing.
+        # A Ctrl-C does not reach that group, so it is run in the background
+        # and waited for: install ends at once, and its EXIT trap the copy.
+        timeout 600 bash -o pipefail -c 'qvm-run --pass-io --no-gui "$1" "$2" | head -c "$3"' - \
+            "${src_vm}" "cat '${src_dir}/${f}'" "${MAXFILE}" < /dev/null > "${tmp}/${f}" 9<&- &
+        COPY=$!
+        wait "${COPY}" || die "${f}: could not copy it from ${src_vm} (missing, over ${MAXFILE} bytes, or not done in 10 minutes?)"
+        COPY=""
     done
     # Each file against its line, computed here: no "sha256sum -c" on a list
     # the qube wrote, and nothing it wrote goes to the terminal.
