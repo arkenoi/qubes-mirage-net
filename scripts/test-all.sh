@@ -4,9 +4,10 @@
 # suite in each RX layout, the router suite (also under a hostile lease,
 # and with the uplink played too, for GRO and for clients' aggregated
 # frames), the patched ring and netback built natively against a client the
-# test plays, the NAT table's shim built natively, the connection notifier
-# and the memory policy against a fake clock, the boot shim, and the dom0
-# script against fake Qubes tools. Builds first.
+# test plays, the client side's use of XenStore against one in memory, the
+# NAT table's shim built natively, the connection notifier and the memory
+# policy against a fake clock, the boot shim, and the dom0 script against
+# fake Qubes tools. Builds first.
 # Prints one PASS/FAIL line per suite; exit 1 if any failed.
 set -uo pipefail
 Q="$(dirname "$(realpath "$0")")"
@@ -36,6 +37,7 @@ suite router-gro "$Q/test-peer.sh" router-gro
 suite router-gso "$Q/test-peer.sh" router-gso
 suite ring "$Q/test-ring.sh"
 suite xenstore "$Q/test-xenstore.sh"
+suite clients "$Q/test-clients.sh"
 suite netback "$Q/test-netback.sh"
 suite gro "$Q/test-gro.sh"
 suite copy-batch "$Q/test-copy-batch.sh"
