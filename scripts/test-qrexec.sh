@@ -13,8 +13,8 @@ D="$Q/../unikernel/duniverse"
 U=${UNIKERNEL_DIR:-$Q/../unikernel}
 V=${VCHAN_DIR:-$D/ocaml-vchan}
 B="$W/qrexec-build"
-rm -rf "${B:?}"
 mkdir -p "$B"
+rm -f "$B/test_qrexec"
 # each library is one module here: both have an s.ml
 library() {  # LIB_DIR module...
   local d=$1 m; shift

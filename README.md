@@ -86,7 +86,7 @@ every packet. Not reported upstream.
 Under QEMU the OCaml heap stays near 2 MB; the NIC's rings and buffers
 (about 2.5 MB) are allocated outside it. The rest is bounded by: the NAT
 table (`netcore/nat_table.ml`; `--nat-table-size`, default 8192: 6144 TCP,
-2048 UDP and 128 ICMP entries, two per connection, 1.2 MB when full); the
+2048 UDP and 128 ICMP entries, two per connection, 1.4 MB when full); the
 fragments that wait for the rest of their packet
 (`netcore/fragment_cache.ml`: 64 packets and 256 KB per link, 1 MB in all,
 counted with what it takes to keep each of them, for 10 seconds; and none
@@ -360,10 +360,11 @@ How it differs from `switch`:
   `test` prints one line per check:
   - liteqube.NetStatus: link and address. A WARN for each counter that
     should stay 0 and is not (`bad_checksum`, `client_tx_null`,
-    `tx_hold_timeouts` and the like), and for less than 10% memory free.
-  - The unikernel's console since its last boot: any `[ERROR]` line or
-    solo5 abort or trap fails; warnings are counted, the most frequent
-    shown.
+    `tx_hold_timeouts`, `tx_stalls` and the like), and for less than 10%
+    memory free.
+  - The unikernel's console since its last boot: any `[ERROR]` line (a NIC
+    that stood still writes one, see `igc/watchdog.ml` below) or solo5
+    abort or trap fails; warnings are counted, the most frequent shown.
   - IOMMU (DMA) faults that `xl dmesg` reports for the NIC since the trial
     started: fault lines not among those saved when it started, so old
     ones that Xen's console ring has dropped since do not hide new ones.

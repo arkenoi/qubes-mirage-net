@@ -23,7 +23,7 @@ module Notify = Netcore.Notify
 
 let nat_table_size =
   let doc =
-    Arg.info ~doc:"NAT entries, shared by all clients (a connection takes two; about 300 bytes each)."
+    Arg.info ~doc:"NAT entries, shared by all clients (a connection takes two, and about 310 bytes)."
       [ "nat-table-size" ]
   in
   Mirage_runtime.register_arg Arg.(value & opt int 8_192 doc)
@@ -259,9 +259,8 @@ let start () =
   in
   let* config = Dao.read_netvm_config qubesDB in
   Dao.print_netvm_config config;
-  let bad_options e = "bad command line (qvm-prefs kernelopts): " ^ e in
   match notify_config () with
-  | Error e -> degraded ~agent_listener ~shutdown_rq (bad_options e)
+  | Error e -> degraded ~agent_listener ~shutdown_rq (Notify.bad_options e)
   | Ok notify_config -> (
   (match notify_config with
    | Some { Notify.tor = Some q; name; _ } ->
@@ -276,15 +275,15 @@ let start () =
   in
   let idle_ms = idle_poll_ms () in
   match if idle_ms < 1 || idle_ms > 1000 then Error "--idle-poll-ms: 1 to 1000" else static_addr () with
-  | Error e -> degraded ?notifier:(notifier ~link:false) ~agent_listener ~shutdown_rq (bad_options e)
+  | Error e -> degraded ?notifier:(notifier ~link:false) ~agent_listener ~shutdown_rq (Notify.bad_options e)
   | Ok static -> (
       let* uplink =
         Lwt.catch
           (fun () -> Lwt.map Result.ok (Uplink.connect ~idle_poll_ms:idle_ms ()))
-          (fun e -> Lwt.return (Error (Printexc.to_string e)))
+          (fun e -> Lwt.return (Error (Notify.no_uplink e)))
       in
       match uplink with
-      | Error e -> degraded ?notifier:(notifier ~link:false) ~agent_listener ~shutdown_rq ("no uplink: " ^ e)
+      | Error e -> degraded ?notifier:(notifier ~link:false) ~agent_listener ~shutdown_rq e
       | Ok uplink ->
           (* Before the receive loop starts, which samples the link: the
              first "link up" comes through the hook. *)

@@ -24,19 +24,19 @@ let calls ?(config = Notify.default_config) ?(up = false) f =
 
 (* Reasons the unikernel gives, and what dom0 is told *)
 let reasons =
-  let options = "bad command line (qvm-prefs kernelopts): " and uplink e = "no uplink: " ^ Printexc.to_string e in
+  let options = Notify.bad_options and uplink = Notify.no_uplink in
   [
     (uplink (Failure "igc: no supported Intel I225/I226 controller on the PCI bus"),
-     "no_uplink_Failure_igc_no_supported_Intel_I225_I2");
+     "no_uplink_igc_no_supported_Intel_I225_I226_contr");
     (uplink (Failure "igc: cannot map BAR0 at 0x80000000 (1048576 bytes): out of page directories"),
-     "no_uplink_Failure_igc_cannot_map_BAR0_at_0x80000");
+     "no_uplink_igc_cannot_map_BAR0_at_0x80000000_1048");
     (uplink (Failure "igc: PHY reset: MDI operation did not complete"),
-     "no_uplink_Failure_igc_PHY_reset_MDI_operation_di");
+     "no_uplink_igc_PHY_reset_MDI_operation_did_not_co");
     (uplink (Failure "igc: autonegotiation: MDI error (PHY reg 0x4)"),
-     "no_uplink_Failure_igc_autonegotiation_MDI_error_");
+     "no_uplink_igc_autonegotiation_MDI_error_PHY_reg_");
     (uplink Out_of_memory, "no_uplink_Out_of_memory");
-    (options ^ "--idle-poll-ms: 1 to 1000", "bad_command_line_qvm-prefs_kernelopts_--idle-pol");
-    (options ^ "--ipv4 \"192.168.1.50\": invalid prefix", "bad_command_line_qvm-prefs_kernelopts_--ipv4_192");
+    (options "--idle-poll-ms: 1 to 1000", "bad_kernelopts_--idle-poll-ms_1_to_1000");
+    (options "--ipv4 \"192.168.1.50\": invalid prefix", "bad_kernelopts_--ipv4_192.168.1.50_invalid_prefi");
     ("", "");
     ("caf\xc3\xa9 + \"$(reboot)\"\n", "caf_reboot_");
     (String.make 2000 'x', String.make 48 'x');

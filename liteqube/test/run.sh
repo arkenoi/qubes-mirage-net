@@ -544,14 +544,15 @@ printf '%s\n' "(XEN) [VT-D]DMAR:[DMA Read] Request device [0000:57:00.0] fault a
 # the line there before the trial (fault addr 1000, twice; the ring has dropped one since)
 printf '%s\n' "(XEN) [VT-D]DMAR:[DMA Read] Request device [0000:57:00.0] fault addr 1000" \
     "(XEN) [VT-D]DMAR:[DMA Read] Request device [0000:57:00.0] fault addr 1000" > "$SIM/lqstate/faults-at-start"
-rm -f "$SIM/status_n"; echo "${GOOD} rx_errors=0 bad_checksum=3 client_tx_null=0 async_errors=0 mem_free=5% notify=off" > "$SIM/status"
+rm -f "$SIM/status_n"; echo "${GOOD} rx_errors=0 bad_checksum=3 tx_stalls=2 tx_restarts=1 client_tx_null=0 async_errors=0 mem_free=5% notify=off" > "$SIM/status"
 LQ_MIRAGE_NET_PROBE=none bash "$S" test > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 1 ] && grep -q "^FAIL console: 1 error line(s) since core-net-u booted" "$SIM/out" && grep -q "Callback FAILED" "$SIM/out" &&
     ! grep -q "earlier boot" "$SIM/out"' \
    "test: an error line on the console since this boot: FAIL (an earlier boot's not counted)"
 ok 'grep -q "^FAIL iommu: 1 DMA fault line(s) for 0000:57:00.0 in xl dmesg since the trial started" "$SIM/out" && grep -q "fault addr 7f3e2000" "$SIM/out"' \
    "test: a new DMA fault for the NIC: FAIL (not another device's, nor iommu=debug's map line, nor one there at the start that the ring has since dropped)"
-ok 'grep -q "^WARN counter bad_checksum=3" "$SIM/out" && grep -q "^WARN counter mem_free=5%" "$SIM/out" && ! grep -q "counter client_tx_null" "$SIM/out"' \
+ok 'grep -q "^WARN counter bad_checksum=3" "$SIM/out" && grep -q "^WARN counter tx_stalls=2 " "$SIM/out" &&
+    grep -q "^WARN counter tx_restarts=1 " "$SIM/out" && grep -q "^WARN counter mem_free=5%" "$SIM/out" && ! grep -q "counter client_tx_null" "$SIM/out"' \
    "test: counters that should stay 0, and low memory: WARN; zero ones not shown"
 bash "$S" rollback > /dev/null 2>&1
 bash "$S" test > "$SIM/out" 2>&1; r=$?

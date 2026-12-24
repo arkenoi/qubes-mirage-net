@@ -1498,7 +1498,7 @@ test_status() {
         *) t_line FAIL "status: not understood: ${s:0:200}"; return ;;
     esac
     # counters that stay 0 when all is well
-    for k in rx_errors bad_checksum unparseable uplink_write_errors tx_hold_timeouts client_tx_null client_tx_unreadable async_errors; do
+    for k in rx_errors bad_checksum unparseable uplink_write_errors tx_hold_timeouts tx_stalls tx_restarts client_tx_null client_tx_unreadable async_errors; do
         v=$(sed -n "s/.* ${k}=\([0-9]*\).*/\1/p" <<< "${s}")
         [ -z "${v}" ] || [ "${v}" = 0 ] || t_line WARN "counter ${k}=${v} (README: NetStatus fields)"
     done

@@ -92,6 +92,10 @@ let error_service why =
   let service = "liteqube.Error+" in
   service ^ clean ~max:(63 - String.length service) why
 
+(* What can be the reason, with the words that tell one from another first. *)
+let bad_options why = "bad kernelopts: " ^ why
+let no_uplink e = "no uplink: " ^ (match e with Failure why -> why | e -> Printexc.to_string e)
+
 (* A network name as given (--net-name): it must be a valid argument as it
    is, so that it always names the same Tor state. fw-tor keeps that in a
    directory of this name. *)
