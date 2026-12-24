@@ -123,9 +123,9 @@ mapped is not freed (*Audit*, left open).
 The memory guard (`unikernel/memory_pressure.ml`, from
 qubes-mirage-firewall) measures free memory as the part of the guest's
 heap that malloc has not handed out. At or below 25% free it forces a full
-collection and returns freed memory to malloc; below 12% free after one,
-all traffic is dropped until a later collection frees more. The firewall's
-version, as first built here, forced one every 256 packets while at or
+collection, and a compaction if that is not enough, and returns freed memory
+to malloc; below 12% free after them, all traffic is dropped until later ones
+free more. The firewall's version, as first built here, forced one every 256 packets while at or
 below 25%, and on the hardware (see *First runs*) the heap sat at exactly
 25% for hours, so the collections never stopped, a cost in CPU and in
 frames missed (how much of the 68 to 72% of the vCPU then is not known;
@@ -138,18 +138,33 @@ and every collection freed nothing), once a second while critical; below 12%
 free, even before any collection, traffic is dropped at once and a
 collection forced at most every 100 ms (the 5 s limit let the third trial
 run out of memory, see *First runs*). A frame whose buffer cannot be
-allocated is dropped (`rx_oom_drops`), with a collection at most every
-100 ms, instead of ending the unikernel. `liteqube.NetStatus` shows their count, their total time and the last
-one's free memory before and after (`gc=[...]`); `ocaml=[...]`, OCaml's own
-collections since boot and the words allocated, in millions (minor,
+allocated is dropped (`rx_oom_drops`), and the guard looked at at most every
+100 ms, instead of ending the unikernel.
+
+OCaml 5 keeps the heap space a collection frees for its own reuse, and what
+it keeps is not free here: on the hardware its heap halved (2.9 to 1.6
+million words) while free memory stayed at 16%. Only `Gc.compact` gives it
+back. Without one, a heap that had once grown until less than 12% was left
+had every packet dropped from then on, though it was all but empty again,
+until the qube was restarted. So where a collection leaves 25% or less free,
+a compaction follows, at most once a second. After a forced collection of
+either kind OCaml's own collector rests until the program has allocated
+several times the heap, and in qubes-mirage-tor memory ran out meanwhile;
+`unikernel/forced_gc.ml` uses that rest up at once, by allocations that are
+only made to be counted. With ocaml-solo5's allocator over the heap of a 48
+MB guest, filled with small blocks down to about 13% free and let go: before,
+at most 9% of the packets passed from then on; now all of them do 0.1 s
+later, with over 80% free. With 24 MB of small blocks in use a forced
+collection takes 15 ms on a developer's machine and a compaction 22 ms.
+Neither has run on Xen yet as it is now.
+
+`liteqube.NetStatus` shows their count, how many with a compaction, their
+total time and the last one's free memory before and after (`gc=[...]`);
+`ocaml=[...]`, OCaml's own collections since boot and the words allocated, in millions (minor,
 promoted, major; and the heap's size); `arena_mb` and `free_mb` inside it, malloc's arena (OCaml's heap, its
 minor heap and every Cstruct buffer) and what is free in it;
 `nat=NAT{tcp:N/MAX udp:N/MAX icmp:N/MAX}`, the NAT table's entries in
-use. OCaml 5 keeps the heap space a collection frees for its own reuse:
-on the hardware OCaml's heap halved (2.9 to 1.6 million words) while free
-memory stayed at 16%, so the guest stays at its peak use; only
-`Gc.compact` gives it back, which this runtime does not survive (see
-qubes-mirage-tor). `--gc-space-overhead=N` (default 80 here, OCaml's own
+use. `--gc-space-overhead=N` (default 80 here, OCaml's own
 120) trades collector work for a lower peak. `--alloc-profile=RATE` (1e-5 is light)
 samples OCaml's allocations (`Gc.Memprof`, `netcore/alloc_prof.ml`) and
 adds `alloc=[samples=N words~W sites=[...] owners=[...]]`: the top
@@ -1416,7 +1431,7 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   debounce and rate limit, 11 of the first 13 failed; the 4 added with the
   fixes below fail against the notifier before them (91a8df6).
 - **memory** (`test-memory.sh`, a native build): `unikernel/memory_policy.ml`
-  against a fake clock and a fake heap, 26 checks: nothing forced above 25%
+  against a fake clock and a fake heap, 33 checks: nothing forced above 25%
   free; at 25%, one collection, then none for 5 s (100000 packets), the
   next at 5 s, one per 5 s over 6 minutes stuck there; below 12% after
   one, critical (traffic dropped); while critical between 12% and 25%,
@@ -1429,7 +1444,13 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   The backoff: stuck at 25% with nothing freed, waits of 10, 20, 40, then
   60 s over 6 minutes; a collection that frees 2 points, the next 5 s
   later; memory above 25% for a moment, back to 5 s. Without the backoff,
-  7 fail; without its cap, 5; without either reset, 1 or 2 (26 checks).
+  7 fail; without its cap, 5; without either reset, 1 or 2 (of the first
+  26 checks). The compaction: only where a collection leaves 25% or less,
+  one a second at most, as rare as the collections where it frees nothing,
+  and the time counts from its end; without it, 8 fail. And
+  `unikernel/forced_gc.ml` against OCaml's own collector, 3 checks: at least
+  3 more cycles while ten times the heap is allocated, 1 or 2 after a bare
+  `Gc.full_major` or `Gc.compact` (2 fail).
 - **router-hostile** (`test-peer.sh router-hostile`): a second client
   (10.137.0.51, logging whatever reaches it) and a lease whose gateway and
   resolver are that client's address. Neither the first client's packet to

@@ -1,17 +1,45 @@
 (* unikernel/memory_policy.ml against a fake clock, free fraction and
-   collector (scripts/test-memory.sh) *)
+   collector, and unikernel/forced_gc.ml against the real one
+   (scripts/test-memory.sh) *)
 let passes = ref 0
 let fails = ref 0
 let ok c name = if c then (incr passes; Printf.printf "PASS %s\n" name) else (incr fails; Printf.printf "FAIL %s\n" name)
 let clock = ref 0L
 let free = ref 0.5
 let after = ref 0.5
+let compacted = ref None (* free after a compaction, if that is more *)
 let collections = ref 0
-let gc_takes = ref 30_000_000L
+let compactions = ref 0
+let gc_takes = ref 0L
 let now () = !clock
 let collect () = incr collections; clock := Int64.add !clock !gc_takes; free := !after; !after
-let step t = Memory_policy.status t ~now ~free:(fun () -> !free) ~collect
+let compact () = incr compactions; clock := Int64.add !clock !gc_takes; Option.iter (( := ) free) !compacted; !free
+let step t = Memory_policy.status t ~now ~free:(fun () -> !free) ~collect ~compact
 let at_s s = clock := Int64.mul (Int64.of_float (s *. 1000.)) 1_000_000L
+
+(* The real collector, which has to go on by itself after a forced one: the
+   heap was large, most of it is let go, and then the program replaces the
+   blocks it holds, one after the other. *)
+let real_collector () =
+  let held = 20_000 in
+  let cycles () = (Gc.quick_stat ()).Gc.major_collections in
+  let cycles_after gc =
+    let blocks = Array.init (10 * held) (fun _ -> Bytes.create 100) in
+    let blocks = Sys.opaque_identity (Array.sub blocks 0 held) in
+    gc ();
+    let before = cycles () in
+    for i = 1 to 10 * held do blocks.(i mod held) <- Bytes.create 100 done;
+    ignore (Sys.opaque_identity blocks);
+    cycles () - before
+  in
+  let settings = Gc.get () in
+  List.iter
+    (fun (name, gc) ->
+      let bare = cycles_after gc and forced = cycles_after (fun () -> Forced_gc.run gc) in
+      ok (forced >= 3)
+        (Printf.sprintf "after %s OCaml's collector goes on: %d cycles for ten times the heap (%d after a bare one)" name forced bare))
+    [ ("a full collection", Gc.full_major); ("a compaction", Gc.compact) ];
+  ok (Gc.get () = settings) "the collector's settings are as before"
 
 let () =
   let t = Memory_policy.create () in
@@ -23,7 +51,6 @@ let () =
   ok (!collections = 1 && s = `Ok) "at 25%: one collection, ok (above 12% after it)";
   for _ = 1 to 100_000 do ignore (step t) done;
   ok (!collections = 1) "stuck at 25%, 100000 packets within the same 5 s: no other collection (was one per 256)";
-  ok (t.forced = 1 && t.forced_ns = 30_000_000L && t.before = 0.25 && t.after = 0.25) "counted: one, 30 ms, 25% -> 25%";
   at_s 4.9; ignore (step t);
   ok (!collections = 1) "4.9 s after it: none yet";
   at_s 5.0; ignore (step t);
@@ -73,5 +100,36 @@ let () =
   at_s 2.15; free := 0.08;
   ok (step t = `Memory_critical && !collections = 3)
     "8% 50 ms after a collection that left 30%: critical at once, though the next collection is not due";
+  (* what they take counts, and the next one waits from their end *)
+  let t = Memory_policy.create () in
+  collections := 0; compactions := 0; gc_takes := 80_000_000L; at_s 0.; free := 0.10; after := 0.11;
+  ignore (step t);
+  ok (!collections = 1 && !compactions = 1 && t.forced = 1 && t.forced_ns = 160_000_000L && t.before = 0.10 && t.after = 0.11)
+    "counted: one collection with a compaction, 160 ms, 10% -> 11%";
+  at_s 0.25; ignore (step t);
+  ok (!collections = 1) "90 ms after their end: no other yet";
+  at_s 0.26; ignore (step t);
+  ok (!collections = 2 && !compactions = 1) "100 ms after it: a collection, no second compaction within a second";
+  gc_takes := 0L;
+  (* OCaml's heap filled the memory once and is empty again: a collection
+     frees nothing that shows here, a compaction gives it back *)
+  let t = Memory_policy.create () in
+  collections := 0; compactions := 0; at_s 0.; free := 0.05; after := 0.05; compacted := Some 0.60;
+  ok (step t = `Ok && !collections = 1 && !compactions = 1) "a heap that is all but empty at 5% free: compacted, 60% free, ok";
+  for i = 1 to 100 do
+    at_s (float i *. 0.01); free := 0.05; ignore (step t)
+  done;
+  ok (!compactions = 2) "at 5% again every 10 ms for a second: one more compaction, at its end";
+  at_s 5.; free := 0.05; after := 0.30;
+  ok (step t = `Ok && !compactions = 2) "a collection that is enough by itself: no compaction";
+  at_s 10.; free := 0.13; after := 0.13;
+  ok (step t = `Ok && !compactions = 3 && !free = 0.60) "at 13%, where packets still pass, and the same after a collection: compacted";
+  (* the memory is really in use: the compactions get as rare as the collections *)
+  let t = Memory_policy.create () in
+  collections := 0; compactions := 0; compacted := None; free := 0.16; after := 0.16;
+  for i = 0 to 3600 do at_s (float i *. 0.1); ignore (step t) done;
+  ok (!compactions = 8 && !collections = 8 && t.state = `Ok)
+    "stuck at 16% for 6 min, all of it in use: compactions at 0, 10, 30, 70, 130, 190, 250 and 310 s only";
+  real_collector ();
   Printf.printf "SUMMARY %d passed, %d failed\n" !passes !fails;
   exit (if !fails > 0 then 1 else 0)

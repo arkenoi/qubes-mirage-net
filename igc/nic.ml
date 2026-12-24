@@ -343,7 +343,8 @@ type t = {
   mutable rx_inflight : int; (* frames handed to the listener, not finished *)
   mutable rx_busy_drops : int; (* frames dropped at the [max_rx_inflight] cap *)
   mutable rx_oom_drops : int; (* frames dropped when their buffer could not be allocated *)
-  mutable rx_oom_gc : int64; (* when the last of those forced a collection *)
+  mutable rx_oom_gc : int64; (* when [free_memory] was last called for one *)
+  mutable free_memory : unit -> unit; (* see [on_out_of_memory] *)
   mutable tx_waiters : int; (* writers waiting for a free TX descriptor *)
   mutable tx_holds : int; (* waits in [wait_room] *)
   mutable tx_hold_timeouts : int; (* of them, ended by the time limit, not by room *)
@@ -379,6 +380,10 @@ let link t = t.link
 (* [f] runs on every link change, with the new state, from the receive loop:
    it must return at once. *)
 let on_link_change t f = t.link_hooks <- t.link_hooks @ [ f ]
+
+(* [f] runs instead of Gc.full_major, at most every 100 ms, while there is no
+   memory for received frames. *)
+let on_out_of_memory t f = t.free_memory <- f
 let rx_errors t = t.rx_errors
 let rx_busy_drops t = t.rx_busy_drops
 let rx_oom_drops t = t.rx_oom_drops
@@ -827,8 +832,8 @@ let rx_poll t budget fn =
               t.rx_oom_drops <- t.rx_oom_drops + 1;
               let now = Mirage_mtime.elapsed_ns () in
               if t.rx_oom_drops = 1 || Int64.sub now t.rx_oom_gc >= 100_000_000L then begin
-                t.rx_oom_gc <- now;
-                Gc.full_major ();
+                t.free_memory ();
+                t.rx_oom_gc <- Mirage_mtime.elapsed_ns ();
                 Log.warn (fun m -> m "out of memory for a received frame: dropped (%d so far)" t.rx_oom_drops)
               end
           | frame ->
@@ -1131,7 +1136,7 @@ let connect ?(qemu_igb = false) ?rx_test ?(idle_poll_ms = default_idle_poll_ms) 
                 stats = Mirage_net.Stats.create (); active = true; link = None;
                 rx_test; rx_limit = (if rx_test = Some `Split then 1024 else buf_size);
                 rx_discard = false; rx_errors = 0; rx_multi = 0;
-                rx_inflight = 0; rx_busy_drops = 0; rx_oom_drops = 0; rx_oom_gc = 0L; tx_waiters = 0; tx_holds = 0; tx_hold_timeouts = 0; link_hooks = [];
+                rx_inflight = 0; rx_busy_drops = 0; rx_oom_drops = 0; rx_oom_gc = 0L; free_memory = Gc.full_major; tx_waiters = 0; tx_holds = 0; tx_hold_timeouts = 0; link_hooks = [];
                 idle_poll_us = idle_poll_ms * 1000; traffic = false; waker = None;
                 sleeps = 0; woken = 0; link_checks = 0; link_flaps = 0;
                 tx_eop = Array.make n_tx 0; tso_frames = 0; tso_segments = 0; tso_refused = 0;

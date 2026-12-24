@@ -5,17 +5,21 @@
    and < 60% free after GC as critical (drop packets). Here, as in
    qubes-mirage-tor where those thresholds dropped traffic in a healthy VM:
    at or below 25% free, run a full major GC (at most once every 5 s,
-   longer, up to 60 s, while they free nothing; 1 s while critical; below 12% free, critical at once and at most every
-   100 ms: see memory_policy.ml); if still below 12% free, report
-   critical, and client and uplink packets are dropped until memory
-   recovers. Under QEMU the OCaml
+   longer, up to 60 s, while they free nothing; 1 s while critical; below
+   12% free, critical at once and at most every 100 ms: see
+   memory_policy.ml), and, if that leaves less than 12% free, a compaction
+   (at most once a second); if still below 12% free, report critical, and
+   client and uplink packets are dropped until memory recovers. Under QEMU
+   the OCaml
    heap stays near 2 MB (scripts/test-virtio.sh); the NIC's rings and
    buffers (about 1.5 MB) are bigarrays outside it. The NAT table
    (--nat-table-size) and fragment caches (256 KB per link) bound the
    rest.
 
-   Never call Gc.compact here: on OCaml 5.3/solo5 it made the heap grow
-   with every byte forwarded (measured in qubes-mirage-tor). *)
+   Never call Gc.full_major or Gc.compact bare here: OCaml's own collector
+   rests after either, and the heap then grew with every byte forwarded
+   (measured in qubes-mirage-tor). Forced_gc.run says why, and pays that
+   back. *)
 
 let src = Logs.Src.create "memory_pressure" ~doc:"Memory pressure monitor"
 
@@ -25,21 +29,25 @@ let fraction_free () =
   let { Xen_os.Memory.free_words; heap_words; _ } = Xen_os.Memory.quick_stat () in
   float free_words /. float heap_words
 
-let init () = Gc.full_major ()
+let init () = Forced_gc.run Gc.full_major
 let policy = Memory_policy.create ()
 
-let collect () =
-  Gc.full_major ();
+let reclaim gc =
+  Forced_gc.run gc;
   Xen_os.Memory.trim ();
   fraction_free ()
 
+let collect () = reclaim Gc.full_major
+let compact () = reclaim Gc.compact
+
 let status () =
-  let was = policy.Memory_policy.state and n = policy.forced in
-  let s = Memory_policy.status policy ~now:Mirage_mtime.elapsed_ns ~free:fraction_free ~collect in
+  let was = policy.Memory_policy.state and n = policy.forced and c = policy.compactions in
+  let s = Memory_policy.status policy ~now:Mirage_mtime.elapsed_ns ~free:fraction_free ~collect ~compact in
   (* the first 16, then 1 in 256 *)
   if policy.forced <> n && (policy.forced <= 16 || policy.forced mod 256 = 0) then
     Log.info (fun f ->
-        f "full collection %d: %.0f%% free before, %.0f%% after, %Ld ms in all" policy.forced
+        f "full collection %d%s: %.0f%% free before, %.0f%% after, %Ld ms in all" policy.forced
+          (if policy.compactions <> c then " with a compaction" else "")
           (100. *. policy.before) (100. *. policy.after) (Int64.div policy.forced_ns 1_000_000L));
   if s <> was then
     Log.warn (fun f ->
@@ -50,9 +58,10 @@ let status () =
 
 let ok () = status () = `Ok
 
-(* NetStatus: forced collections, their time, the last one's effect *)
+(* NetStatus: forced collections, how many with a compaction, their time,
+   the last one's effect *)
 let pp_gc ppf () =
-  Fmt.pf ppf "forced=%d ms=%Ld last=%.0f%%->%.0f%%" policy.Memory_policy.forced
+  Fmt.pf ppf "forced=%d compactions=%d ms=%Ld last=%.0f%%->%.0f%%" policy.Memory_policy.forced policy.compactions
     (Int64.div policy.forced_ns 1_000_000L) (100. *. policy.before) (100. *. policy.after)
 
 (* OCaml's own collector, for [liteqube.NetStatus]: collections and words
