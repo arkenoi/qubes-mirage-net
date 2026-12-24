@@ -142,7 +142,8 @@ module Eventchn = struct
   let bound = ref 0
   let bind_interdomain () _domid port = incr bound; port
   let bind_unbound_port () _domid = 99
-  let unbind () _ = decr bound
+  let fail_unbind = ref false
+  let unbind () _ = decr bound; if !fail_unbind then failwith "unbind: refused (test)"
   let unmask () _ = ()
 end
 

@@ -1,0 +1,122 @@
+(* New for qubes-mirage-net: the client side as a whole (unikernel/clients.ml
+   with all it uses: the netback, the router, NAT), run natively against the
+   xenstored in memory. The test plays dom0, the clients' netfronts and the
+   LAN's gateway. *)
+open Lwt.Syntax
+open Peer
+module Ip = Ipaddr.V4
+
+let ip = Ip.of_string_exn
+let client_gw = ip "10.137.0.5"
+let us = ip "192.168.1.50" and lan_gateway = ip "192.168.1.1"
+let lan_mac = Macaddr.of_string_exn "02:00:00:00:00:aa"
+let server = ip "198.51.100.7"
+let address = "10.137.0.77"
+let db = ref Qubes.DB.KeyMap.empty
+let rule n v = Lwt.async (fun () -> Qubes.DB.write db (Printf.sprintf "/qubes-firewall/%s/%04d" address n) v); settle ()
+
+let nic, router =
+  Mirage_crypto_rng.(set_default_generator (create ~seed:"the same each time" (module Fortuna)));
+  (Lwt.async_exception_hook := fun e -> check "no exception ends the unikernel" false "%s" (Printexc.to_string e));
+  Xs_store.write "backend/vif" "";
+  Lwt_main.run
+    (let* uplink = Uplink.connect () in
+     let router =
+       Router.create ~config:{ Router.client_gw; virtual_dns = [] } ~nat:(My_nat.create ~max_entries:1000) ~uplink
+         ~memory_ok:(fun () -> true) ()
+     in
+     let* () =
+       Uplink.set_addr uplink { Uplink.cidr = Ip.Prefix.make 24 us; gateway = Some lan_gateway; dns = [] }
+     in
+     Lwt.async (fun () -> Uplink.listen uplink ~ipv4:(Router.uplink_ipv4 router));
+     Lwt.async (fun () -> Clients.wait_clients ~router ~resolver:(Router.dns_resolver router) db);
+     Lwt.return (Uplink.nic uplink, router))
+
+let ethernet ~source ~destination ethertype payload =
+  Cstruct.append (Ethernet.Packet.make_cstruct { Ethernet.Packet.source; destination; ethertype }) payload
+
+(* What the card has sent: the UDP source ports, ARP for the gateway answered *)
+let rec on_the_wire () =
+  settle ();
+  match Queue.take_opt nic.Igc.Nic.sent with
+  | None -> []
+  | Some f -> (
+      let f = Cstruct.of_string f in
+      match Ethernet.Packet.of_cstruct f with
+      | Ok ({ ethertype = `ARP; _ }, payload) -> (
+          match Arp_packet.decode payload with
+          | Ok ({ operation = Request; target_ip; _ } as q) when Ip.compare target_ip lan_gateway = 0 ->
+              let answer =
+                Arp_packet.encode
+                  { Arp_packet.operation = Reply; source_mac = lan_mac; source_ip = lan_gateway; target_mac = q.source_mac;
+                    target_ip = q.source_ip }
+              in
+              Lwt.async (fun () ->
+                  nic.receive (ethernet ~source:lan_mac ~destination:q.source_mac `ARP answer) false);
+              on_the_wire ()
+          | _ -> on_the_wire ())
+      | Ok ({ ethertype = `IPv4; _ }, p) -> let port = Cstruct.BE.get_uint16 p 20 in port :: on_the_wire ()
+      | _ -> on_the_wire ())
+
+(* A datagram of the client's one flow, and the port it has on the LAN *)
+let port_on_the_lan domid r =
+  let src = ip address in
+  let payload = Cstruct.of_string "hello" in
+  let pseudoheader = Ipv4_packet.Marshal.pseudoheader ~src ~dst:server ~proto:`UDP (8 + 5) in
+  let udp = Udp_packet.Marshal.make_cstruct ~pseudoheader ~payload { Udp_packet.src_port = 4000; dst_port = 53000 } in
+  let body = Cstruct.append udp payload in
+  let ip4 =
+    Ipv4_packet.Marshal.make_cstruct ~payload_len:(Cstruct.length body)
+      { Ipv4_packet.src; dst = server; id = 1; off = 0; ttl = 64; proto = Ipv4_packet.Marshal.protocol_to_int `UDP;
+        options = Cstruct.empty }
+  in
+  let frame =
+    ethernet ~source:(Macaddr.of_string_exn (Printf.sprintf "00:16:3e:5e:6c:%02x" domid)) ~destination:Macaddr.broadcast
+      `IPv4 (Cstruct.append ip4 body)
+  in
+  let answered = send r (Cstruct.to_string frame) in
+  match on_the_wire () with [ p ] when answered -> Some p | _ -> None
+
+let shown = function None -> "not sent on" | Some p -> Printf.sprintf "sent on from port %d" p
+
+(* The domid of the client that the address' packets go to *)
+let receiver () =
+  match Client_eth.lookup router.Router.clients (ip address) with
+  | None -> 0
+  | Some link -> Char.code (Macaddr.to_octets link#other_mac).[5]
+
+let connect domid = let r = connect domid in settle (); r
+let close domid = List.iter (fun s -> front_state domid s; settle ()) [ "5"; "6"; "1" ]
+
+(* What a connection leaves behind when its client closes *)
+let one_client () =
+  rule 0 "action=accept";
+  plug ~ip:address 5;
+  settle ();
+  let r = connect 5 in
+  let p = port_on_the_lan 5 r in
+  check "a client's packet goes to the LAN" (p <> None && receiver () = 5) "%s; its answers to dom%d" (shown p) (receiver ());
+  close 5;
+  check "it closes: nothing of it is left in the router" (receiver () = 0) "its answers to dom%d" (receiver ());
+  let r = connect 5 in
+  let p = port_on_the_lan 5 r in
+  check "it comes back" (p <> None && receiver () = 5) "%s; its answers to dom%d" (shown p) (receiver ());
+  r
+
+(* An HVM's stub domain (5) and the HVM itself (6) *)
+let two_vifs r5 =
+  plug ~ip:address 6;
+  settle ();
+  let r6 = connect 6 in
+  let p6 = port_on_the_lan 6 r6 in
+  let p5 = port_on_the_lan 5 r5 in
+  check "a second vif with its address has it, both ways" (p6 <> None && p5 = None && receiver () = 6)
+    "the new one %s, the old one %s; the answers to dom%d" (shown p6) (shown p5) (receiver ());
+  close 6;
+  let p5 = port_on_the_lan 5 r5 in
+  check "it closes: the first has it again" (p5 <> None && receiver () = 5) "%s; the answers to dom%d" (shown p5) (receiver ())
+
+let () =
+  two_vifs (one_client ());
+  Printf.printf "%d passed, %d failed\n" !passed !failed;
+  exit (if !failed = 0 then 0 else 1)

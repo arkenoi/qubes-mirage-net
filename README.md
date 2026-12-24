@@ -815,10 +815,9 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   the client has to close its end first. A client that closes is served
   again at once, but one that has closed five times without a connection of
   a minute waits like that too: each connection costs as much as one that
-  fails. A pause ends when dom0 takes the
-  vif away. dom0 owns the vif's XenStore
-  directory; it is removed here only when dom0 takes the vif away and
-  waits for that, a second after our `Closed`. Of several vifs with one
+  fails. A pause ends when dom0 takes the vif away. dom0 owns the vif's
+  XenStore directory; it is removed here only when dom0 takes the vif away
+  and waits for that, a second after our `Closed`. Of several vifs with one
   address (an HVM and its stub domain, a qube started again before its old
   vif is gone) the one connected last has it, to send and to receive; when
   it ends, the one connected last of the others (`unikernel/address.ml`).
@@ -1314,14 +1313,19 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   logged, leaves the clients as they are and has them looked at again a
   second later (the unikernel ended before: 8 of 14 checks fail). And one
   vif from connection to connection, the test playing its frontend: it
-  connects, sends, and is destroyed; closes and comes back 20 times, and again and again without a pause of its own;
-  goes before it has connected, or once it has closed; is detached, in each
-  state it can be in, the pause after a failure among them; and fails to
-  connect again and again. What dom0 and the client see in
-  XenStore at each step, the pauses, and no ring, event channel, watch or
-  sleep left over (the netback without the last patch, connected once: 17
-  of 28 checks fail). And who has an address that several vifs come with
-  (`unikernel/address.ml`): 8 checks.
+  connects, sends, and is destroyed; closes and comes back 20 times, and
+  again and again without a pause of its own; goes before it has
+  connected, or once it has closed; is detached, in each state it can be
+  in, the pause after a failure among them; and fails to connect again and
+  again. What dom0 and the client see in XenStore at each step, the
+  pauses, and no ring, event channel, watch or sleep left over, also when
+  a step of the teardown fails (the netback without the last patch,
+  connected once: 17 of 28 checks fail). And who has an address that
+  several vifs come with (`unikernel/address.ml`): 8 checks. Then the
+  client side as a whole: `unikernel/clients.ml` with the real `netcore/`
+  on a card whose wire the test holds. A client's datagram goes to the
+  LAN, a connection that ends leaves nothing in the router, and of two
+  vifs with one address the one that has it is heard and answered.
 - **netback** (`test-netback.sh`): the vendored netback as patched
   (mirage-net-xen's library, with the patched ring) built natively, with
   stand-ins for mirage-xen (grant copy and mapping, event channels) and
