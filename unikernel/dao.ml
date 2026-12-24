@@ -35,10 +35,15 @@ module VifMap = struct
   let find key t = try Some (find key t) with Not_found -> None
 end
 
+(* Nothing is in a directory that is not there: dom0 can remove a client's
+   between two of our reads. *)
 let directory ~handle dir =
-  Xen_os.Xs.directory handle dir >|= function
-  | [ "" ] -> [] (* XenStore client bug *)
-  | items -> items
+  Lwt.catch
+    (fun () ->
+      Xen_os.Xs.directory handle dir >|= function
+      | [ "" ] -> [] (* XenStore client bug *)
+      | items -> items)
+    (function Xs_protocol.Enoent _ -> Lwt.return [] | ex -> Lwt.fail ex)
 
 let db_root client_ip = "/qubes-firewall/" ^ Ipaddr.V4.to_string client_ip
 
@@ -77,29 +82,40 @@ let vifs client domid =
                         ClientVif.pp vif client_ip msg);
                   Lwt.return_none
               | exn ->
+                  (* not that it is gone: see watch_clients *)
                   Log.err (fun f ->
                       f "Error getting IP address of %a: %s" ClientVif.pp vif
                         (Printexc.to_string exn));
-                  Lwt.return_none)
+                  Lwt.fail exn)
         in
         Lwt_list.filter_map_p ip_of_vif devices
       in
       Xen_os.Xs.immediate client vifs_of_domain
 
-let watch_clients fn =
-  Xen_os.Xs.make () >>= fun xs ->
+(* Does not end: that would end the unikernel. Any exception but Eagain, from
+   what is done here or from the watch itself, ends the wait; the clients then
+   stay as they were last told to [fn], and are looked at again in a second,
+   by a new watch (which tells of what has changed until then). *)
+let rec watch_clients fn =
   let backend_vifs = "backend/vif" in
   Log.info (fun f -> f "Watching %s" backend_vifs);
-  Xen_os.Xs.wait xs (fun handle ->
-      Lwt.catch
-        (fun () -> directory ~handle backend_vifs)
-        (function Xs_protocol.Enoent _ -> Lwt.return [] | ex -> Lwt.fail ex)
-      >>= fun items ->
+  Lwt.catch
+    (fun () ->
       Xen_os.Xs.make () >>= fun xs ->
-      Lwt_list.map_p (vifs xs) items >>= fun items ->
-      fn (List.concat items |> VifMap.of_list) >>= fun () ->
-      (* Wait for further updates *)
-      Lwt.fail Xs_protocol.Eagain)
+      Xen_os.Xs.wait xs (fun handle ->
+          directory ~handle backend_vifs >>= fun items ->
+          Xen_os.Xs.make () >>= fun xs ->
+          Lwt_list.map_p (vifs xs) items >>= fun items ->
+          fn (List.concat items |> VifMap.of_list) >>= fun () ->
+          (* Wait for further updates *)
+          Lwt.fail Xs_protocol.Eagain))
+    (function
+      | Lwt.Canceled -> Lwt.fail Lwt.Canceled
+      | ex ->
+          Log.err (fun f ->
+              f "Cannot tell which clients there are (%s): again in a second"
+                (Printexc.to_string ex));
+          Mirage_sleep.ns (Duration.of_sec 1) >>= fun () -> watch_clients fn)
 
 type netvm_config = {
   client_gw : Ipaddr.V4.t; (* our address on every client link *)

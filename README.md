@@ -1308,6 +1308,12 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   which netback watches, and 20000 late events of a watch that has ended,
   leave nothing behind (unpatched, 232 bytes each); requests are answered
   after them, and the wait ends when the state says so.
+- **clients** (`test-clients.sh`): `unikernel/dao.ml` built natively
+  against the same xenstored in memory, the test playing dom0: a client, or
+  one of its vifs, that is removed between two of our reads takes only
+  itself away; any other error of XenStore's, and a refused watch, is
+  logged, leaves the clients as they are and has them looked at again a
+  second later (the unikernel ended before: 8 of 14 checks fail).
 - **netback** (`test-netback.sh`): the vendored netback as patched
   (mirage-net-xen's library, with the patched ring) built natively, with
   stand-ins for mirage-xen (grant copy and mapping, event channels) and
