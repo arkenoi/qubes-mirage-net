@@ -72,7 +72,10 @@
 # qvm-kill QUBE fails. sudo_password: sudo from
 # a watcher (no terminal) fails, with or without -n; from an interactive
 # command it works (a password given in its terminal, and remembered
-# there). xl answers only under sudo.
+# there). xl answers only under sudo. copy_hangs: install's copy never
+# ends, a child of qvm-run (as its qrexec-client) holding the pipe, its PID
+# in $SIM/client; interrupt_in_copy: the same, and Ctrl-C. timeout is the
+# real one, but install's 600 seconds are 1 with copy_hangs.
 cmd=$(basename "$0")
 log() { echo "$cmd $*" >> "$SIM/log"; }
 ctrl_c() { kill -"${1:-INT}" -- "-$(ps -o pgid= -p $$ | tr -d ' ')"; }
@@ -309,7 +312,12 @@ qvm-run)
     esac
     exit 0
   fi
-  case " $* " in *" --service "*) ;; *) bash -c "${@: -1}"; exit $?;; esac
+  case " $* " in *" --service "*) ;; *)   # install's copy, in "the build qube"
+    if [ -e "$SIM/copy_hangs" ] || [ -e "$SIM/interrupt_in_copy" ]; then
+      /usr/bin/sleep 30 & echo $! > "$SIM/client"
+      [ ! -e "$SIM/interrupt_in_copy" ] || kill -INT -- "-$(ps -o sid= -p $$ | tr -d ' ')"
+      wait; exit; fi
+    bash -c "${@: -1}"; exit $?;; esac
   vm=""; prev=""; auto=1
   for a in "$@"; do [ "$prev" = --service ] && vm=$a; [ "$a" = --no-autostart ] && auto=0; prev=$a; done
   if [ ! -e "$SIM/running/$vm" ]; then
@@ -377,5 +385,8 @@ sleep)
     while [ "$p" -gt 1 ] && [ "$(cat "/proc/$p/comm")" != script ]; do p=$(awk '{print $4}' "/proc/$p/stat"); done
     [ "$p" -gt 1 ] && kill -KILL "$p"
   fi ;;
+timeout)
+  a=(); for x in "$@"; do if [ "$x" = 600 ] && [ -e "$SIM/copy_hangs" ]; then x=1; fi; a+=("$x"); done
+  exec /usr/bin/timeout "${a[@]}" ;;
 *) echo "fake: unknown $cmd" >&2; exit 99 ;;
 esac
