@@ -4,7 +4,9 @@
 # so ../igc and ../netcore (symlinked there) are added to the executable's
 # libraries; and the pulled duniverse is patched, each library's patches in
 # the order they stack (see each patch's header; scripts/patch-duniverse.sh
-# applies them once and checks them on every run).
+# applies them once and checks them on every run). A new patch goes at the
+# end of its library's list: put elsewhere, or with an old one changed, it
+# needs the library as pulled.
 #   prepare-build.sh unikernel|test-virtio
 # Called by each directory's Makefile.user; scripts/build.sh runs it, then
 # dune, with no make.

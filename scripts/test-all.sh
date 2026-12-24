@@ -5,7 +5,8 @@
 # and with the uplink played too, for GRO and for clients' aggregated
 # frames), the patched ring and netback built natively against a client the
 # test plays, the NAT table's shim built natively, the connection notifier
-# and the memory policy against a fake clock, the boot shim, and the dom0
+# and the memory policy against a fake clock, the script that patches the
+# libraries on a toy one, the boot shim, and the dom0
 # script against fake Qubes tools. Builds first.
 # Prints one PASS/FAIL line per suite; exit 1 if any failed.
 set -uo pipefail
@@ -40,6 +41,7 @@ suite gro "$Q/test-gro.sh"
 suite copy-batch "$Q/test-copy-batch.sh"
 suite nat "$Q/test-nat.sh"
 suite notify "$Q/test-notify.sh"
+suite patches "$Q/test-patch-duniverse.sh"
 suite memory "$Q/test-memory.sh"
 suite hvmboot "$Q/../hvmboot/test/run.sh" "$Q/../unikernel/dist/qubes-net.xen"
 suite dom0-script "$Q/../liteqube/test/run.sh"
