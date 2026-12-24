@@ -74,14 +74,16 @@ let in_frame n packet =
 
 (* The [n]th fragment of somebody who wants the router to keep as much as can
    be: 200 first fragments, 200 tiny ones in frames of 1514 bytes and 200 in
-   very long ones, large ones, ones that overlap; then some of each *)
+   very long ones, these with options, large ones, ones that overlap; then
+   some of each *)
 let worst ~src n =
   let dst = Ipaddr.V4.of_int32 (Int32.of_int (0x0b000000 + (n lsr 4))) in
-  let f ?(dst = dst) ?(id = n) ~at ?(more = true) payload = Wire.ipv4 ~src ~dst ~proto:17 ~id ~at ~more payload in
+  let f ?(dst = dst) ?(id = n) ?options ~at ?(more = true) payload =
+    Wire.ipv4 ~src ~dst ~proto:17 ~id ~at ~more ?options payload in
   match if n < 1000 then n / 200 else n mod 5 with
   | 0 -> in_frame 0 (f ~at:0 k1)
   | 1 -> in_frame 1500 (f ~at:0 eight)
-  | 2 -> in_frame 60000 (f ~at:8 eight)
+  | 2 -> in_frame 60000 (f ~options:(String.make 40 '\001') ~at:8 eight)
   | 3 -> in_frame 0 (f ~at:0 k60)
   | _ when n mod 7 = 0 -> in_frame 0 (f ~dst:server ~id:(n / 200) ~at:0 k1)
   | _ -> in_frame 1500 (f ~dst:server ~id:(n / 200) ~at:(8 * (n / 8 mod 25)) ~more:(n mod 16 = 7) eight)
@@ -301,6 +303,10 @@ let limits () =
   if sum <> Fragment_cache.total () then bad "%d bytes in all, not %d" sum (Fragment_cache.total ());
   if sum > Fragment_cache.max_total then bad "%d bytes kept in 9 caches" sum;
   if Fragment_cache.held small <> had then bad "the one with little has lost some of it";
+  (* also when it is the one that comes with more *)
+  for id = 11 to 20 do ignore (put small ~now:1 ~id ~at:0 1480) done;
+  if Fragment_cache.held small <> 2 * had then bad "the one with little loses some of it for its next";
+  if Fragment_cache.total () > Fragment_cache.max_total then bad "%d bytes kept after that" (Fragment_cache.total ());
   Fragment_cache.expire ~now:(ms 10_001);
   if Fragment_cache.held small <> 0 || Fragment_cache.total () = 0 then bad "the wrong ones go after 10 seconds";
   Fragment_cache.expire ~now:(ms 10_002);

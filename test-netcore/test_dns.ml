@@ -105,14 +105,18 @@ let not_the_answer () =
 let no_answer () =
   let w = make () in
   let a = client ~rules:(one_name "one.example") w a_ip in
+  let is_ours q = My_nat.dns_answer w.router.Router.nat ~src:resolver_ip ~src_port:53 ~dst_port:q.port in
   let q = query w "A's packet" (fun () -> connect w a ~dst:one ~sport:40000) in
+  if not (is_ours q) then bad "the port of a query is not kept for it";
   wait w 6.;
+  if is_ours q then bad "a query without an answer keeps its port";
   datagram w q (reply q one);
   nothing w "an answer after 6 s";
   let q = query w "A's next packet" (fun () -> connect w a ~dst:one ~sport:40000) in
   datagram w q (reply q one);
   leaves w "the answer to that" one;
-  "the packet is dropped after 5 s, and the next asks again"
+  if is_ours q then bad "a query with its answer keeps its port";
+  "the packet is dropped after 5 s, and the next asks again; the queries' ports are free after them"
 
 (* What the rules said of a packet counts only if they are still the client's
    when the name is known, and the client is still there *)
@@ -204,8 +208,18 @@ let port_at_the_resolver () =
 (* So many queries are out that no free port is found: those after them share
    one, which no connection ever has. Two with one id cannot be out there. *)
 let last_resort () =
+  same_draws ();
   let w = make () in
   let a = client ~rules:(one_name "one.example") w a_ip and b = client ~rules:(one_name "two.example") w b_ip in
+  (* A connection's first draw is that port, before any query had it: TCP may
+     have it, UDP takes another *)
+  let c = client w (ip4 "10.137.0.13") in
+  let draws_it () = same_draws (); ignore (Mirage_crypto_rng.generate 8) in
+  draws_it ();
+  connect w c ~dst:server ~sport:40000;
+  let tcp = match all w.wire with [ raw ] -> Wire.be16 (Wire.parse_ip raw).Wire.body 0 | _ -> 0 in
+  draws_it ();
+  let udp = udp_from w c ~dst:server ~sport:40000 ~dport:4500 in
   let out = Hashtbl.create 50000 in
   let rec go k =
     let port, give_back = My_nat.free_udp_port w.router.Router.nat ~src:uplink_ip ~dst:resolver_ip ~dst_port:53 in
@@ -239,9 +253,8 @@ let last_resort () =
   datagram w next (reply next two);
   leaves w "the answer to that" two;
   Hashtbl.iter (fun p back -> if p <> port then back ()) out;
-  for k = 1 to 3000 do
-    if udp_from w b ~dst:server ~sport:(1024 + k) ~dport:4500 = port then bad "a client's UDP leaves from the port"
-  done;
+  if tcp <> port then bad "the port drawn before was %d, not %d" tcp port;
+  if udp = port then bad "a client's UDP has left from the port";
   Printf.sprintf "with %d out, one still gets its answer" n
 
 let () =
