@@ -411,7 +411,55 @@ let fails () =
   destroy 5;
   settle ()
 
+(* ---- Two connections with one address (Address) ---- *)
+
+let one_address () =
+  let addresses = Address.create () in
+  let ip = Ipaddr.V4.of_string_exn "10.137.0.5" and other = Ipaddr.V4.of_string_exn "10.137.0.6" in
+  (* Netcore.Client_eth: one link for an address, and never one over another *)
+  let receives : (Ipaddr.V4.t * string) list ref = ref [] and sends = ref [] and clashes = ref 0 in
+  let connect ?(ip = ip) name =
+    let gain () =
+      if List.mem_assoc ip !receives then incr clashes;
+      receives := (ip, name) :: !receives;
+      sends := name :: !sends
+    and lose () =
+      if not (List.mem (ip, name) !receives) then incr clashes;
+      receives := List.filter (( <> ) (ip, name)) !receives;
+      sends := List.filter (( <> ) name) !sends
+    in
+    let h = Address.take addresses ip ~name ~gain ~lose in
+    fun () -> Address.release addresses ip h
+  in
+  let shown () =
+    Printf.sprintf "%s receives, %s sends" (String.concat "," (List.sort compare (List.map snd !receives)))
+      (String.concat "," (List.sort compare !sends))
+  in
+  let is who = List.sort compare !sends = who && List.sort compare (List.map snd !receives) = who in
+  let old_ends = connect "old" in
+  check "a client's address" (is [ "old" ]) "%s" (shown ());
+  let new_ends = connect "new" in
+  check "a newer vif with it has it, both ways" (is [ "new" ]) "%s" (shown ());
+  let another_ends = connect ~ip:other "another" in
+  check "another address is another matter" (is [ "another"; "new" ]) "%s" (shown ());
+  new_ends ();
+  check "the newer goes: the older has it again" (is [ "another"; "old" ]) "%s" (shown ());
+  let new_ends = connect "new" in
+  old_ends ();
+  old_ends ();
+  check "the older goes: nothing changes" (is [ "another"; "new" ]) "%s" (shown ());
+  let newest_ends = connect "newest" in
+  let last_ends = connect "last" in
+  newest_ends ();
+  last_ends ();
+  check "of three, the newest left" (is [ "another"; "new" ]) "%s" (shown ());
+  new_ends ();
+  another_ends ();
+  check "all gone" (is [] && !addresses = Address.Map.empty) "%s" (shown ());
+  check "never two at a time" (!clashes = 0) "%d times" !clashes
+
 let () =
+  one_address ();
   which_clients ();
   other_errors ();
   one_connection ();
