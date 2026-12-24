@@ -253,10 +253,11 @@ is_host "${PROBE_HOST}" || die "LQ_MIRAGE_NET_PROBE_HOST: a host name"
 [ -z "${PROBE_URL}" ] || is_url "${PROBE_URL}" \
     || die "LQ_MIRAGE_NET_PROBE_URL: an http(s) URL without quotes, spaces or brackets"
 # as the unikernel takes --net-name
-is_net_name() { local LC_ALL=C; [[ "$1" =~ ^[A-Za-z0-9_.-]{1,31}$ ]]; }
+# core-tor makes a directory of it: not . or ..
+is_net_name() { local LC_ALL=C; [[ "$1" =~ ^[A-Za-z0-9_.-]{1,31}$ ]] && [ "$1" != . ] && [ "$1" != .. ]; }
 # it may come from core-tor (see the top): shown flattened and cut short
 [ -z "${NAME}" ] || is_net_name "${NAME}" \
-    || die "LQ_MIRAGE_NET_NAME $(printf '%s' "${NAME:0:64}" | LC_ALL=C tr -cd '[:print:]'): 1 to 31 of A-Z a-z 0-9 _ - ."
+    || die "LQ_MIRAGE_NET_NAME $(printf '%s' "${NAME:0:64}" | LC_ALL=C tr -cd '[:print:]'): 1 to 31 of A-Z a-z 0-9 _ - ., and not . or .."
 
 # A kernel option word that sets --net-name: Cmdliner takes any unambiguous
 # prefix of an option, and among core-net-u's options --ne already is one.
