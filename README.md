@@ -85,8 +85,8 @@ every packet. Not reported upstream.
 
 Under QEMU the OCaml heap stays near 2 MB; the NIC's rings and buffers
 (about 2.5 MB) are allocated outside it. The rest is bounded by: the NAT
-table (`--nat-table-size`, default 8192: 6144 TCP, 2048 UDP and 128 ICMP
-entries, two per connection, about 2.5 MB when full by estimate); the
+table (`netcore/nat_table.ml`; `--nat-table-size`, default 8192: 6144 TCP,
+2048 UDP and 128 ICMP entries, two per connection, 1.2 MB when full); the
 fragments that wait for the rest of their packet
 (`netcore/fragment_cache.ml`: 64 packets and 256 KB per link, 1 MB in all,
 counted with what it takes to keep each of them, for 10 seconds; and none
@@ -699,7 +699,8 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   fw-net did not read its ring fast enough for 219000 frames (0.7%), which
   core-net-u dropped as designed. Once: "No NAT entry, even after adding
   one!" (mirage-nat; likely a new entry's pair evicting one of its own
-  halves from the full table).
+  halves from the full table; since the table keeps both as one record,
+  they cannot be parted).
 - **Fifth trial (2026-12-19 from 12:17), the allocation profiler
   (`--alloc-profile=1e-5`) and the arena's size:** after 35 minutes of
   torrents, 28.5 million frames in (about 13600 a second), the NAT table
@@ -822,11 +823,23 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
 - **Isolation**: forwarding is locked to direction. A client's packet goes
   only to the uplink, and only with the uplink address as its source after
   NAT; an uplink packet goes only to a client link. So neither a NAT entry
-  (mirage-nat matches ICMP errors by their inner header) nor a hostile DHCP
-  lease (gateway or resolver equal to a client's address) can turn traffic
-  around towards a client. The cost: clients' own ICMP errors (port
-  unreachable, ...) are not forwarded, since mirage-nat cannot give them
-  the uplink address.
+  nor a hostile DHCP lease (gateway or resolver equal to a client's address)
+  can turn traffic around towards a client. An ICMP error (port unreachable,
+  fragmentation needed, ...) is matched by the packet it quotes, which its
+  sender writes. So a client's is believed only about a packet of one of its
+  connections that was sent to it, and only toward who sent it; it leaves
+  with the uplink address, any other is dropped. One from the uplink has to
+  quote a packet that left with our address, of a connection we have.
+- **NAT table** (`netcore/nat_table.ml`): mirage-nat's rewriting, with a
+  table of our own. Its `Mirage_nat_lru` keeps the two directions of a
+  connection as two entries that age apart: the way back could be evicted
+  while the way out was in use, and its port be given to another client's
+  connection to the same server, and removing a client's connections left
+  their ways back. Here a connection is one record, made young, evicted and
+  removed as one. A full table evicts the oldest connection of the client
+  that has the most. A client's connections end, both ways, when its rules
+  change and when its vif goes. A lookup allocates nothing and does not
+  search deeper as the table fills.
 - **Robustness**: a client that breaks its netback rings stops only its own
   traffic (netback 2.1.9 logs a malformed request and goes on; a ring
   index out of range is ignored, see the patches); an exception in a background thread is logged and counted, not
@@ -1411,14 +1424,27 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
     expense of the other; which host is forgotten, never one that a packet
     waits for; a new host is asked for once and gets the packet that
     waited, 60 at once do; answers that nobody asked for are not learned.
-- **nat** (`test-nat.sh`, a native build): `netcore/my_nat.ml` with the
+  - `nat`: two clients and their connections (UDP, TCP, ping). ICMP errors
+    of six kinds about a client's own arrive, from it and from the uplink,
+    through the redirected DNS as well, and those about another's or about
+    a packet that never was go nowhere, whatever the rules; 3000 new
+    connections of each protocol in a table with room for 550 push out the
+    client's own only; two clients never have one port to one server; new
+    rules, a client that leaves and a new uplink address end connections
+    both ways. With Mirage_nat_lru and before the change to ICMP errors, 10
+    of the 20 cases fail.
+- **nat** (`test-nat.sh`, a native build): `netcore/nat_table.ml` against a
+  plain model, a list of connections by age: 200,000 random operations on a
+  small table (translated both ways, added, evicted, removed), the same
+  answers and a sound table after each; keys that a client can choose spread
+  over the table's buckets. And `netcore/my_nat.ml` with the
   vendored mirage-nat, for TCP, UDP and ICMP echo, two clients' flows to
   one server: a new flow's first packet, added and translated, and its
   answers; a packet with no hop left told apart from one of a flow the
   table does not have, both ways; a flow that is added again 500 times, as
   when more of its packets came while the rules waited for the DNS, keeps
   its port and every other flow its own; one added again with no hop left
-  is refused. 15 checks; without the look-up before mirage-nat's `add`,
+  is refused. 19 checks; without the look-up before mirage-nat's `add`,
   which draws ports for a flow it knows until one is in use for the same
   server, 6 fail (500 times later the flow has had 196 ports, and 194 of 499
   other flows no longer get their answers), and with an expired packet

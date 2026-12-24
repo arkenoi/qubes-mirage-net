@@ -45,16 +45,16 @@ let test name proto ~flows =
     | Error _ -> 0 in
   let add ?ttl k = My_nat.add_nat_rule_and_translate nat ~xl_host:uplink `NAT (sent ?ttl k) in
   let answered port k =
-    match My_nat.translate nat (answer port) with
+    match My_nat.translate nat ~from:Uplink (answer port) with
     | Ok p -> (match ends p with src, dst, _, d -> src = server && dst = client k && d = sport k)
     | Error _ -> false in
-  let is_new = My_nat.translate nat (sent 0) = Error `Untranslated in
+  let is_new = My_nat.translate nat ~from:Client (sent 0) = Error `Untranslated in
   let first = port (add 0) in
-  ok (is_new && first <> 0 && port (My_nat.translate nat (sent 0)) = first && answered first 0)
+  ok (is_new && first <> 0 && port (My_nat.translate nat ~from:Client (sent 0)) = first && answered first 0)
     "a flow's first packet is untranslated; added, it and the next go out from one port, whose answers come back";
-  ok (My_nat.translate nat (sent ~ttl:0 0) = Error `TTL_exceeded
-      && My_nat.translate nat (answer ~ttl:0 first) = Error `TTL_exceeded
-      && My_nat.translate nat (sent ~ttl:0 1) = Error `Untranslated)
+  ok (My_nat.translate nat ~from:Client (sent ~ttl:0 0) = Error `TTL_exceeded
+      && My_nat.translate nat ~from:Uplink (answer ~ttl:0 first) = Error `TTL_exceeded
+      && My_nat.translate nat ~from:Client (sent ~ttl:0 1) = Error `Untranslated)
     "a packet with no hop left: TTL exceeded if its flow is known, both ways; untranslated if not";
   let ports = Array.init flows (fun k -> if k = 0 then first else port (add k)) in
   let others () =
@@ -67,7 +67,7 @@ let test name proto ~flows =
   kept "a flow added again 500 times" (List.init 500 (fun _ -> port (add 0)));
   let refused = List.init 500 (fun _ -> Result.is_error (add ~ttl:0 0)) in
   ok (List.for_all Fun.id refused) "added again with no hop left: refused";
-  kept "after that" [ port (My_nat.translate nat (sent 0)) ]
+  kept "after that" [ port (My_nat.translate nat ~from:Client (sent 0)) ]
 
 let () =
   Random.init 7;

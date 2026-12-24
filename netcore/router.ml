@@ -75,7 +75,15 @@ type t = {
 
 let counters t = t.counters
 let add_client t = Client_eth.add_client t.clients
-let remove_client t = Client_eth.remove_client t.clients
+
+(* Its connections go with it: the next with its address would get their
+   answers otherwise. Not if another link holds the address. *)
+let remove_client t (link : client_link) =
+  (match Client_eth.lookup t.clients link#other_ip with
+   | Some current when current == link -> My_nat.remove_connections t.nat link#other_ip
+   | _ -> ());
+  Client_eth.remove_client t.clients link
+
 let client_gw t = t.config.client_gw
 
 let is_uplink_ip t ip =
@@ -286,10 +294,7 @@ let rec transmit_uplink ?gso t packet =
       Lwt.return_unit)
 
 (* A packet from a client, after NAT: to the uplink only, from our uplink
-   address only. mirage-nat leaves the outer source of an ICMP error as it
-   was, so a client's ICMP errors stop here: forwarded, they would carry
-   its private address onto the LAN, or (matched against another client's
-   NAT entry) reach that client. *)
+   address only. *)
 let send_from_client ?gso t packet =
   let (`IPv4 (ip, _)) = packet in
   let src = ip.Ipv4_packet.src and dst = ip.Ipv4_packet.dst in
@@ -356,8 +361,6 @@ let send_from_uplink t packet =
       Lwt.return_unit
 
 (* NAT *)
-
-let translate t packet = My_nat.translate t.nat packet
 
 let add_nat_and_forward_ipv4 ?gso t packet =
   match Uplink.ip t.uplink with
@@ -453,7 +456,7 @@ let ipv4_from_uplink t packet =
         Log.debug (fun f -> f "Frame from the LAN has an internal source address! %a" Nat_packet.pp packet);
         Lwt.return_unit
     | (`External _ | `NetVM) as src -> (
-        match translate t packet with
+        match My_nat.translate t.nat ~from:Uplink packet with
         | Ok frame -> send_from_uplink t frame
         | Error `TTL_exceeded -> Lwt.return_unit
         | Error `Untranslated -> (
@@ -472,24 +475,49 @@ let ipv4_from_uplink t packet =
 
 (* Packets from clients *)
 
+(* A client's ICMP error is translated by the packet it quotes, and passes
+   without the rules being asked, as an answer does. The client writes that
+   packet itself, so it is believed only about one that was sent to the
+   client, and only to whom sent it: any other could name a connection of
+   another client's. The error leaves with our uplink address, like all that
+   is translated (mirage-nat leaves it the source it had, for a router's
+   errors on their way to a client). *)
+let icmp_error_from_client t (ip : Ipv4_packet.t) quoted packet =
+  let was_sent_to_it =
+    match Ipv4_packet.Unmarshal.header_of_cstruct quoted with
+    | Ok (q, _) -> Ipaddr.V4.compare q.Ipv4_packet.dst ip.src = 0 && Ipaddr.V4.compare q.Ipv4_packet.src ip.dst = 0
+    | Error _ -> false
+  in
+  let translated = if was_sent_to_it then My_nat.translate t.nat ~from:Client packet else Error `Untranslated in
+  match (translated, Uplink.ip t.uplink) with
+  | Ok (`IPv4 (ip, transport)), Some src -> send_from_client t (`IPv4 ({ ip with src }, transport))
+  | _ ->
+      Log.msg (level_for "client ICMP error") (fun f ->
+          f "Dropping an ICMP error from %a, not about a connection of its own" Ipaddr.V4.pp ip.src);
+      Lwt.return_unit
+
 let ipv4_from_client ?gso resolver t ~src packet =
   if not (memory_ok t) then Lwt.return_unit
   else
-    match translate t packet with
-    | Ok frame -> send_from_client ?gso t frame (* an existing connection or redirect *)
-    | Error `TTL_exceeded -> Lwt.return_unit
-    | Error `Untranslated -> (
-        let (`IPv4 (ip, _transport)) = packet in
-        match classify t (Ipaddr.V4 ip.Ipv4_packet.src) with
-        | `Client _ | `Firewall -> (
-            let dst = classify t (Ipaddr.V4 ip.Ipv4_packet.dst) in
-            match Packet.of_mirage_nat_packet ~src:(`Client src) ~dst packet with
-            | None -> Lwt.return_unit
-            | Some firewall_packet -> apply_rules ?gso t ~from:`Client (client_rules t resolver) ~dst firewall_packet)
-        | `NetVM | `External _ ->
-            Log.msg (level_for "client source") (fun f ->
-                f "Frame from a client has an external source address! %a" Nat_packet.pp packet);
-            Lwt.return_unit)
+    match packet with
+    | `IPv4 (ip, `ICMP (icmp, quoted)) when Nat_packet.icmp_type icmp = `Error ->
+        icmp_error_from_client t ip quoted packet
+    | _ -> (
+        match My_nat.translate t.nat ~from:Client packet with
+        | Ok frame -> send_from_client ?gso t frame (* an existing connection or redirect *)
+        | Error `TTL_exceeded -> Lwt.return_unit
+        | Error `Untranslated -> (
+            let (`IPv4 (ip, _transport)) = packet in
+            match classify t (Ipaddr.V4 ip.Ipv4_packet.src) with
+            | `Client _ | `Firewall -> (
+                let dst = classify t (Ipaddr.V4 ip.Ipv4_packet.dst) in
+                match Packet.of_mirage_nat_packet ~src:(`Client src) ~dst packet with
+                | None -> Lwt.return_unit
+                | Some firewall_packet -> apply_rules ?gso t ~from:`Client (client_rules t resolver) ~dst firewall_packet)
+            | `NetVM | `External _ ->
+                Log.msg (level_for "client source") (fun f ->
+                    f "Frame from a client has an external source address! %a" Nat_packet.pp packet);
+                Lwt.return_unit))
 
 let count_error t = function
   | `Bad_ip_checksum | `Bad_transport_checksum -> t.counters.bad_checksum <- t.counters.bad_checksum + 1
