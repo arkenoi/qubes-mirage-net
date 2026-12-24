@@ -1428,8 +1428,10 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
     that sends to random addresses: 50 looked up a second, the gateway, the
     resolver and the hosts in use known all the while, neither at the
     expense of the other; which host is forgotten, never one that a packet
-    waits for; a new host is asked for once and gets the packet that
-    waited, 60 at once do; answers that nobody asked for are not learned.
+    waits for; one that sends to 2880 addresses where nobody is, 400
+    seconds long, while 40 hosts found before stay known; a new host is
+    asked for once and gets the packet that waited, 60 at once do; answers
+    that nobody asked for are not learned.
   - `nat`: two clients and their connections (UDP, TCP, ping). ICMP errors
     of six kinds about a client's own arrive, from it and from the uplink,
     through the redirected DNS as well, and those about another's or about
@@ -1450,9 +1452,9 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
     another question, is passed over and the right one after it still
     counts; the ports of the queries and those of the clients' UDP, up to
     where no port is free. And a packet that waits for its name while its
-    client, or the client's rules, change goes nowhere. With the waiters
-    found by id alone, 4 of the 8 cases fail; with the rules' verdict taken
-    as it comes, that last one.
+    client, or the client's rules, change goes nowhere. With the rules'
+    verdict taken as it comes that case fails, and with the lookups as they
+    were, found by id alone, 4 of the 7 others.
   - `notify`: the service names that the notifications call, for ten
     reasons why there is no uplink and for a network's name of 31
     characters: no longer than qrexec takes, and only its characters.

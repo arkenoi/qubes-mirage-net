@@ -144,6 +144,23 @@ let scan () =
   reached "after" w b (host 300);
   "one that sends to every address has 50 looked for in a second, and others reach the hosts they know"
 
+(* A client that sends to addresses where nobody is, for longer than it takes
+   to look for as many as are remembered *)
+let dead () =
+  let w = wide () in
+  let a = client w a_ip and b = client w (ip4 "10.137.0.12") in
+  let friends = List.init 40 (fun i -> host (100 + i)) in
+  List.iter (fun h -> Hashtbl.replace w.hosts h (mac_of h); reached "before" w b h) friends;
+  w.asked <- [];
+  for i = 1 to 1600 do
+    for j = 1 to 20 do to_ w a (host (10_000 + (20 * i) + j)) done;
+    wait w 0.25
+  done;
+  let n = distinct w in
+  if n < 1100 then bad "only %d addresses are looked for" n;
+  if asks w (fun () -> List.iter (reached "after" w b) friends) <> 0 then bad "hosts that were found are asked for again";
+  Printf.sprintf "%d addresses where nobody is do not take the place of a host that is there" n
+
 (* The LAN's pings and the clients' packets do not use up each other's *)
 let each () =
   let w = wide () in
@@ -210,5 +227,5 @@ let link () =
 
 let () =
   List.iter (fun (name, f) -> case ("arp " ^ name) f)
-    [ ("ordinary", ordinary); ("flood", flood); ("scan", scan); ("each", each); ("forgotten", forgotten); ("link", link) ];
+    [ ("ordinary", ordinary); ("flood", flood); ("scan", scan); ("dead", dead); ("each", each); ("forgotten", forgotten); ("link", link) ];
   finish ()
