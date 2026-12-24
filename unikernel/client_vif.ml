@@ -1,0 +1,91 @@
+(* New for qubes-mirage-net: serves one client's vif, from when it appears in
+   XenStore until it goes.
+
+   A vif outlives a connection over it: the client's frontend closes and
+   comes back when its driver is loaded again (Windows' does so at every
+   start, Linux' after a kexec), dom0 changing nothing. So the connections are
+   made one after another, each with new rings, once all of the last one has
+   been given back. *)
+
+open Lwt.Infix
+module Netback = Netif.Make (Xenstore.Make (Xen_os.Xs))
+
+let src = Logs.Src.create "client-vif" ~doc:"Client vifs"
+
+module Log = (val Logs.src_log src : Logs.LOG)
+
+(* Before the next connection after one that failed: a client can have each
+   of them fail, and each costs us memory, hypercalls and XenStore requests.
+   Doubled every time, up to a minute; as at first after a connection that
+   lasted a minute. One that its frontend closed is followed at once. *)
+let first_pause = Duration.of_sec 1
+let longest_pause = Duration.of_sec 60
+let lasted = Duration.of_sec 60
+
+type t = {
+  vif : Dao.ClientVif.t;
+  gone : unit Lwt.t * unit Lwt.u; (* Lwt.wait, not Lwt.task: Lwt.pick must not cancel it *)
+}
+
+let is_gone t = not (Lwt.is_sleeping (fst t.gone))
+
+(* One connection, from waiting for the frontend to having given it back:
+   what ended it, and whether it lasted. *)
+let connection t ~accept_gso run =
+  let { Dao.ClientVif.domid; device_id } = t.vif in
+  Lwt.try_bind
+    (fun () -> Netback.make_backend ~accept_gso ~domid ~device_id ())
+    (fun backend ->
+      let since = Mirage_mtime.elapsed_ns () in
+      let cleanup_tasks = Cleanup.create () in
+      Lwt.catch
+        (fun () ->
+          (if is_gone t then Lwt.return_unit
+           else Lwt.choose [ run backend ~cleanup_tasks; Netback.closed backend; fst t.gone ])
+          >|= fun () -> `Closed)
+        (fun ex -> Lwt.return (`Failed ex))
+      >>= fun ended ->
+      let lasted = Int64.sub (Mirage_mtime.elapsed_ns ()) since >= lasted in
+      Cleanup.cleanup cleanup_tasks;
+      Netback.disconnect backend >>= fun () ->
+      Netback.closed backend >|= fun () -> (ended, lasted))
+    (function
+      | Netif.Vif_removed -> Lwt.return (`Removed, false)
+      | ex -> Lwt.return (`Failed ex, false))
+
+let rec connections t ~accept_gso run pause =
+  connection t ~accept_gso run >>= fun (ended, lasted) ->
+  let pause = if lasted then first_pause else pause in
+  if is_gone t then Lwt.return_unit
+  else
+    match ended with
+    | `Removed ->
+        Log.info (fun f -> f "client vif %a: removed" Dao.ClientVif.pp t.vif);
+        Dao.finish_removal t.vif
+    | `Closed ->
+        Log.info (fun f -> f "client vif %a: closed" Dao.ClientVif.pp t.vif);
+        connections t ~accept_gso run pause
+    | `Failed ex ->
+        Log.warn (fun f ->
+            f "client vif %a: failed (%s): disconnected, to be served again in %a" Dao.ClientVif.pp t.vif
+              (Printexc.to_string ex) Duration.pp pause);
+        Lwt.pick [ Mirage_sleep.ns pause; fst t.gone ] >>= fun () ->
+        if is_gone t then Lwt.return_unit else connections t ~accept_gso run (min longest_pause (Int64.mul 2L pause))
+
+(* [run backend ~cleanup_tasks] is what is done with a connection: it ends
+   with it, or fails if it cannot go on. [cleanup_tasks] are performed then,
+   or when the vif goes. The thread ends once the vif has gone, and does not
+   fail. *)
+let serve vif ~accept_gso run =
+  let t = { vif; gone = Lwt.wait () } in
+  let served =
+    Lwt.catch
+      (fun () -> connections t ~accept_gso run first_pause)
+      (fun ex ->
+        Log.err (fun f -> f "client vif %a: %s: no longer served" Dao.ClientVif.pp vif (Printexc.to_string ex));
+        Lwt.return_unit)
+  in
+  (t, served)
+
+(* dom0 has removed the vif *)
+let stop t = if not (is_gone t) then Lwt.wakeup_later (snd t.gone) ()

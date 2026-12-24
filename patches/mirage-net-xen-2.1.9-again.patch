@@ -1,0 +1,410 @@
+mirage-net-xen 2.1.9 (https://github.com/mirage/mirage-net-xen, ISC licence:
+the copyright notice in lib/netif.ml applies), patched for qubes-mirage-net,
+on top of mirage-net-xen-2.1.9-write-now.patch: a vif can be connected again,
+and every wait for its frontend ends when the vif goes.
+
+A frontend closes and comes back when its driver is loaded again: Linux'
+after a kexec, Windows' at every start. dom0 changes nothing then, the vif
+stays. The backend wrote Closed, waited for the frontend to close, for ever
+if it did not, and removed the vif's XenStore directory, which is dom0's:
+the client stayed without a network until dom0 made the vif again. A
+frontend that asked for a close before it had connected got no answer at
+all. A frontend whose directory vanished before it connected (a client
+killed while it starts) was waited for for ever, with the watch. And a
+connection that could not be made (a grant that cannot be mapped) held what
+it had for as long as its frontend stayed.
+
+- disconnect_backend walks our state to Closing and, once the frontend has
+  closed, to Closed, as Linux' netback does, and leaves the directory.
+- Every wait for the frontend's state ends with Vif_removed when that state
+  can no longer be read, when our directory is gone, or when dom0 has set
+  "online" to 0.
+- read_frontend_configuration answers a frontend that closes first, then
+  offers the vif again (InitWait).
+- make_backend starts with a frontend that is not still closing the last
+  connection, so it can be called again for the same vif. closed tells when:
+  a connection has ended, for whatever reason, and what it held is given
+  back.
+- disconnect ends a backend's connection now, not when the frontend closes;
+  the watch for that close goes with the connection; and one step of the
+  teardown that fails does not keep the others from being done.
+
+unikernel/client_vif.ml makes the connections of a vif one after another.
+
+Applied by unikernel/Makefile.user after the other patches for this library,
+before every build (once: a build of an already patched tree checks and skips
+it).
+
+diff -ruN a/lib/netif.ml b/lib/netif.ml
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -140,6 +140,10 @@
+   (* Only the frontend has anything to do here: it owns the pages behind the
+      receive ring and grants fresh ones as the ring is refilled. *)
+   get_rx_grants: transport -> int -> (Xen_os.Xen.Gntref.t * Io_page.t) list Lwt.t;
++  (* Patched for qubes-mirage-net: for a backend, what ends the connection,
++     and what tells that it has ended (see netif.mli). *)
++  switch: Lwt_switch.t;
++  ended: unit Lwt.t;
+ }
+ 
+ (* Whether this end may hand the peer a frame larger than the link, which needs
+@@ -182,7 +186,11 @@
+     if Stack.is_empty t then Lwt.return_unit
+     else (
+       let fn = Stack.pop t in
+-      fn () >>= fun () ->
++      (* Patched for qubes-mirage-net: one that fails does not keep the
++         others from being performed. *)
++      Lwt.catch fn (fun ex ->
++        Log.err (fun f -> f "[Backend] teardown: %s" (Printexc.to_string ex));
++        Lwt.return_unit) >>= fun () ->
+       perform t
+     )
+ end
+@@ -803,6 +811,8 @@
+       Lwt.return_unit
+ end
+ 
++exception Vif_removed = S.Vif_removed
++
+ module Make(C: S.CONFIGURATION) = struct
+   type error = Mirage_net.Net.error
+   let pp_error = Mirage_net.Net.pp_error
+@@ -920,6 +930,8 @@
+       l = Lwt_mutex.create ();
+       c = Lwt_condition.create ();
+       get_rx_grants;
++      switch = Lwt_switch.create ();
++      ended = fst (Lwt.wait ());
+     }
+ 
+   let connect id =
+@@ -948,7 +960,13 @@
+     let id = `Server (domid, device_id) in
+     let cleanup = Cleanup.create () in
+     Lwt_switch.add_hook (Some switch) (fun () -> Cleanup.perform cleanup);
++    (* Patched for qubes-mirage-net: first pushed, last performed. *)
++    let ended, end_now = Lwt.wait () in
++    Cleanup.push cleanup (fun () -> Lwt.wakeup_later end_now (); Lwt.return_unit);
+     Cleanup.push cleanup (fun () -> C.disconnect_backend id);
++    (* Patched: a frontend still closing the last connection would answer
++       the InitWait of init_backend with another close. *)
++    C.wait_frontend_ready id >>= fun () ->
+     C.read_backend_mac id >>= fun mac ->
+     C.read_frontend_mac id >>= fun frontend_mac ->
+     (* Do not invite the peer to send what we could not pass on. Only a backend
+@@ -991,14 +1009,30 @@
+       l = Lwt_mutex.create ();
+       c = Lwt_condition.create ();
+       get_rx_grants = (fun _t _n -> Lwt.return []);
++      switch;
++      ended;
+     } in
+     (* Last pushed, first performed: stop anyone touching the rings before they
+        are unmapped. *)
+     Cleanup.push cleanup (fun () -> mark_closed transport; Lwt.return_unit);
++    (* Patched for qubes-mirage-net: the wait is cancelled when the connection
++       ends for another reason, or its watch would stay, one more with each
++       connection; and one that fails ends the connection. *)
++    let closing = C.wait_for_frontend_closing id in
++    Cleanup.push cleanup (fun () -> Lwt.cancel closing; Lwt.return_unit);
+     Lwt.async (fun () ->
+-      C.wait_for_frontend_closing id >>= fun () ->
+-      Log.info (fun f -> f "Frontend asked to close network device dom:%d/vif:%d"
+-        domid device_id);
++      Lwt.try_bind (fun () -> closing)
++        (fun () ->
++          Log.info (fun f -> f "Frontend asked to close network device dom:%d/vif:%d"
++            domid device_id);
++          Lwt.return_unit)
++        (function
++          | Lwt.Canceled -> Lwt.return_unit
++          | ex ->
++            Log.warn (fun f -> f "[Backend] Closing dom:%d/vif:%d: cannot tell its frontend's state: %s"
++              domid device_id (Printexc.to_string ex));
++            Lwt.return_unit)
++      >>= fun () ->
+       Lwt_switch.turn_off switch
+     );
+     Lwt.return dev
+@@ -1353,9 +1387,13 @@
+       Hashtbl.remove devices nf.t.vif_id;
+       Lwt.return_unit
+     | Back _ ->
+-      (* The switch created by [make_backend] performs the teardown. *)
++      (* Patched for qubes-mirage-net: the switch created by [make_backend]
++         performs the teardown, now and not when the frontend closes. *)
+       mark_closed nf.t;
++      Lwt.async (fun () -> Lwt_switch.turn_off nf.switch);
+       Lwt.return_unit
++
++  let closed nf = nf.ended
+ end
+ 
+ (* Mirage's [network] device emits Netif (and uses connect), so exposes it as
+diff -ruN a/lib/netif.mli b/lib/netif.mli
+--- a/lib/netif.mli
++++ b/lib/netif.mli
+@@ -1,3 +1,7 @@
++exception Vif_removed
++(** Patched for qubes-mirage-net: a backend's vif has gone, see
++    [make_backend]. *)
++
+ module Make (C : S.CONFIGURATION) : sig
+   include Mirage_net.S
+ 
+@@ -15,7 +19,19 @@
+   val make_backend : ?accept_gso:bool -> domid:int -> device_id:int -> unit -> t Lwt.t
+   (** [accept_gso] (default [false]) advertises feature-gso-tcpv4 to the
+       frontend, which may then send TCP/IPv4 frames of up to 64 KB for its
+-      backend to segment: only for a caller that can pass them on. *)
++      backend to segment: only for a caller that can pass them on.
++
++      Patched for qubes-mirage-net: a frontend can close and come back, so a
++      vif can have several connections, one after another, each made by a
++      call of this function, the next once [closed] of the last has
++      resolved. It waits for as long as the vif is there without a frontend
++      to connect to, and fails with [Vif_removed] once the vif is not. A
++      call that fails has given back what it held. *)
++
++  val closed : t -> unit Lwt.t
++  (** Patched for qubes-mirage-net: for a backend, resolves once its
++      connection has ended, because the frontend closed it or by
++      [disconnect], and what it held is given back. Does not fail. *)
+ 
+   val listen_gso :
+     t -> header_size:int -> (Cstruct.t -> int option -> unit Lwt.t) -> (unit, error) result Lwt.t
+diff -ruN a/lib/s.ml b/lib/s.ml
+--- a/lib/s.ml
++++ b/lib/s.ml
+@@ -37,15 +37,25 @@
+   feature_requests: Features.t;
+ }
+ 
++(* Patched for qubes-mirage-net: what a backend's waits for its frontend end
++   with when the vif does: the client was destroyed, or dom0 takes the vif
++   away, or has done so. *)
++exception Vif_removed
++
+ module type CONFIGURATION = sig
+   val read_frontend_mac: id -> Macaddr.t Lwt.t
+   val read_backend_mac: id -> Macaddr.t Lwt.t
+ 
+   val read_mtu: id -> int Lwt.t
+ 
++  val wait_frontend_ready: id -> unit Lwt.t
++  (** Patched for qubes-mirage-net: waits until the frontend is there for a
++      new connection, not still closing the last one, or closed. Fails with
++      [Vif_removed]. *)
++
+   val read_frontend_configuration: id -> frontend_configuration Lwt.t
+   (** Waits for the frontend configuration to become available
+-      and returns it. *)
++      and returns it. Patched: fails with [Vif_removed]. *)
+ 
+   val write_frontend_configuration: id -> frontend_configuration -> unit Lwt.t
+ 
+@@ -58,7 +68,9 @@
+   (** Set the frontend state to Closed. *)
+ 
+   val disconnect_backend: id -> unit Lwt.t
+-  (** Delete the backend directory. *)
++  (** Patched for qubes-mirage-net: close the backend: its state goes to
++      Closing and, once the frontend has closed, to Closed. The directory
++      stays: the vif may be connected again. *)
+ 
+   val wait_until_backend_connected: backend_configuration -> unit Lwt.t
+ 
+diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
+--- a/lib/xenstore.ml
++++ b/lib/xenstore.ml
+@@ -157,30 +157,107 @@
+       write_features h frontend `Client f.feature_requests
+     ))
+ 
+-  let read_frontend_configuration id =
+-    frontend id
++  (* Patched for qubes-mirage-net, from here to read_frontend_configuration
++     (which waited for Initialised or Connected and for nothing else, and for
++     ever if the frontend's directory was gone). A vif outlives a connection
++     over it: a frontend closes and comes back when its driver is loaded
++     again, and Windows' does so at every start.
++
++     Every wait of the backend's for a state of its frontend's is this one,
++     and it ends when the vif does: the frontend's state is gone (its domain
++     was destroyed), our own directory is, or dom0 has set our "online" key
++     to 0, as it does before it asks for a close (without that key, our
++     "frontend" key says that the directory is there). EACCES: xenstored
++     does not say of a path that it is gone to one who may not read what is
++     left above it, and nobody but dom0 and its domain may read that of a
++     frontend's directory. *)
++  let wait_frontend id wanted =
++    let removed = function
++      | Xs_protocol.Enoent _ | Xs_protocol.Error "EACCES" -> fail Vif_removed
++      | e -> fail e
++    in
++    Lwt.catch (fun () -> frontend id) removed
+     >>= fun frontend ->
++    backend id
++    >>= fun backend ->
+     Xs.make ()
+     >>= fun xsc ->
+     Xs.wait xsc (fun h ->
+       Lwt.catch
+         (fun () ->
+-          Xs.read h (frontend / "state")
+-          >>= fun state ->
+-          let open Xen_os.Device_state in
+-          match of_string state with
+-          | Initialised | Connected -> return ()
+-          | Unknown
+-          | Initialising
+-          | InitWait
+-          | Closing
+-          | Closed        (* XXX: stop waiting? *)
+-          | Reconfigured  (* XXX: stop waiting? *)
+-          | Reconfiguring -> fail Xs_protocol.Eagain
+-        ) (function
+-          | Xs_protocol.Enoent _ -> fail Xs_protocol.Eagain
+-          | e -> fail e)
+-    ) >>= fun () ->
++          Lwt.catch
++            (fun () -> Xs.read h (backend / "online"))
++            (function
++              | Xs_protocol.Enoent _ -> Xs.read h (backend / "frontend")
++              | e -> fail e)
++          >>= fun online ->
++          if String.trim online = "0" then fail Vif_removed
++          else
++            Xs.read h (frontend / "state")
++            >>= fun state ->
++            let state = Xen_os.Device_state.of_string state in
++            if wanted state then return state else fail Xs_protocol.Eagain)
++        removed)
++
++  let wait_frontend_ready id =
++    wait_frontend id
++      Xen_os.Device_state.(function Initialising | Initialised | Connected -> true | _ -> false)
++    >|= ignore
++
++  (* Our state, unless dom0 has removed our directory, which a write would
++     make again. The transaction's body does not fail: xenstored would keep
++     the transaction open. *)
++  let set_backend_state id state =
++    backend id
++    >>= fun backend ->
++    Xs.make ()
++    >>= fun xsc ->
++    Xs.transaction xsc (fun h ->
++      Lwt.catch
++        (fun () ->
++          Xs.read h (backend / "state")
++          >>= fun was ->
++          if Xen_os.Device_state.of_string was = state then return ()
++          else Xs.write h (backend / "state") (Xen_os.Device_state.to_string state))
++        (function
++          | Xs_protocol.Enoent _ -> return ()
++          | e ->
++            Log.warn (fun f -> f "Error writing the state of %S: %a" backend Fmt.exn e);
++            return ()))
++
++  (* Walk the backend out of a connection as Linux's does, for a frontend
++     found in state [was]. One that is Closing waits for our Closing before
++     it goes to Closed. One that is neither has to be asked: it is done when
++     it has closed, or has begun anew. *)
++  let close_backend id was =
++    let open Xen_os.Device_state in
++    begin
++      if was = Closed then return ()
++      else
++        set_backend_state id Closing >>= fun () ->
++        wait_frontend id (fun state -> state <> was && state <> Closing) >|= ignore
++    end
++    >>= fun () ->
++    set_backend_state id Closed
++
++  let read_frontend_configuration id =
++    frontend id
++    >>= fun frontend ->
++    Xs.make ()
++    >>= fun xsc ->
++    let open Xen_os.Device_state in
++    let rec handshake () =
++      wait_frontend id (function Initialised | Connected | Closing | Closed -> true | _ -> false)
++      >>= function
++      | (Closing | Closed) as was ->
++        (* InitWait only once the frontend has left Closed: Windows' would
++           take it for another connection to close. *)
++        close_backend id was >>= fun () ->
++        wait_frontend_ready id >>= fun () ->
++        set_backend_state id InitWait >>= handshake
++      | _ -> return ()
++    in
++    handshake () >>= fun () ->
+     Xs.(immediate xsc
+       (fun h ->
+         read h (frontend / "tx-ring-ref")
+@@ -313,9 +390,12 @@
+ 
+   let description = "Configuration information will be shared via Xenstore keys"
+ 
++  (* Patched for qubes-mirage-net: the wait can be cancelled, and gives its
++     watch back then. [protected]: a cancel must not get lost in the requests
++     before it. *)
+   let closing path =
+-    Xs.make ()
+-    >>= fun xsc ->
++    Lwt.protected (path >>= fun path -> Xs.make () >|= fun xsc -> (path, xsc))
++    >>= fun (path, xsc) ->
+     Xs.wait xsc (fun h ->
+         Lwt.try_bind
+           (fun () ->
+@@ -332,8 +412,8 @@
+           )
+     )
+ 
+-  let wait_for_frontend_closing id = frontend id >>= closing
+-  let wait_for_backend_closing id = backend id >>= closing
++  let wait_for_frontend_closing id = closing (frontend id)
++  let wait_for_backend_closing id = closing (backend id)
+ 
+   let disconnect_frontend id =
+     Xs.make ()
+@@ -344,19 +424,22 @@
+       write h (path / "state") Xen_os.Device_state.(to_string Closed)
+     ))
+ 
+-  (* See: https://github.com/mirage/xen/commit/546678c6a60f64fb186640460dfa69a837c8fba5 *)
++  (* Patched for qubes-mirage-net: this wrote Closed, waited for the frontend
++     to close, for ever if it did not, and removed our directory: a client
++     whose driver was loaded again stayed without a network. Now the vif can
++     be connected again. A frontend at Initialising waits for that already
++     (or never connected). The directory is dom0's to remove, or its owner's
++     when dom0 asks for that (Vif_removed: dom0 waits for our Closed). *)
+   let disconnect_backend id =
+-    Xs.make ()
+-    >>= fun xsc ->
+-    backend id
+-    >>= fun path ->
+-    Lwt.catch (fun () ->
+-        Xs.(immediate xsc (fun h -> write h (path / "state") Xen_os.Device_state.(to_string Closed))) >>= fun _ ->
+-        wait_for_frontend_closing id >>= fun () ->
+-        Xs.(immediate xsc (fun h -> rm h path))
+-      )
+-      (fun ex ->
+-         Log.warn (fun f -> f "XenStore error removing %S: %a" path Fmt.exn ex);
+-         Lwt.return_unit
+-      )
++    Lwt.catch
++      (fun () ->
++        wait_frontend id (fun _ -> true)
++        >>= function
++        | Xen_os.Device_state.Initialising -> return ()
++        | was -> close_backend id was)
++      (function
++        | Vif_removed -> set_backend_state id Xen_os.Device_state.Closed
++        | ex ->
++          Log.warn (fun f -> f "XenStore error closing %s: %a" (id_to_string id) Fmt.exn ex);
++          Lwt.return_unit)
+ end

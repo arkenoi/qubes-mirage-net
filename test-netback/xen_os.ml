@@ -139,9 +139,10 @@ module Eventchn = struct
   let init () = ()
   let to_int t = t
   let notify () _ = incr notifications
-  let bind_interdomain () _domid port = port
+  let bound = ref 0
+  let bind_interdomain () _domid port = incr bound; port
   let bind_unbound_port () _domid = 99
-  let unbind () _ = ()
+  let unbind () _ = decr bound
   let unmask () _ = ()
 end
 
