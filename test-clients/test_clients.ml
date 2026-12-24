@@ -436,7 +436,7 @@ let one_address () =
   let ip = Ipaddr.V4.of_string_exn "10.137.0.5" and other = Ipaddr.V4.of_string_exn "10.137.0.6" in
   (* Netcore.Client_eth: one link for an address, and never one over another *)
   let receives : (Ipaddr.V4.t * string) list ref = ref [] and sends = ref [] and clashes = ref 0 in
-  let connect ?(ip = ip) name =
+  let connect ?(ip = ip) ?(place = Address.new_place ()) name =
     let gain () =
       if List.mem_assoc ip !receives then incr clashes;
       receives := (ip, name) :: !receives;
@@ -446,7 +446,7 @@ let one_address () =
       receives := List.filter (( <> ) (ip, name)) !receives;
       sends := List.filter (( <> ) name) !sends
     in
-    let h = Address.take addresses ip ~name ~gain ~lose in
+    let h = Address.take addresses ip place ~name ~gain ~lose in
     fun () -> Address.release addresses ip h
   in
   let shown () =
@@ -472,8 +472,18 @@ let one_address () =
   last_ends ();
   check "of three, the newest left" (is [ "another"; "new" ]) "%s" (shown ());
   new_ends ();
+  (* a vif that has connected before keeps its place among them *)
+  let place = Address.new_place () in
+  let first_ends = connect ~place "first" in
+  let second_ends = connect "second" in
+  first_ends ();
+  let first_ends = connect ~place "first" in
+  check "one that comes back takes it from no newer one" (is [ "another"; "second" ]) "%s" (shown ());
+  second_ends ();
+  check "but has it after that one" (is [ "another"; "first" ]) "%s" (shown ());
+  first_ends ();
   another_ends ();
-  check "all gone" (is [] && !addresses = Address.Map.empty) "%s" (shown ());
+  check "all gone" (is [] && Address.Map.is_empty addresses.holders) "%s" (shown ());
   check "never two at a time" (!clashes = 0) "%d times" !clashes
 
 let () =

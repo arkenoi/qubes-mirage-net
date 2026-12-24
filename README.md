@@ -841,8 +841,9 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   XenStore directory; it is removed here only when dom0 takes the vif away
   and waits for that, a second after our `Closed`. Of several vifs with one
   address (an HVM and its stub domain, a qube started again before its old
-  vif is gone) the one connected last has it, to send and to receive; when
-  it ends, the one connected last of the others (`unikernel/address.ml`).
+  vif is gone) the one that came last has it, to send and to receive; when
+  it ends, the one that came last of the others. One that closes and
+  connects again keeps its place (`unikernel/address.ml`).
   The Qubes firewall rules for each client come from QubesDB
   (`/qubes-firewall/<ip>`) and are re-read on change.
   NAT uses the uplink address. DNS sent to the virtual resolvers
@@ -1366,7 +1367,7 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   pauses, and no ring, event channel, watch or sleep left over, also when
   a step of the teardown fails (the netback without the last patch,
   connected once: 17 of 28 checks fail). And who has an address that
-  several vifs come with (`unikernel/address.ml`): 8 checks. Then the
+  several vifs come with (`unikernel/address.ml`). Then the
   client side as a whole: `unikernel/clients.ml` with the real `netcore/`
   on a card whose wire the test holds. A client's datagram goes to the
   LAN, a connection that ends leaves nothing in the router, and of two

@@ -112,6 +112,11 @@ let two_vifs r5 =
   let p5 = port_on_the_lan 5 r5 in
   check "a second vif with its address has it, both ways" (p6 <> None && p5 = None && receiver () = 6)
     "the new one %s, the old one %s; the answers to dom%d" (shown p6) (shown p5) (receiver ());
+  close 5;
+  let r5 = connect 5 in
+  let p5 = port_on_the_lan 5 r5 and p6 = port_on_the_lan 6 r6 in
+  check "the first closes and comes back: that takes nothing from the second" (p6 <> None && p5 = None && receiver () = 6)
+    "the new one %s, the old one %s; the answers to dom%d" (shown p6) (shown p5) (receiver ());
   close 6;
   let p5 = port_on_the_lan 5 r5 in
   check "it closes: the first has it again" (p5 <> None && receiver () = 5) "%s; the answers to dom%d" (shown p5) (receiver ())

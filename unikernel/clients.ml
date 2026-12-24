@@ -218,7 +218,7 @@ let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qube
   Lwt.pick [ qubesdb_updater; listener ]
 
 (* A client vif's frontend has connected (Client_vif) *)
-let add_client ~router ~resolver ~addresses vif client_ip qubesDB backend ~cleanup_tasks =
+let add_client ~router ~resolver ~addresses ~place vif client_ip qubesDB backend ~cleanup_tasks =
   let domid = vif.Dao.ClientVif.domid in
   ClientEth.connect backend >>= fun eth ->
   let client_mac = Netback.frontend_mac backend in
@@ -234,7 +234,7 @@ let add_client ~router ~resolver ~addresses vif client_ip qubesDB backend ~clean
     iface#set_has_address false;
     Router.remove_client router link
   in
-  let holder = Address.take addresses client_ip ~name:iface#log_header ~gain ~lose in
+  let holder = Address.take addresses client_ip place ~name:iface#log_header ~gain ~lose in
   Cleanup.on_cleanup cleanup_tasks (fun () -> Address.release addresses client_ip holder);
   conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qubesDB
 
@@ -256,7 +256,8 @@ let wait_clients ~router ~resolver qubesDB =
       if not (Dao.VifMap.mem key !clients) then begin
         Log.info (fun f -> f "add client vif %a with IP %a" Dao.ClientVif.pp key Ipaddr.V4.pp ipaddr);
         let client, served =
-          Client_vif.serve key ~accept_gso:(client_gso ()) (add_client ~router ~resolver ~addresses key ipaddr qubesDB)
+          Client_vif.serve key ~accept_gso:(client_gso ())
+            (add_client ~router ~resolver ~addresses ~place:(Address.new_place ()) key ipaddr qubesDB)
         in
         clients := Dao.VifMap.add key client !clients;
         (* dom0 can make the vif again before we have seen that it was gone *)
