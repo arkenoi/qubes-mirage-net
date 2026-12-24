@@ -50,6 +50,12 @@
 # (up to LQ_MIRAGE_NET_HALT_TIME, 60 seconds, then kills it) before it
 # starts it: a qube going down reads as running, and would not be started
 # again. Not if core-net serves a running qube: then it was not going down.
+# A question to qubesd that fails (dom0 restarts it in an update) is asked
+# up to 3 times, a second apart, and is never taken for a "no". Without an
+# answer, also when qubesd says nothing about one qube (which is named then),
+# switch, try and uninstall change nothing and rollback moves no qube; each
+# says what to type next. switch and try look again once "Proceed?" is
+# answered: if core-net's qubes are not the ones shown, nothing is switched.
 # Once core-net-u has started, switch and try turn ASPM L1.2 off on the
 # NIC's PCIe link (the I226 drops frames while its link wakes from it; a
 # guest cannot change it), and put a drop-in in
@@ -99,7 +105,8 @@
 # answering), unless keep or rollback came first. If its rollback fails,
 # it tries twice more, LQ_MIRAGE_NET_RETRY (60) seconds apart, and tells
 # dom0's desktop how each attempt went. A rollback that cannot begin (qubesd
-# does not answer, or its list cannot be saved) moves no qube and exits 3.
+# does not answer, or not about every qube, or its list cannot be saved)
+# moves no qube and exits 3.
 # One that a failed switch or try began is tried 5 times, 15 seconds
 # apart, however it failed: the switch may have left qubes without a netvm.
 # After that a trial's watcher goes on trying, as above.
@@ -139,8 +146,9 @@
 # Suspend: the unikernel cannot suspend itself, and qubesd's suspend hook
 # (qubes-suspend.service) suspends or pauses every running qube. switch,
 # try and keep write lq-mirage-net-suspend.service, ordered before it: VM is
-# halted before dom0 suspends and, after resume (systemd stops the two units
-# in reverse order: once qubesd has resumed the other qubes), started again,
+# halted before dom0 suspends (also if qubesd does not say whether it runs)
+# and, after resume (systemd stops the two units in reverse order: once
+# qubesd has resumed the other qubes), started again,
 # ASPM L1.2 turned off again, and the mirage firewalls it serves restarted
 # (as after rollback). During a trial a suspend rolls back first, and the
 # hook stays (check says so). LQ_MIRAGE_NET_SUSPEND=none: no such hook.
@@ -149,6 +157,8 @@
 # EXPERIMENTAL. Written in an AppVM; NOT YET RUN on a real dom0.
 set -euo pipefail
 
+# for the messages: "$0 ${CMD} again"
+CMD=${1:-}
 KERNEL=${LQ_MIRAGE_NET_KERNEL:-mirage-net}
 KDIR=${LQ_MIRAGE_NET_KDIR:-/var/lib/qubes/vm-kernels/${KERNEL}}
 VM=${LQ_MIRAGE_NET_VM:-core-net-u}
@@ -347,6 +357,40 @@ pci_assign() {
     fi
 }
 
+# Questions to qubesd. One that fails is no answer: qvm-check exits 1 for a
+# "no" and for a qubesd that does not answer (restarted by a dom0 update,
+# say) alike, and qvm-ls prints "-" for what it was not told, as for "none".
+# So they are asked up to 3 times, a second apart, and what is not known
+# then is told from a "no".
+
+# What COMMAND... prints; 1 if it failed each time
+ask() {
+    local i out
+    for i in 1 2 3; do
+        [ "${i}" = 1 ] || sleep 1
+        if out=$("$@" 2>/dev/null); then printf '%s\n' "${out}"; return 0; fi
+    done
+    return 1
+}
+# QUBE's state, in Q_NOW, from one answer: what qvm-ls calls it (Running,
+# Halted, Halting, Paused, ...), "gone" (there is no such qube), "unknown"
+# (qubesd lists it, but says no state), or "" (no answer)
+Q_NOW=""
+ask_state() {
+    local i list
+    for i in 1 2 3; do
+        [ "${i}" = 1 ] || sleep 1
+        Q_NOW=""
+        list=$(qvm-ls --raw-data --fields NAME,STATE 2>/dev/null) && [ -n "${list}" ] || continue
+        Q_NOW=$(awk -F'|' -v n="$1" '($1 "") == n {s = $2; f = 1} END {print (f ? s : "gone")}' <<< "${list}")
+        case "${Q_NOW}" in ""|-|NA) Q_NOW=unknown ;; *) return 0 ;; esac
+    done
+    return 0
+}
+# Does QUBE run (a qube going down does)? Is there such a qube? 0 yes, 1 no, 2 not known
+is_running() { ask_state "$1"; case "${Q_NOW}" in ""|unknown) return 2 ;; Halted|gone) return 1 ;; esac; }
+is_there() { ask_state "$1"; case "${Q_NOW}" in "") return 2 ;; gone) return 1 ;; esac; }
+
 # NAME is a line of stdin, or the first field of one (qvm-ls --raw-data),
 # compared as it is. To the end: with grep -q, which stops at the first
 # match, what still writes a long list fails, and pipefail makes that a "no".
@@ -356,31 +400,94 @@ clients_of() {
     qvm-ls --raw-data --fields NAME,NETVM | awk -F'|' -v n="$1" '$2 == n {print $1}'
 }
 
-# Every qube, a line each: NAME|STATE|XID|PROVIDES_NETWORK|KERNEL|NETVM ("-":
-# none); 1 if qubesd does not answer. All that a decision needs from one
-# answer: of several questions one may fail, as while qubesd restarts, and
-# that reads as "not running", "no firewall" or "no netvm".
+# Every qube, in QUBES, a line each: NAME|STATE|XID|PROVIDES_NETWORK|KERNEL|
+# NETVM|CLASS ("-": none). All that a decision needs from one answer: of
+# several questions one may fail, as while qubesd restarts, and that reads as
+# "not running", "no firewall" or "no netvm". 1 if qubesd did not answer, or
+# not about every qube: for one that it says nothing about, qvm-ls prints "-"
+# in the netvm's column too, as for "none". PROVIDES_NETWORK tells the two
+# apart: True or False in every answer (dom0 and a RemoteVM have none).
+# Then QUBES is what there was of it, and UNREAD names those qubes.
+QUBES="" UNREAD=""
 all_qubes() {
-    local list
-    list=$(qvm-ls --raw-data --fields NAME,STATE,XID,PROVIDES_NETWORK,KERNEL,NETVM 2>/dev/null) && [ -n "${list}" ] || return 1
-    printf '%s\n' "${list}"
+    local i
+    for i in 1 2 3; do
+        [ "${i}" = 1 ] || sleep 1
+        UNREAD=""
+        QUBES=$(qvm-ls --raw-data --fields NAME,STATE,XID,PROVIDES_NETWORK,KERNEL,NETVM,CLASS 2>/dev/null) || QUBES=""
+        [ -n "${QUBES}" ] || continue
+        UNREAD=$(awk -F'|' '$4 != "True" && $4 != "False" && $7 != "AdminVM" && $7 != "RemoteVM" {printf "%s ", $1}' <<< "${QUBES}")
+        [ -n "${UNREAD}" ] || return 0
+    done
+    return 1
+}
+# QUBE's property PROP asked for by itself, into column COL of QUBES; 1 (and
+# QUBE in UNREAD) without an answer
+fill_in() {
+    local v
+    v=$(ask qvm-prefs -- "$1" "$3") || { UNREAD+="$1 "; return 1; }
+    [ -n "${v}" ] && [ "${v}" != None ] || return 0
+    QUBES=$(awk -F'|' -v OFS='|' -v n="$1" -v c="$2" -v v="${v}" '($1 "") == n {$c = v} 1' <<< "${QUBES}")
+}
+# all_qubes, and every "-" in the netvm's column is a "none": qubesd can fail
+# to tell a qube's netvm alone. One question about all of them, which names
+# those that are networked after all; each of these is then asked for by
+# itself. Likewise the kernel of a qube on VM or OLD that provides network:
+# is it a mirage firewall? The caller moves QUBES anyway: no answer about
+# those is a "none".
+all_netvms() {
+    local i q v provides="" others="" out
+    all_qubes || return 1
+    while IFS='|' read -r q _ _ v _; do
+        case " ${VM} ${OLD} " in *" ${q} "*) continue ;; esac   # they have none
+        # (one that provides network is always "networked")
+        if [ "${v}" = True ]; then provides+=" ${q}"; else others+=" ${q}"; fi
+    done < <(awk -F'|' '$6 == "-" && ($4 == "True" || $4 == "False")' <<< "${QUBES}")
+    for i in 1 2 3; do
+        [ -n "${others}" ] || break
+        [ "${i}" = 1 ] || sleep 1
+        # exit 1: "None of qubes: networked", or no answer
+        out=$(qvm-check --networked ${others} 2>&1) || true
+        grep -q ': networked$' <<< "${out}" || continue
+        others=$(sed -n '/None of /d; s/^\(.* \)\{0,1\}\([^ ]*\): networked$/\2/p' <<< "${out}")
+        break
+    done
+    for q in ${provides} ${others}; do
+        fill_in "${q}" 6 netvm && continue
+        case " $* " in *" ${q} "*) UNREAD="" ;; *) return 1 ;; esac
+    done
+    for q in $(awk -F'|' -v a="${VM}" -v b="${OLD}" '$4 == "True" && $5 == "-" && ($6 == a || $6 == b) {print $1}' <<< "${QUBES}"); do
+        fill_in "${q}" 5 kernel || return 1
+    done
+}
+# Why there was no whole answer (all_qubes, all_netvms), for a message
+no_list() {
+    if [ -n "${UNREAD}" ]; then
+        echo "qubesd gives no answer about ${UNREAD% } (qvm-prefs ${UNREAD%% *} tells more)"
+    else
+        echo "could not list the qubes (does qubesd answer?)"
+    fi
 }
 # The qubes of LIST (all_qubes) with the netvm NETVM
 clients_in() { awk -F'|' -v n="$2" '$6 == n {print $1}' <<< "$1"; }
 # QUBE as LIST has it: Q_STATE is what qvm-ls calls it (Running, Halted,
 # Halting, Paused, ...), "gone" if LIST has no such qube, "unknown" if LIST is
-# empty (qubesd did not answer) or says nothing about its state; Q_XID, "-" if
-# not known (-1: it stopped meanwhile); Q_NETVM; and Q_FW, its kernel if it is
-# a mirage firewall (provides_network, and "mirage" in the kernel's name),
-# else empty
+# empty (qubesd did not answer) or says nothing about its state, or nothing
+# but that of one that is not halted; Q_XID, "-" if not known (-1: it stopped
+# meanwhile); Q_NETVM; and Q_FW, its kernel if it is a mirage firewall
+# (provides_network, and "mirage" in the kernel's name), else empty
 look_up() {
     local line net kernel
     Q_STATE=unknown; Q_XID=-; Q_NETVM=""; Q_FW=""
     [ -n "$1" ] || return 0
     line=$(awk -F'|' -v n="$2" '($1 "") == n' <<< "$1")
     if [ -z "${line}" ]; then Q_STATE=gone; return 0; fi
-    IFS='|' read -r _ Q_STATE Q_XID net kernel Q_NETVM <<< "${line}"
-    case "${Q_STATE}" in ""|-|NA) Q_STATE=unknown ;; esac
+    IFS='|' read -r _ Q_STATE Q_XID net kernel Q_NETVM _ <<< "${line}"
+    case "${Q_STATE} ${net}" in
+        " "*|"- "*|"NA "*) Q_STATE=unknown ;;
+        "Halted "*|*" True"|*" False") ;;
+        *) Q_STATE=unknown ;;
+    esac
     [ "${Q_XID}" != -1 ] || Q_XID=-
     [ "${Q_NETVM}" != - ] || Q_NETVM=""
     case "${net} ${kernel}" in "True "*mirage*) Q_FW=${kernel} ;; esac
@@ -419,14 +526,15 @@ sbdf_of() {
 
 # dom0's PCI devices as qvm-pci names them; 1 if qvm-pci list fails
 qvm_ids() {
-    local out; out=$(qvm-pci list 2>/dev/null) || return 1
+    local out; out=$(ask qvm-pci list) || return 1
     echo "${out}" | awk '$1 ~ /^dom0:/ {print $1}' | sort -u
 }
 
-# DEV as this dom0's qvm-pci names it (the device with the same SBDF)
+# DEV as this dom0's qvm-pci names it (the device with the same SBDF);
+# nothing if it lists no such device, 1 if qvm-pci list fails
 qvm_id_of() {
     local s id ids; s=$(sbdf_of "$1"); [ -n "${s}" ] || return 0
-    ids=$(qvm_ids) || return 0
+    ids=$(qvm_ids) || return 1
     for id in ${ids}; do
         if [ "$(sbdf_of "${id}")" = "${s}" ]; then echo "${id}"; return 0; fi
     done
@@ -592,28 +700,42 @@ hook_lock() {
     LOCK_WAIT=${HOOK_LOCK_S} lock && return 0
     echo "$1: another lq-mirage-net command held the lock for ${HOOK_LOCK_S} s: going on without it" >&2 || true
 }
+# VM down, for a suspend or after one (WHEN: suspend or resume)
+halt_vm() {
+    run qvm-shutdown --wait --force --timeout "${HALT_S}" "${VM}" || run qvm-kill "${VM}" \
+        || echo "$1: ${VM} would not stop" >&2 || true
+}
 cmd_sleep_pre() {
-    local list
+    local r=0
     hook_lock suspend
     if [ -e "${TRIALF}" ]; then
         echo "suspend: a trial is under way: back to ${OLD} first" || true
         IN_SLEEP_HOOK=1
-        ( trap '' INT TERM HUP PIPE; set +e; cmd_rollback ) || true
-        return 0
+        if ( trap '' INT TERM HUP PIPE; set +e; cmd_rollback ); then return 0; fi
+        # VM must not run into the suspend all the same. No mark: after
+        # resume the trial's watcher sees that it stopped, and rolls back
+        is_running "${VM}" || r=$?
+        [ "${r}" != 1 ] || return 0
+        echo "suspend: not back on ${OLD} (above): halting ${VM} all the same; after resume the trial's watcher rolls back, or type: $0 rollback" >&2 || true
+    else
+        sudo rm -f "${SLEEP_MARK}" || true
+        # whether VM runs, and who is behind it, from one answer. "Not
+        # running" only if qubesd says so: VM cannot take a suspend
+        all_qubes || true
+        look_up "${QUBES}" "${VM}"
+        case "${Q_STATE}" in
+            Halted|gone)
+                echo "suspend: ${VM} is not running: nothing to do" || true
+                return 0 ;;
+            unknown) echo "suspend: qubesd does not say whether ${VM} runs: halting it all the same" >&2 || true ;;
+        esac
+        # before the halt: resume starts it again even if the halt fails half-way,
+        # and the mirage firewalls, even if qubesd does not list them then
+        sudo touch "${SLEEP_MARK}" || true
+        note_fws "${QUBES}" $(clients_in "${QUBES}" "${VM}") || true
+        echo "suspend: halting ${VM}; the qubes behind it are without network until resume" || true
     fi
-    sudo rm -f "${SLEEP_MARK}" || true
-    if ! qvm-check --quiet --running "${VM}" 2>/dev/null; then
-        echo "suspend: ${VM} is not running: nothing to do" || true
-        return 0
-    fi
-    # before the halt: resume starts it again even if the halt fails half-way,
-    # and the mirage firewalls, even if qubesd does not list them then
-    sudo touch "${SLEEP_MARK}" || true
-    if list=$(all_qubes); then note_fws "${list}" $(clients_in "${list}" "${VM}") || true; fi
-    echo "suspend: halting ${VM}; the qubes behind it are without network until resume" || true
-    if ! run qvm-shutdown --wait --force --timeout "${HALT_S}" "${VM}"; then
-        run qvm-kill "${VM}" || echo "suspend: ${VM} would not stop" >&2 || true
-    fi
+    halt_vm suspend
     return 0
 }
 
@@ -629,12 +751,19 @@ cmd_sleep_post() {
         return 0
     fi
     sudo rm -f "${SLEEP_MARK}" || true
-    if qvm-check --quiet --running "${OLD}" 2>/dev/null; then
+    # (no answer: VM is started all the same; it cannot while OLD has the NIC)
+    if is_running "${OLD}"; then
         echo "resume: ${OLD} is running: ${VM} not started" >&2 || true
         return 0
     fi
+    # one that would not halt before the suspend (qubesd did not answer, say)
+    # went through it with the NIC, whose state is lost
+    if is_running "${VM}"; then
+        echo "resume: ${VM} was not halted before the suspend: restarting it" || true
+        halt_vm resume
+    fi
     for i in 1 2 3; do
-        if qvm-check --quiet --running "${VM}" 2>/dev/null || start_limited "${VM}"; then up=1; break; fi
+        if { [ "${i}" != 1 ] && is_running "${VM}"; } || start_limited "${VM}"; then up=1; break; fi
         echo "resume: ${VM} did not start (try ${i} of 3)" >&2 || true
         [ "${i}" = 3 ] || sleep 10
     done
@@ -643,10 +772,15 @@ cmd_sleep_post() {
         return 0
     fi
     echo "resume: ${VM} started again" || true
-    nics=$(find_nic 2>/dev/null) || nics=""
-    for d in ${nics}; do aspm_l12_off "$(sbdf_of "${d}")"; done
+    if nics=$(find_nic 2>/dev/null); then
+        for d in ${nics}; do aspm_l12_off "$(sbdf_of "${d}")"; done
+    elif [ "${ASPM_MODE}" != keep ]; then
+        echo "resume: ASPM L1.2 left as it is (qvm-pci list failed): $0 aspm turns it off" >&2 || true
+    fi
     RESTART_WHY="${VM}'s restart after resume"
-    restart_mirage_fws $(clients_of "${VM}" 2>/dev/null)
+    all_netvms || echo "resume: $(no_list); a mirage firewall behind ${VM} that is not restarted now needs it: qvm-shutdown --wait --force, then qvm-start it" >&2 || true
+    note_fws "${QUBES}" $(clients_in "${QUBES}" "${VM}") || true
+    restart_mirage_fws
     return 0
 }
 
@@ -683,7 +817,7 @@ cmd_check() {
     if [ -e "${DROPIN}" ]; then echo "== ${DROPIN}: turns ASPM L1.2 off when ${VM} autostarts"; fi
     if [ -e "${SLEEP_UNIT}" ]; then
         echo "== ${SLEEP_UNIT}: ${VM} halted before dom0 suspends, started again on resume"
-        if [ ! -e "${TRIALF}" ] && [ "$(qvm-prefs "${VM}" autostart 2>/dev/null)" != True ]; then
+        if [ ! -e "${TRIALF}" ] && [ "$(qvm-prefs "${VM}" autostart 2>/dev/null)" = False ]; then
             echo "   (left by a suspend that ended a trial, or a switch that did not finish: $0 rollback removes it)"
         fi
     fi
@@ -726,9 +860,8 @@ warn_switched() {
                     "($(switched_rule | tr -s ' ')); install, or rollback then switch, rewrites it" >&2
         return 0
     fi
-    qvm-check --quiet "${VM}" 2>/dev/null || return 0
     if [ "$(qvm-prefs "${VM}" autostart 2>/dev/null)" = True ] \
-        || { qvm-check --quiet --running "${VM}" 2>/dev/null && ! qvm-check --quiet --running "${OLD}" 2>/dev/null; }; then
+        || { is_running "${VM}" && ! is_running "${OLD}" && [ "${Q_NOW}" = Halted ]; }; then
         echo "warning: ${VM} stands in for ${OLD}, but ${SWITCHED} is missing:" \
              "${TOR}'s liteqube.WifiRequestAP at its boot would try to start ${OLD}." \
              "rollback, then switch, writes it; its one rule: $(switched_rule | tr -s ' ')" >&2
@@ -771,7 +904,10 @@ cmd_install() {
     run sudo install -m 0644 "${tmp}/vmlinuz" "${tmp}/initramfs" "${tmp}/modules.img" "${KDIR}/"
     rm -rf "${tmp}"; trap - EXIT
 
-    if ! qvm-check --quiet "${VM}" 2>/dev/null; then
+    local there=0 cur=""
+    is_there "${VM}" || there=$?
+    [ "${there}" != 2 ] || die "qubesd does not say whether ${VM} exists: the kernel is in place, the qube as it was; $0 ${CMD} again"
+    if [ "${there}" = 1 ]; then
         [ -z "${NAME}" ] || KOPTS=$(with_net_name "${KOPTS}" "${NAME}")
         run qvm-create --class StandaloneVM --label "${LABEL}" \
             --property virt_mode=hvm --property kernel="${KERNEL}" \
@@ -782,9 +918,13 @@ cmd_install() {
             "${VM}"
     else
         # an update: kernelopts as they are, unless given or empty (the
-        # stubdomain boots no kernel without them)
-        local cur; cur=$(qvm-prefs "${VM}" kernelopts 2>/dev/null || true)
-        [ -n "${LQ_MIRAGE_NET_KERNELOPTS:+set}" ] || [ -z "${cur}" ] || KOPTS=${cur}
+        # stubdomain boots no kernel without them). No answer is not "empty":
+        # a static address would go
+        if [ -z "${LQ_MIRAGE_NET_KERNELOPTS:+set}" ]; then
+            cur=$(ask qvm-prefs -- "${VM}" kernelopts) \
+                || die "could not read ${VM}'s kernelopts (does qubesd answer?): the kernel is in place, the qube as it was; $0 ${CMD} again"
+            [ -z "${cur}" ] || KOPTS=${cur}
+        fi
         [ -z "${NAME}" ] || KOPTS=$(with_net_name "${KOPTS}" "${NAME}")
         run qvm-prefs --quiet --set "${VM}" kernel "${KERNEL}"
         # "--": qvm-prefs takes a value that starts with "--" and has no
@@ -811,9 +951,9 @@ cmd_install() {
         echo "# ${VM}'s connection notifications, as liteqube allows ${OLD}'s."
         echo "liteqube.SignalWifi  *  ${VM}  dom0  allow"
         echo "liteqube.Error  *  ${VM}  dom0  allow"
-        if qvm-check --quiet "${TOR}" 2>/dev/null; then
-            echo "liteqube.TorSetAP  *  ${VM}  ${TOR}  allow autostart=no"
-        fi
+        # (no answer: the rule is written; it does no harm without that qube)
+        there=0; is_there "${TOR}" || there=$?
+        [ "${there}" = 1 ] || echo "liteqube.TorSetAP  *  ${VM}  ${TOR}  allow autostart=no"
         # @anyvm does not match dom0
         echo "liteqube.TorSetAP  *  ${VM}  @adminvm  deny notify=no"
         echo "liteqube.TorSetAP  *  ${VM}  @anyvm  deny notify=no"
@@ -841,9 +981,10 @@ cmd_install() {
 }
 
 # Until VM reports a link and an address (liteqube.NetStatus), at most WAIT
-# seconds; 1 at once if it reports a failure or stops running.
+# seconds; 1 at once if it reports a failure, or if qubesd says twice in a
+# row that it does not run.
 wait_healthy() {
-    local deadline=$((SECONDS + WAIT)) s=""
+    local deadline=$((SECONDS + WAIT)) s="" down=0
     while [ "${SECONDS}" -lt "${deadline}" ]; do
         s=$(netstatus)
         case "${s}" in
@@ -851,7 +992,8 @@ wait_healthy() {
             *link=down*|*"uplink=[none]"*) ;;
             link=*) echo "${VM}: ${s}"; return 0 ;;
         esac
-        qvm-check --quiet --running "${VM}" 2>/dev/null || { echo "${VM} is not running" >&2; return 1; }
+        if vm_stopped; then down=$((down + 1)); else down=0; fi
+        [ "${down}" -lt 2 ] || { echo "${VM} is not running" >&2; return 1; }
         sleep 3
     done
     echo "${VM}: no link and address after ${WAIT}s; last status: ${s:-none}" >&2
@@ -885,41 +1027,46 @@ switch_over() {
 # then tests.
 cmd_switch() { switch_common switch "$@"; }
 
-# Refuses (dies) unless nothing stands in for OLD: no trial, VM halted
-# (with "absent-ok": or not created yet, as install will)
+# Refuses (dies) unless nothing stands in for OLD: no trial, VM halted (with
+# "absent-ok": or not created yet, as install will), and no qube on it. The
+# list that says so stays in QUBES ("sure": all_netvms, before a change).
 switch_ready() {
-    if ! qvm-check --quiet "${VM}" 2>/dev/null; then
-        [ "${1:-}" = absent-ok ] || die "${VM} does not exist; run install first"
-    fi
+    local mine read=all_qubes
     if [ -e "${TRIALF}" ]; then
         trial_this_boot || die "a trial was under way when dom0 restarted ($(trial_get token)): $0 rollback first"
         die "a trial is under way: $0 keep, or $0 rollback (then try again)"
     fi
-    if qvm-check --quiet --running "${VM}" 2>/dev/null; then
-        die "${VM} is running already (switched before?); $0 rollback goes back to ${OLD}"
-    fi
+    [ "${1:-}" != sure ] || read=all_netvms
+    "${read}" || die "$(no_list): nothing switched; $0 ${CMD} again"
+    look_up "${QUBES}" "${VM}"
+    case "${Q_STATE}" in
+        Halted) ;;
+        gone) [ "${1:-}" = absent-ok ] || die "${VM} does not exist; run install first" ;;
+        unknown) die "qubesd does not say whether ${VM} runs: nothing switched; $0 ${CMD} again" ;;
+        *) die "${VM} is running already (switched before?); $0 rollback goes back to ${OLD}" ;;
+    esac
+    mine=$(clients_in "${QUBES}" "${VM}")
+    [ -z "${mine}" ] || die "these qubes use ${VM} already: $(echo ${mine}); $0 rollback first"
 }
 
 switch_common() {
     local mode=$1; shift
     switch_ready
-    local dev=${1:-${DEV}} clients mine ok qid dvm list halted stale
-    mine=$(clients_of "${VM}")
-    [ -z "${mine}" ] || die "these qubes use ${VM} already: $(echo ${mine}); $0 rollback first"
+    local dev=${1:-${DEV}} clients now ok qid dvm list halted stale
+    clients=$(clients_in "${QUBES}" "${OLD}")
     [ ! -e "${STATE}/clients" ] \
         || die "an earlier switch did not finish (${STATE}/clients lists the qubes it moved): $0 rollback first"
     if [ -z "${dev}" ]; then
-        dev=$(find_nic) || die "qvm-pci list failed"
+        dev=$(find_nic) || die "qvm-pci list failed (does qubesd answer?): nothing switched; $0 ${CMD} again"
         [ "$(echo "${dev}" | wc -w)" = 1 ] \
             || die "found NIC(s) '$(echo ${dev})': name one: $0 switch DEV, or LQ_MIRAGE_NET_DEV=DEV $0 try (as qvm-pci list names it)"
     fi
     check_dev "${dev}" || die "not switching"
-    qid=$(qvm_id_of "${dev}")
+    qid=$(qvm_id_of "${dev}") || die "qvm-pci list failed (does qubesd answer?): nothing switched; $0 ${CMD} again"
     [ -n "${qid}" ] || die "${dev}: qvm-pci lists no such device; name it as qvm-pci list does"
     [ "${qid}" = "${dev}" ] || { echo "${dev} is ${qid} for this dom0's qvm-pci"; dev=${qid}; }
     local how="" restarts=""
     [ "${NO_STRICT_RESET}" = "True" ] && how=", no-strict-reset as liteqube sets for ${OLD} (LQ_NET_NO_STRICT_RESET=False: require a reset)"
-    clients=$(clients_of "${OLD}")
     [ -n "${clients}" ] || die "no qube uses ${OLD} as its netvm: nothing to switch"
     cat <<EOT
 About to:
@@ -944,15 +1091,20 @@ EOT
     echo "  - if anything fails after the first disconnect: back to ${OLD}"
     read -r -p "Proceed? [y/N] " ok
     [ "${ok}" = y ] || [ "${ok}" = Y ] || die "nothing done"
+    # the question may have stood for long: all of it again, before anything
+    # changes. Moved are the qubes that were named, nobody else, and no one
+    # who has another netvm by now. (note_fws takes this list too.)
+    switch_ready sure
+    list=${QUBES}
+    now=$(clients_in "${list}" "${OLD}")
+    [ "${now}" = "${clients}" ] \
+        || die "the qubes on ${OLD} changed while the question stood: named were $(echo ${clients}), now they are $(echo ${now:-none}); nothing switched; $0 ${CMD} again"
     if assigned_to "${VM}" "${dev}"; then
         echo "${dev} is assigned to ${VM} already"
     else
         pci_assign "${VM}" "${dev}"
     fi
     sudo mkdir -p "${STATE}"
-    # for note_fws: before any of them is without a network
-    list=$(all_qubes) \
-        || die "qvm-ls failed (does qubesd answer?): nothing switched (${dev} stays assigned to ${VM} as well)"
     # the watcher, before the first client is disconnected: no trial without it
     [ "${mode}" = switch ] || trial_start "${dev}" \
         || die "the trial's watcher did not start: nothing switched (${dev} stays assigned to ${VM} as well)"
@@ -1026,11 +1178,16 @@ autostart_to_vm() {
 # A new trial's marker and watcher (try, before the first disconnect).
 # The trial's time is set again once the clients are connected.
 trial_start() {
-    local dev=$1 token sbdf p
+    local dev=$1 token sbdf p faults=""
     token=$(cat /proc/sys/kernel/random/uuid) || return 1
     sbdf=$(sbdf_of "${dev}")
-    # the NIC's DMA fault lines in xl dmesg now, for test to tell new ones
-    { [ -z "${sbdf}" ] || iommu_lines "${sbdf}"; } | sudo tee "${STATE}/faults-at-start" > /dev/null || return 1
+    # the NIC's DMA fault lines in xl dmesg now, for test to tell new ones;
+    # none saved if they could not be read: test cannot tell then
+    if [ -z "${sbdf}" ] || faults=$(iommu_lines "${sbdf}"); then
+        { [ -z "${faults}" ] || printf '%s\n' "${faults}"; } | sudo tee "${STATE}/faults-at-start" > /dev/null || return 1
+    else
+        sudo rm -f "${STATE}/faults-at-start" || return 1
+    fi
     printf '%s\n' "token=${token}" "boot_id=$(boot_id)" "started=$(date +%s)" "length=${TRIAL_S}" \
         "deadline=$(($(uptime_s) + TRIAL_S))" "ends=$(($(date +%s) + TRIAL_S))" \
         "dev=${dev}" "sbdf=${sbdf}" | trial_put || return 1
@@ -1050,10 +1207,16 @@ cmd_keep() {
     [ -e "${TRIALF}" ] || die "no trial is under way (switch moves to ${VM} for good without one)"
     trial_this_boot || die "dom0 restarted during the trial: $0 rollback, then try again"
     [ ! -e "${STATE}/clients" ] || die "the trial's switch did not finish (${STATE}/clients): $0 rollback"
-    qvm-check --quiet --running "${VM}" 2>/dev/null || die "${VM} is not running: nothing to keep; $0 rollback"
+    local r=0 still
+    still="still a trial (back to ${OLD} at about $(hhmm "$(trial_get ends)"))"
+    is_running "${VM}" || r=$?
+    [ "${r}" != 1 ] || die "${VM} is not running: nothing to keep; $0 rollback"
+    [ "${r}" != 2 ] || die "qubesd does not say whether ${VM} runs: ${still}; $0 keep again"
     if ! autostart_to_vm; then
-        run qvm-prefs --quiet --set "${OLD}" autostart True || true
-        die "${AUTOSTART_FAILED}: still a trial (back to ${OLD} at about $(hhmm "$(trial_get ends)"))"
+        # as before, and never both: they would race for the NIC
+        run qvm-prefs --quiet --set "${VM}" autostart False && run qvm-prefs --quiet --set "${OLD}" autostart True \
+            || AUTOSTART_FAILED+=", nor could it be put back (neither may start with dom0)"
+        die "${AUTOSTART_FAILED}: ${still}; $0 keep again"
     fi
     run sudo rm -f "${TRIALF}"
     suspend_hook
@@ -1070,7 +1233,10 @@ cmd_extend() {
     fi
     trial_this_boot || die "dom0 restarted during the trial: $0 rollback"
     [ ! -e "${STATE}/clients" ] || die "the trial's switch did not finish (${STATE}/clients): $0 rollback"
-    qvm-check --quiet --running "${VM}" 2>/dev/null || die "${VM} is not running: $0 rollback"
+    local r=0
+    is_running "${VM}" || r=$?
+    [ "${r}" != 1 ] || die "${VM} is not running: $0 rollback"
+    [ "${r}" != 2 ] || die "qubesd does not say whether ${VM} runs: the trial's end is as it was; $0 extend again"
     # a watcher first: the end moves only if one runs (it waits for this
     # command's lock before it looks at the end)
     if ! watcher_alive; then
@@ -1193,10 +1359,9 @@ start_watcher() {
     return 1
 }
 
-# VM has stopped: qubesd answers (the qube is there) and VM is not running.
-# A qvm-check that fails because qubesd does not answer (restarted by a
-# dom0 update, say) is not a stop.
-vm_stopped() { qvm-check --quiet "${VM}" 2>/dev/null && ! qvm-check --quiet --running "${VM}" 2>/dev/null; }
+# VM has stopped: qubesd says so. No answer (it is restarted by a dom0
+# update, say) is not a stop.
+vm_stopped() { local r=0; is_running "${VM}" || r=$?; [ "${r}" = 1 ]; }
 
 # A rollback is due (WHY: expired or stopped): the trial's time is up, or
 # VM has stopped
@@ -1311,7 +1476,11 @@ since_boot() { awk '/Solo5: Bindings version/ { n = 0 } { b[n++] = $0 } END { fo
 # "IO_PAGE_FAULT: SBDF ..." (not iommu=debug's map and unmap lines). Not
 # the first line: once Xen's console ring has wrapped (it drops bytes, not
 # lines), that is the tail of an older line, which would match no saved one.
-iommu_lines() { sudo xl dmesg 2>/dev/null | sed 1d | printable | grep -a -i -F -- "$1" | grep -a -i 'fault' || true; }
+# 1 if xl dmesg fails: that is not "no fault".
+iommu_lines() {
+    local d; d=$(sudo xl dmesg 2>/dev/null | printable) || return 1
+    sed 1d <<< "${d}" | grep -a -i -F -- "$1" | grep -a -i 'fault' || true
+}
 # Those lines on stdin that are not among the lines of file $1 (each line
 # of $1 matches one line once): new since $1 was saved, even if Xen's
 # console ring has dropped some of the old ones since. A new fault the
@@ -1321,20 +1490,25 @@ lines_not_in() { awk 'FILENAME == ARGV[1] { b[$0]++; next } { if (b[$0] > 0) b[$
 # Saves what shows how VM did, before a rollback stops it: NetStatus (gone
 # once it stops), its console since its boot, the stubdomain's log, xl
 # dmesg. In REPORTS/DATE-WHY-PID; the last REPORTS_KEEP are kept. Each
-# step may fail (a log not there yet) without ending it.
+# step may fail (a log not there yet) without ending it. CLIENTS: the qubes
+# on VM, if the caller knows them.
 collect() {
-    local why=$1 d old
+    local why=$1 d old r=0 runs=yes
+    shift
     d=${REPORTS}/$(date +%Y%m%d-%H%M%S)-${why}-$$
     sudo install -d -m 0755 -o "$(id -un)" "${REPORTS}" "${d}" || return 1
+    is_running "${VM}" || r=$?
+    case "${r}" in 1) runs=no ;; 2) runs="not known" ;; esac
     {
         echo "lq-mirage-net.sh evidence (${why}), $(date '+%F %T %z')"
-        echo "${VM}: running=$(qvm-check --quiet --running "${VM}" 2>/dev/null && echo yes || echo no)" \
+        echo "${VM}: running=${runs}" \
              "kernel=$(qvm-prefs "${VM}" kernel 2>/dev/null) kernelopts=$(qvm-prefs "${VM}" kernelopts 2>/dev/null)"
         echo "== ${KDIR}"; (cd "${KDIR}" 2>/dev/null && sha256sum vmlinuz initramfs modules.img)
         echo "== trial"; cat "${TRIALF}" 2>/dev/null || echo none
-        echo "== qubes using ${VM}: $(clients_of "${VM}" | tr '\n' ' ')"
+        [ $# != 0 ] || set -- $(clients_of "${VM}")
+        echo "== qubes using ${VM}: $*"
     } > "${d}/info.txt" 2>&1
-    if qvm-check --quiet --running "${VM}" 2>/dev/null; then
+    if [ "${r}" != 1 ]; then
         ask_status > "${d}/netstatus.txt" 2>&1 || true
     fi
     log_tail 20000 "${LOGDIR}/guest-${VM}.log" | since_boot > "${d}/console.log" || true
@@ -1353,7 +1527,7 @@ cmd_report() {
     [ -n "${q}" ] || die "report QUBE: the qube to send ${REPORTS} to"
     is_qube_name "${q}" || die "${q}: not a qube name"
     sent=${STATE}/reports-sent-${q}
-    ! qvm-check --quiet --running "${VM}" 2>/dev/null || collect report || true
+    vm_stopped || collect report || true
     for d in $(ls -1d "${REPORTS}"/*/ 2>/dev/null | sed 's:/$::' || true); do
         grep -qxF -- "${d##*/}" "${sent}" 2>/dev/null || new="${new} ${d}"
     done
@@ -1395,8 +1569,12 @@ probe_dvm() {
     fi
     is_qube_name "${d}" || { t_line SKIP "probe: ${d}: not a qube name"; return 1; }
     # a Whonix workstation reaches nothing without its gateway
-    if qvm-tags "${d}" list 2>/dev/null | has_name anon-vm \
-        || [[ "$(qvm-prefs "${d}" template 2>/dev/null || true)" == *whonix* ]]; then
+    local tags tmpl
+    if ! tags=$(ask qvm-tags "${d}" list) || ! tmpl=$(ask qvm-prefs -- "${d}" template); then
+        t_line SKIP "probe: could not read ${d}'s tags and template (does qubesd answer?)"
+        return 1
+    fi
+    if has_name anon-vm <<< "${tags}" || [[ "${tmpl}" == *whonix* ]]; then
         t_line SKIP "probe: ${d} is a Whonix workstation; LQ_MIRAGE_NET_PROBE=NAME of another disposable template"
         return 1
     fi
@@ -1420,17 +1598,24 @@ probe_ours() {
 
 # The probe qube goes, if it is this script's
 probe_cleanup() {
-    qvm-check --quiet "${PROBE_VM}" 2>/dev/null || return 0
+    local i r=0
+    is_there "${PROBE_VM}" || r=$?
+    [ "${r}" != 1 ] || return 0
+    if [ "${r}" = 2 ]; then
+        echo "qubesd does not say whether test's probe is still there: if it is, qvm-kill ${PROBE_VM}" >&2 || true
+        return 0
+    fi
     if ! probe_ours; then
         echo "${PROBE_VM} exists but is not this script's probe: left as it is" >&2
         return 0
     fi
     run qvm-kill "${PROBE_VM}" > /dev/null 2>&1 || true
-    if qvm-check --quiet "${PROBE_VM}" 2>/dev/null; then run qvm-remove --force "${PROBE_VM}" > /dev/null 2>&1 || true; fi
+    if is_there "${PROBE_VM}"; then run qvm-remove --force "${PROBE_VM}" > /dev/null 2>&1 || true; fi
     # Qubes removes an auto_cleanup disposable once it has stopped
-    local i
     for i in $(seq 20); do
-        if ! qvm-check --quiet "${PROBE_VM}" 2>/dev/null; then sudo rm -f "${STATE}/probe-creating"; return 0; fi
+        r=0; is_there "${PROBE_VM}" || r=$?
+        if [ "${r}" = 1 ]; then sudo rm -f "${STATE}/probe-creating"; return 0; fi
+        [ "${r}" != 2 ] || break
         sleep 0.5
     done
     echo "${PROBE_VM} is still there" >&2
@@ -1533,7 +1718,8 @@ test_iommu() {
     fi
     if [ -z "${sbdf}" ]; then t_line SKIP "iommu: which NIC? (LQ_MIRAGE_NET_DEV)"; return; fi
     if trial_this_boot && [ "$(trial_get sbdf)" = "${sbdf}" ] && [ -e "${STATE}/faults-at-start" ]; then
-        lines=$(iommu_lines "${sbdf}" | lines_not_in "${STATE}/faults-at-start")
+        lines=$(iommu_lines "${sbdf}" | lines_not_in "${STATE}/faults-at-start") \
+            || { t_line SKIP "iommu: xl dmesg could not be read (sudo xl dmesg)"; return; }
         n=$(grep -c . <<< "${lines}" || true)
         if [ "${n}" != 0 ]; then
             t_line FAIL "iommu: ${n} DMA fault line(s) for ${sbdf} in xl dmesg since the trial started; the last:"
@@ -1543,7 +1729,7 @@ test_iommu() {
         fi
         return
     fi
-    lines=$(iommu_lines "${sbdf}")
+    lines=$(iommu_lines "${sbdf}") || { t_line SKIP "iommu: xl dmesg could not be read (sudo xl dmesg)"; return; }
     n=$(grep -c . <<< "${lines}" || true)
     if [ "${n}" != 0 ]; then
         t_line WARN "iommu: ${n} DMA fault line(s) for ${sbdf} in xl dmesg (since dom0 booted, not only this run); the last:"
@@ -1558,8 +1744,18 @@ test_probe() {
     probe_dvm || return 0
     dvm=${DVM}
     probe_cleanup
-    if qvm-check --quiet "${PROBE_VM}" 2>/dev/null; then t_line FAIL "probe: ${PROBE_VM} exists already, not as this script's"; return; fi
-    if ! qvm-check --quiet --running "${VM}" 2>/dev/null; then t_line FAIL "probe: ${VM} is not running"; return; fi
+    # (no answer is no fault of VM's: SKIP, which rolls no trial back)
+    local r=0
+    is_there "${PROBE_VM}" || r=$?
+    case "${r}" in
+        0) t_line FAIL "probe: ${PROBE_VM} exists already, not as this script's"; return ;;
+        2) t_line SKIP "probe: qubesd does not say whether ${PROBE_VM} exists already"; return ;;
+    esac
+    r=0; is_running "${VM}" || r=$?
+    case "${r}" in
+        1) t_line FAIL "probe: ${VM} is not running"; return ;;
+        2) t_line SKIP "probe: qubesd does not say whether ${VM} runs"; return ;;
+    esac
     trap 'probe_cleanup; rm -f "${PROBE_TMP}"; exit 130' INT TERM HUP
     # Made with no netvm, started, and only then connected to VM: Qubes
     # starts a qube's halted netvm with it, but refuses to connect a running
@@ -1608,14 +1804,16 @@ test_probe() {
 # The probe killed while it sends: does VM go on?
 test_kill() {
     local out s
-    qvm-check --quiet --running "${PROBE_VM}" 2>/dev/null || { t_line SKIP "kill: ${PROBE_VM} is not running"; return; }
+    is_running "${PROBE_VM}" || { t_line SKIP "kill: ${PROBE_VM} is not running, or qubesd does not say so"; return; }
     probe_run 30 512 flood_script; out=${PROBE_OUT}
     case "${out}" in "flood to "*) ;; *) t_line SKIP "kill: the probe did not start sending (${out:0:100})"; return ;; esac
     sleep 3
     run qvm-kill "${PROBE_VM}" > /dev/null 2>&1 || { t_line SKIP "kill: qvm-kill ${PROBE_VM} failed"; return; }
     sleep 5
     s=$(netstatus)
-    if qvm-check --quiet --running "${VM}" 2>/dev/null && [[ "${s}" == link=* ]]; then
+    [ -n "${s}" ] || { sleep 3; s=$(netstatus); }
+    # (its answer shows that it runs: asking never starts it)
+    if [[ "${s}" == link=* ]]; then
         t_line PASS "kill: ${VM} answers after a client was killed while sending (${out})"
         echo "INFO kill: $(grep -o -E '(client_tx_null|client_tx_unreadable|client_busy_drops|async_errors)=[0-9]+' <<< "${s}" | tr '\n' ' ')"
     else
@@ -1624,20 +1822,26 @@ test_kill() {
 }
 
 cmd_test() {
-    local c
+    local c s
     set +e
     T_PASS=0 T_WARN=0 T_FAIL=0 T_SKIP=0
     echo "== test ${VM} (EXPERIMENTAL)"
-    if qvm-check --quiet --running "${VM}" 2>/dev/null; then
-        t_line PASS "running: ${VM}"
-        test_status "$(netstatus)"
+    if vm_stopped; then
+        t_line FAIL "running: ${VM} is not running"
+        test_console
+    else
+        case "${Q_NOW}" in
+            ""|unknown) t_line WARN "running: qubesd does not say whether ${VM} runs" ;;
+            *) t_line PASS "running: ${VM}" ;;
+        esac
+        s=$(netstatus)
+        # one call lost is no fault: once more
+        [ -n "${s}" ] || { sleep 3; s=$(netstatus); }
+        test_status "${s}"
         test_console
         test_iommu
         echo "INFO qubes using ${VM}: $(clients_of "${VM}" | tr '\n' ' ')"
         test_probe
-    else
-        t_line FAIL "running: ${VM} is not running"
-        test_console
     fi
     for c in $(halted_fws); do t_line FAIL "firewall: ${c} did not start again after its restart: qvm-start ${c}"; done
     for c in $(stale_fws); do
@@ -1688,9 +1892,12 @@ trial_report() {
 cmd_status() {
     trial_report
     warn_switched
-    if ! qvm-check --quiet --running "${VM}" 2>/dev/null; then echo "${VM} is not running"; return 0; fi
+    local s r=0
+    is_running "${VM}" || r=$?
+    [ "${r}" != 1 ] || { echo "${VM} is not running"; return 0; }
+    [ "${r}" != 2 ] || echo "qubesd does not say whether ${VM} runs"
     # its errors too
-    local s; s=$(ask_status 2>&1 | sed "s/^/${VM}: /")
+    s=$(ask_status 2>&1 | sed "s/^/${VM}: /")
     echo "${s:-${VM}: no answer from liteqube.NetStatus (10 s at most; $0 logs)}"
 }
 
@@ -1707,10 +1914,15 @@ cmd_logs() {
 # A switch in this boot began to shut OLD down and did not finish
 old_stopping() { [ "$(cat "${STATE}/old-stopping" 2>/dev/null)" = "$(boot_id)" ]; }
 
-# A running qube uses OLD as its netvm (rollback's own are disconnected by now)
+# Does a running qube use OLD as its netvm? 0 yes, 1 no, 2 not known.
+# (Rollback's own are disconnected by now: their "-" is a "none".)
 old_serves() {
     local c
-    for c in $(clients_of "${OLD}" 2>/dev/null); do qvm-check --quiet --running "${c}" 2>/dev/null && return 0; done
+    all_netvms $(cat "${STATE}/clients" 2>/dev/null) || return 2
+    for c in $(clients_in "${QUBES}" "${OLD}"); do
+        look_up "${QUBES}" "${c}"
+        [ "${Q_STATE}" = Halted ] || return 0
+    done
     return 1
 }
 
@@ -1719,20 +1931,31 @@ old_serves() {
 # after --timeout), up to HALT_S seconds, then kill it. 0 once it is known
 # to be halted. Not if OLD serves a running qube: qubesd refuses switch's
 # qvm-shutdown (no --force) of a netvm that does, so OLD was not going down
-# (its shutdown refused), or was started again since (by hand, say).
+# (its shutdown refused), or was started again since (by hand, say). Nor if
+# that is not known: 1, and the caller stops (OLD may be on its way down, so
+# it must not take OLD for running either).
 old_halt() {
-    local i
-    if old_serves; then
-        echo "${OLD} serves a running qube: it was not going down, and is not stopped now"
-        return 0
-    fi
+    local i r=0
+    old_serves || r=$?
+    case "${r}" in
+        0)
+            echo "${OLD} serves a running qube: it was not going down, and is not stopped now"
+            return 0 ;;
+        2)
+            echo "$(no_list): ${OLD} may serve a running qube, and is not stopped by force" >&2
+            return 1 ;;
+    esac
     run qvm-shutdown --wait --force --timeout "${HALT_S}" "${OLD}" || true
     for i in $(seq "${HALT_S}"); do
-        qvm-check --quiet --running "${OLD}" 2>/dev/null || break
+        r=0; is_running "${OLD}" || r=$?
+        [ "${r}" = 0 ] || break
         command -p sleep 1
     done
-    if qvm-check --quiet --running "${OLD}" 2>/dev/null; then run qvm-kill "${OLD}" || true; fi
-    qvm-check --quiet "${OLD}" 2>/dev/null && ! qvm-check --quiet --running "${OLD}" 2>/dev/null
+    if [ "${r}" = 0 ]; then
+        run qvm-kill "${OLD}" || true
+        is_running "${OLD}" || true
+    fi
+    [ "${Q_NOW}" = Halted ]
 }
 
 # FILE (FW_DOWN or FW_STALE) holds LINES from now on; without lines it goes
@@ -1777,13 +2000,16 @@ fw_stale() {
 # failure left halted is started by the next one, whichever command that is.
 # One is in both lists until it has halted: it may be on its way down.
 restart_mirage_fws() {
-    local c list why="${OLD}'s return"
+    local c net why="${OLD}'s return"
     [ -z "${RESTART_WHY:-}" ] || why=${RESTART_WHY}
     # by its xid now: one started since it was noted had the old netvm, or none
-    if list=$(all_qubes); then note_fws "${list}" "$@" || true; fi
+    if [ $# != 0 ]; then
+        all_qubes || true
+        note_fws "${QUBES}" "$@" || true
+    fi
     for c in $({ cut -d' ' -f1 "${FW_STALE}"; cat "${FW_DOWN}"; } 2>/dev/null | awk '!seen[$0]++'); do
-        list=$(all_qubes) || list=""
-        look_up "${list}" "${c}"
+        all_qubes || true   # (what there is about this one is enough)
+        look_up "${QUBES}" "${c}"
         case "${Q_STATE}" in
         unknown)   # it stays noted
             [ "${RESTART_FW}" = mirage ] || fw_listed "${FW_DOWN}" "${c}" || continue
@@ -1814,7 +2040,8 @@ restart_mirage_fws() {
                 continue
             fi
             # without a netvm it would need another restart once it has one
-            if [ -z "${Q_NETVM}" ]; then
+            net=${Q_NETVM}
+            if [ -z "${net}" ] && net=$(ask qvm-prefs -- "${c}" netvm) && [ "${net:-None}" = None ]; then
                 echo "${c}: a mirage firewall without a netvm now: not restarted before it has one" >&2
                 continue
             fi
@@ -1835,11 +2062,11 @@ restart_mirage_fws() {
 # list: halted later on purpose, it is not to be started. Not while it still
 # waits for its restart: it may be on its way down.
 halted_fws() {
-    local c list
+    local c
     [ -s "${FW_DOWN}" ] || return 0
-    list=$(all_qubes) || list=""
+    all_qubes || true
     for c in $(cat "${FW_DOWN}"); do
-        look_up "${list}" "${c}"
+        look_up "${QUBES}" "${c}"
         case "${Q_STATE}" in
             gone) fw_forget "${FW_DOWN}" "${c}" ;;
             Halted|unknown) printf '%s ' "${c}" ;;
@@ -1849,11 +2076,11 @@ halted_fws() {
 }
 # Those that run, but were not restarted, likewise
 stale_fws() {
-    local c list
+    local c
     [ "${RESTART_FW}" = mirage ] && [ -s "${FW_STALE}" ] || return 0
-    list=$(all_qubes) || list=""
+    all_qubes || true
     for c in $(cut -d' ' -f1 "${FW_STALE}"); do
-        look_up "${list}" "${c}"
+        look_up "${QUBES}" "${c}"
         case "${Q_STATE}" in Halted|gone) continue ;; esac
         ! fw_stale "${c}" "${Q_XID}" || printf '%s ' "${c}"
     done
@@ -1862,21 +2089,24 @@ stale_fws() {
 # EVIDENCE_SAVED: rollback_after's earlier attempt got past that
 EVIDENCE_SAVED=""
 cmd_rollback() {
-    local clients list c failed="" auto_failed=""
+    local clients list left c r=0 failed="" auto_failed=""
     # test's disposable goes (it is not moved to OLD)
     probe_cleanup || true
-    # any qube using VM now (a qvm-ls that fails, as while qubesd restarts,
-    # must not read as "none": they would stay on a halted VM), and those
-    # an unfinished switch or rollback moved (it left their list) unless
-    # their netvm was set to something else since
-    list=$(all_qubes) \
-        || die_unchanged "could not list the qubes using ${VM} (does qubesd answer?): no qube moved back; $0 rollback again"
+    left=$(cat "${STATE}/clients" 2>/dev/null || true)
+    # any qube using VM now (one that qubesd says nothing about, as while it
+    # restarts, must not read as "none": it would stay on a halted VM), and
+    # those an unfinished switch or rollback moved (it left their list)
+    # unless their netvm was set to something else since
+    all_netvms ${left} || die_unchanged "$(no_list): no qube moved back; $0 rollback again"
+    list=${QUBES}
     clients=$(clients_in "${list}" "${VM}")
     # what shows how VM did, before it stops
-    if [ -z "${EVIDENCE_SAVED}" ] && { qvm-check --quiet --running "${VM}" 2>/dev/null || [ -e "${TRIALF}" ]; }; then
-        collect "${ROLLBACK_REASON:-rollback}" || echo "evidence not saved" >&2
+    look_up "${list}" "${VM}"
+    case "${Q_STATE}" in Halted|gone) r=1 ;; esac
+    if [ -z "${EVIDENCE_SAVED}" ] && { [ "${r}" = 0 ] || [ -e "${TRIALF}" ]; }; then
+        collect "${ROLLBACK_REASON:-rollback}" ${clients} || echo "evidence not saved" >&2
     fi
-    for c in $(cat "${STATE}/clients" 2>/dev/null || true); do
+    for c in ${left}; do
         look_up "${list}" "${c}"
         [ "${Q_STATE}" != gone ] || continue   # removed since
         case "${Q_NETVM}" in
@@ -1898,8 +2128,9 @@ cmd_rollback() {
     note_fws "${list}" ${clients} || echo "could not write ${FW_STALE}: a mirage firewall may stay without its restart" >&2
     for c in ${clients}; do run qvm-prefs --quiet --set "${c}" netvm '' || true; done
     run qvm-shutdown --wait --force "${VM}" || true
-    # a VM that does not shut down holds the NIC that OLD needs
-    if qvm-check --quiet --running "${VM}" 2>/dev/null; then run qvm-kill "${VM}" || true; fi
+    # a VM that does not shut down holds the NIC that OLD needs (nobody uses
+    # it any more: killed also if qubesd does not say whether it runs)
+    vm_stopped || run qvm-kill "${VM}" || true
     if old_stopping; then
         old_halt || die "${OLD} has not halted (or qubesd does not answer); $(echo ${clients}) have no netvm. Run $0 rollback again"
         # halted: a rollback run again does not stop it again
@@ -1908,14 +2139,21 @@ cmd_rollback() {
     if ! run qvm-start --skip-if-running "${OLD}"; then
         # a start of VM that qubesd went on with after switch stopped waiting
         # for it (a Ctrl-C, START_S) may have taken the NIC meanwhile
-        qvm-check --quiet --running "${VM}" 2>/dev/null && run qvm-kill "${VM}" && run qvm-start --skip-if-running "${OLD}" \
+        { ! vm_stopped && { run qvm-kill "${VM}" || true; } && run qvm-start --skip-if-running "${OLD}"; } \
             || die "${OLD} did not start; $(echo ${clients}) have no netvm. Fix ${OLD}, then run $0 rollback again"
     fi
     for c in ${clients}; do
         run qvm-prefs --quiet --set "${c}" netvm "${OLD}" || { echo "could not reconnect ${c} to ${OLD}" >&2; failed+=" ${c}"; }
     done
-    run qvm-prefs --quiet --set "${VM}" autostart False || true
-    run qvm-prefs --quiet --set "${OLD}" autostart True || auto_failed=1
+    # a VM that would still start with dom0 (keep, switch) races OLD for the
+    # NIC then. Not if it is gone
+    if ! run qvm-prefs --quiet --set "${VM}" autostart False; then
+        r=0; is_there "${VM}" || r=$?
+        [ "${r}" = 1 ] || [ "$(ask qvm-prefs -- "${VM}" autostart || true)" = False ] \
+            || auto_failed="${VM} may still autostart, and take the NIC from ${OLD} when dom0 starts: run $0 rollback again, or qvm-prefs ${VM} autostart False"$'\n'
+    fi
+    run qvm-prefs --quiet --set "${OLD}" autostart True \
+        || auto_failed+="${OLD} would not autostart: run $0 rollback again, or qvm-prefs ${OLD} autostart True"$'\n'
     aspm_boot_unhook || true
     # not from the hook itself (it stays, and does nothing with VM down)
     [ -n "${IN_SLEEP_HOOK}" ] || suspend_unhook || true
@@ -1927,7 +2165,7 @@ cmd_rollback() {
         return 1
     fi
     if [ -n "${auto_failed}" ]; then
-        echo "${OLD} would not autostart: run $0 rollback again, or qvm-prefs ${OLD} autostart True" >&2
+        printf '%s' "${auto_failed}" >&2
         return 1
     fi
     # a trial ends here (its watcher sees the marker gone); on a failure
@@ -1938,38 +2176,45 @@ cmd_rollback() {
     restart_mirage_fws ${clients}
 }
 
-# For uninstall: the qubes there are, in its ${list}; none may be on VM.
+# For uninstall: every qube there is, in QUBES; none may be on VM, and VM may
+# neither run nor start with dom0. A question without an answer (qubesd
+# restarting) is no "no": it dies.
 list_unused() {
-    list=$(qvm-ls --raw-data --fields NAME,NETVM,KERNEL) || die "could not list the qubes; nothing was removed"
-    users=$(awk -F'|' -v n="${VM}" '$2 == n {print $1}' <<<"${list}" | tr '\n' ' ')
+    local q users auto
+    all_netvms || die "$(no_list): nothing was removed; $0 uninstall again"
+    # (is it another qube's kernel? "-": it has none, or qubesd did not say)
+    for q in $(awk -F'|' -v n="${VM}" '$5 == "-" && $4 != "-" && $1 != n {print $1}' <<< "${QUBES}"); do
+        fill_in "${q}" 5 kernel || die "qubesd does not say which kernel ${q} has: nothing was removed; $0 uninstall again"
+    done
+    users=$(clients_in "${QUBES}" "${VM}" | tr '\n' ' ')
     [ -z "${users}" ] || die "still on ${VM}: ${users}- $0 rollback first, or give them another netvm; nothing was removed"
+    there || return 0
+    auto=$(ask qvm-prefs -- "${VM}" autostart) || die "could not read whether ${VM} autostarts; nothing was removed; $0 uninstall again"
+    look_up "${QUBES}" "${VM}"
+    [ "${Q_STATE}" != unknown ] || die "qubesd does not say whether ${VM} runs: nothing was removed; $0 uninstall again"
+    if [ "${auto}" = True ] || [ "${Q_STATE}" != Halted ]; then
+        die "${VM} runs, or starts with dom0: $0 rollback first; nothing was removed"
+    fi
 }
-there() { has_name "${VM}" <<<"${list}"; }
+there() { has_name "${VM}" <<< "${QUBES}"; }
 
 # Removes what install, switch and the reports left in dom0. Not while VM
 # is in use or would start with dom0: that needs a rollback first. Run
 # again, it removes what an earlier one could not.
 cmd_uninstall() {
-    local yes="" ok="" list users auto f
+    local yes="" ok="" users f
     case "${1:-}" in "") ;; --yes) yes=1 ;; *) die "uninstall [--yes]" ;; esac
     if [ -e "${TRIALF}" ] || [ -e "${STATE}/clients" ]; then
         die "a trial or a switch is not over: $0 rollback first; nothing was removed"
     fi
-    # every "no" here is read from a list that was got: a tool that fails
-    # (qubesd restarting) must not read as "no such qube" or "none"
     list_unused
-    if there; then
-        auto=$(qvm-prefs "${VM}" autostart) || die "could not read whether ${VM} autostarts; nothing was removed"
-        if [ "${auto}" = True ] || qvm-check --quiet --running "${VM}" 2>/dev/null; then
-            die "${VM} runs, or starts with dom0: $0 rollback first; nothing was removed"
-        fi
-    fi
     echo "to remove: qube ${VM} (its kernelopts and NIC assignment too), ${KDIR}, ${POLICY}, ${STATE} (the saved reports too)"
     if [ -z "${yes}" ]; then
         read -r -p "Proceed? [y/N] " ok || true
         [ "${ok}" = y ] || [ "${ok}" = Y ] || die "nothing was removed"
     fi
-    list_unused   # the question may have stood for long
+    # all of it again: the question may have stood for long
+    [ -n "${yes}" ] || list_unused
     if there; then   # (qubesd refuses to remove one that runs)
         run qvm-remove --quiet --force "${VM}" || die "${VM} could not be removed; the rest was left as it is"
     fi
@@ -1977,7 +2222,7 @@ cmd_uninstall() {
     aspm_boot_unhook
     suspend_unhook
     # another qube on this kernel would not start without it
-    users=$(awk -F'|' -v n="${VM}" -v k="${KERNEL}" '$3 == k && $1 != n {print $1}' <<<"${list}" | tr '\n' ' ')
+    users=$(awk -F'|' -v n="${VM}" -v k="${KERNEL}" '$5 == k && $1 != n {print $1}' <<< "${QUBES}" | tr '\n' ' ')
     if [ -n "${users}" ]; then
         echo "${KDIR} stays: it is the kernel of ${users}" >&2
     elif [ -d "${KDIR}" ]; then

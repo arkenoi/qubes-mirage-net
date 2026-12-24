@@ -29,6 +29,13 @@ passes=0 fails=0
 ok() {  # condition, name
     if eval "$1"; then echo "PASS $2"; passes=$((passes + 1)); else echo "FAIL $2 [$1]"; fails=$((fails + 1)); fi
 }
+# late QUESTION COMMAND...: in the background, once the script's output has
+# QUESTION, does COMMAND, then answers y into $W/late, the script's stdin
+late() {
+    local q=$1 i; shift; : > "$SIM/out"
+    { exec 3> "$W/late"; for i in {1..50}; do ! grep -q "$q" "$SIM/out" || break; /usr/bin/sleep 0.1; done; "$@"; echo y >&3; } &
+}
+rm -f "$W/late"; mkfifo "$W/late"
 
 # core-net running with two clients, core-fw (running) and vault (halted),
 # and the I226-V and the WiFi card assigned; core-net-u created but stopped.
@@ -64,6 +71,11 @@ autostart() { [ "$(cat "$SIM/prefs/$1/autostart" 2>/dev/null)" = "$2" ]; }
 switch() { echo "${ANSWER:-y}" | setsid -w bash "$S" switch "$@" > "$SIM/out" 2>&1; }
 assigned() { grep -q "^qvm-pci .* core-net-u $1\$" "$SIM/log"; }   # assigned (or attached) to core-net-u
 saved() { [ -e "$SIM/lqstate/clients" ]; }
+# nothing was switched: not even tried
+untouched() {
+    on core-net && up core-net && ! up core-net-u && ! saved && [ ! -e "$SIM/lqstate/trial" ] &&
+        ! grep -q "^qvm-shutdown\|^qvm-start\|^qvm-pci\|--set core-fw netvm\|--set vault netvm" "$SIM/log" 2>/dev/null
+}
 before() { [ "$(grep -n -m1 -F -- "$1" "$SIM/log" | cut -d: -f1)" -lt "$(grep -n -m1 -F -- "$2" "$SIM/log" | cut -d: -f1)" ]; }
 # the same in the script's own output ($SIM/out), where run() echoes each command
 outbefore() {
@@ -783,13 +795,14 @@ ok '[ $r = 0 ] && marker && on core-net-u && alive "$w" && grep -q "no longer du
 bash "$S" rollback > /dev/null 2>&1
 
 fresh qubesd2 "${GOOD}"
-switch; echo 2 > "$SIM/qubesd_down_calls"   # rollback's first two qubesd calls fail, then it answers
+switch; echo "0 99" > "$SIM/fail_ls"
 bash "$S" rollback > "$SIM/out" 2>&1; r=$?
-ok '[ $r = 3 ] && grep -q "could not list the qubes using core-net-u (does qubesd answer?): no qube moved" "$SIM/out" && on core-net-u && up core-net-u &&
+ok '[ $r = 3 ] && grep -q "could not list the qubes (does qubesd answer?): no qube moved back; .* rollback again$" "$SIM/out" && on core-net-u && up core-net-u &&
     [ -e "$SIM/policy.d/$SWITCHED" ]' \
    "rollback while qvm-ls fails (qubesd restarting): stops, no qube moved (not read as no clients)"
+rm -f "$SIM/fail_ls"; echo 2 > "$SIM/qubesd_down_calls"   # its first two calls fail, then qubesd answers
 bash "$S" rollback > "$SIM/out" 2>&1; r=$?
-ok '[ $r = 0 ] && on core-net && up core-net' "then rollback again: back on core-net"
+ok '[ $r = 0 ] && on core-net && up core-net' "then rollback again, qubesd back a moment later: back on core-net"
 switch; touch "$SIM/fail_save_clients"
 bash "$S" rollback > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 3 ] && grep -q "could not save the list of qubes to move" "$SIM/out" && on core-net-u && up core-net-u' \
@@ -946,6 +959,16 @@ switch; r=$?
 ok '[ $r = 1 ] && grep -q "core-net serves a running qube: it was not going down" "$SIM/out" && ! grep -q "^qvm-shutdown --wait --force.* core-net$" "$SIM/log" &&
     on core-net && up core-net && up late && [ "$(cat "$SIM/netvm/late")" = core-net ]' \
    "switch's shutdown refused because a qube started on core-net meanwhile: the rollback does not stop core-net under it"
+# the same, and qubesd is silent as the rollback asks who is on core-net
+for n in 2 7; do
+    fresh "oldserves$n" 'link=down uplink=[none] mac=x' "${GOOD}"
+    echo late > "$SIM/late_client"; echo $n > "$SIM/qubesd_down_on_force_core-net-u"
+    switch; r=$?
+    ok '[ $r = 1 ] && ! grep -q "^qvm-shutdown --wait --force.* core-net$" "$SIM/log" && on core-net && up core-net && ! up core-net-u && ! saved &&
+        up late && [ "$(cat "$SIM/netvm/late")" = core-net ] &&
+        { [ $n = 2 ] || grep -q "could not list the qubes (does qubesd answer?): core-net may serve a running qube, and is not stopped by force" "$SIM/out"; }' \
+       "the same, $n calls failing just then: core-net is not stopped by force under that qube"
+done
 fresh repaired 'link=down uplink=[none] mac=x' "${GOOD}"
 mkdir -p "$SIM/lqstate"; cat /proc/sys/kernel/random/boot_id > "$SIM/lqstate/old-stopping"; echo "core-fw vault" > "$SIM/lqstate/clients"
 bash "$S" rollback > "$SIM/out" 2>&1; r=$?   # a rollback that died, then core-net and core-fw put back by hand
@@ -1330,14 +1353,14 @@ for i in 0 1 2 3 4 5 6 7; do
 done
 ok '[ $used -ge 4 ] && [ $used -le 7 ]' "(all of a switch's calls of qvm-ls were among them)"
 used=0
-for i in 0 1 2 3 4; do
+for i in 0 1 2 3 4 5 6 7; do
     fresh "fwlsback$i" "${GOOD}"
     mfw core-fw mirage-firewall; LQ_MIRAGE_NET_RESTART_FW=none switch; echo "$i 1" > "$SIM/fail_ls"
     bash "$S" rollback > "$SIM/out" 2>&1; r=$?
     [ "$(cat "$SIM/fail_ls")" != "0 0" ] || used=$((used + 1))
     ok '{ [ $r = 3 ] && kept core-net-u 0; } || { [ $r = 0 ] && { kept core-net 1 || named core-net; }; }' "rollback, qvm-ls fails once, after $i calls"
 done
-ok '[ $used -ge 2 ] && [ $used -le 4 ]' "(all of a rollback's calls of qvm-ls were among them)"
+ok '[ $used -ge 2 ] && [ $used -le 7 ]' "(all of a rollback's calls of qvm-ls were among them)"
 for q in fail_get_vault_netvm na_core-fw; do
     fresh "fwunread_$q" "${GOOD}"
     mfw core-fw mirage-firewall; switch
@@ -1361,7 +1384,7 @@ ok '[ $r = 0 ] && up core-fw && restarts 1 && ! due' "a firewall on its way down
 # qubesd that stops answering while the clients have no netvm: the rollback
 # is tried again, and if that does not help, what is left says so
 fresh downshort "${GOOD}"
-echo 3 > "$SIM/qubesd_down_on_start_core-net-u"
+echo 6 > "$SIM/qubesd_down_on_start_core-net-u"
 switch; r=$?
 ok '[ $r = 1 ] && on core-net && up core-net && ! saved && grep -q "the rollback failed (attempt 1 of 5): again in 15 s" "$SIM/out"' \
    "switch: qubesd stops answering for a while: the rollback is tried again until it goes through"
@@ -1394,6 +1417,113 @@ ok '[ $r = 1 ] && [ "$(grep -c "the rollback failed" "$SIM/out")" = 4 ] && grep 
    "try: qubesd stops answering after the rollback has begun, for good: tried again, one report, and the watcher told to try soon"
 rm -f "$SIM/qubesd_down"
 ok 'waitfor "! alive $w" 40 && on core-net && up core-net && ! marker' "try: that watcher, too, rolls back once qubesd answers"
+
+# A question to qubesd that fails is no answer: it is asked again, and then
+# nothing is changed. Of a qube that qubesd says nothing about, qvm-ls prints
+# "-" and exits 0, as for "none"; its netvm alone can be missing, too.
+fresh mute "${GOOD}"
+switch; : > "$SIM/log"; touch "$SIM/mute_vault"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 3 ] && on core-net-u && up core-net-u && ! saved && ! grep -q "^qvm-shutdown\|^qvm-start\|--set [^ ]* netvm" "$SIM/log" &&
+    tail -n 1 "$SIM/out" | grep -q "qubesd gives no answer about vault (qvm-prefs vault tells more): no qube moved back; .* rollback again$"' \
+   "rollback, qubesd says nothing about a qube: no qube moved, that one is named (not forgotten on a core-net-u that halts)"
+fresh mute1 "${GOOD}"
+switch; echo 1 > "$SIM/mute_vault"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-net && ! up core-net-u && ! saved' "the same, once only: asked again, and both are back"
+fresh mutenetvm "${GOOD}"
+switch; touch "$SIM/mute_netvm_vault"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-net && ! up core-net-u && ! saved' "rollback, a qube's netvm alone is missing: it is asked for by itself, and both are back"
+fresh mutenetvm2 "${GOOD}"
+switch; : > "$SIM/log"; touch "$SIM/mute_netvm_vault" "$SIM/fail_get_vault_netvm"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 3 ] && on core-net-u && up core-net-u && ! saved && ! grep -q "^qvm-shutdown\|^qvm-start\|--set [^ ]* netvm" "$SIM/log" &&
+    tail -n 1 "$SIM/out" | grep -q "qubesd gives no answer about vault .*: no qube moved back; .* rollback again$"' \
+   "and no answer to that either: no qube moved, that one is named"
+rm -f "$SIM/mute_netvm_vault" "$SIM/fail_get_vault_netvm"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-net && ! up core-net-u' "rollback again, once qubesd answers: both are back"
+fresh muteswitch "${GOOD}"
+touch "$SIM/mute_vault"; switch; r=$?
+ok '[ $r = 1 ] && untouched && tail -n 1 "$SIM/out" | grep -q "qubesd gives no answer about vault (qvm-prefs vault tells more): nothing switched; .* switch again$"' \
+   "switch, qubesd says nothing about a qube: nothing switched, that one is named (not left on a core-net that halts)"
+fresh muteswitch2 "${GOOD}"
+touch "$SIM/mute_netvm_vault"; switch; r=$?
+ok '[ $r = 1 ] && untouched &&
+    tail -n 1 "$SIM/out" | grep -q "the qubes on core-net changed while the question stood: named were core-fw, now they are core-fw vault; nothing switched; .* switch again$"' \
+   "switch, a qube's netvm alone is missing: nothing switched, that one is named"
+fresh mutetry "${GOOD}"
+touch "$SIM/mute_vault"; LQ_MIRAGE_NET_PROBE=none trial; r=$?
+ok '[ $r = 1 ] && untouched && tail -n 1 "$SIM/out" | grep -q "no answer about vault .*: nothing switched; .* try again$"' "try, the same: nothing switched, no trial"
+# "Proceed?" can stand for long: what counts is what is so after it
+for how in switch try; do
+    fresh "latenew$how" "${GOOD}"
+    touch "$SIM/vms/work" "$SIM/running/work"
+    late "^  - if anything fails" qvm-prefs work netvm core-net
+    setsid -w bash "$S" $how < "$W/late" > "$SIM/out" 2>&1; r=$?; wait $!
+    ok '[ $r = 1 ] && untouched && [ "$(cat "$SIM/netvm/work")" = core-net ] &&
+        tail -n 1 "$SIM/out" | grep -q "named were core-fw vault, now they are core-fw vault work; nothing switched; .* $how again$"' \
+       "$how, a qube set to core-net while \"Proceed?\" stood: nothing switched (it would have been left without a network)"
+done
+fresh latemoved "${GOOD}"
+touch "$SIM/running/core-tor"
+late "^  - if anything fails" qvm-prefs core-fw netvm core-tor
+setsid -w bash "$S" switch < "$W/late" > "$SIM/out" 2>&1; r=$?; wait $!
+ok '[ $r = 1 ] && [ "$(cat "$SIM/netvm/core-fw")" = core-tor ] && [ "$(cat "$SIM/netvm/vault")" = core-net ] && up core-net && ! up core-net-u && ! saved &&
+    tail -n 1 "$SIM/out" | grep -q "named were core-fw vault, now they are vault; nothing switched; .* switch again$"' \
+   "switch, a qube taken from core-net while \"Proceed?\" stood: nothing switched, it stays where it was set to"
+fresh silentready "${GOOD}"
+echo "0 99" > "$SIM/no_answers"; switch; r=$?
+ok '[ $r = 1 ] && untouched && ! grep -q "install first" "$SIM/out" &&
+    tail -n 1 "$SIM/out" | grep -q "could not list the qubes (does qubesd answer?): nothing switched; .* switch again$"' \
+   "switch while qubesd does not answer: says so, not that core-net-u does not exist"
+fresh silentready2 "${GOOD}"
+echo "0 2" > "$SIM/no_answers"; switch; r=$?
+ok '[ $r = 0 ] && on core-net-u && up core-net-u && ! up core-net' "the same twice only: asked again, and switched"
+# core-net-u gets its link: one question that fails is not its end
+fresh blipstart 'link=down uplink=[none] mac=x' "${GOOD}"
+echo 1 > "$SIM/blip_core-net-u"; switch; r=$?
+ok '[ $r = 0 ] && on core-net-u && up core-net-u && ! saved' "switch, core-net-u seen stopped once before its link is up: asked again, no rollback"
+fresh downhealthy 'link=down uplink=[none] mac=x' "${GOOD}"
+echo 3 > "$SIM/down_after_status"; switch; r=$?
+ok '[ $r = 0 ] && on core-net-u && up core-net-u && ! saved' "switch, qubesd silent for three questions before the link is up: not taken for core-net-u stopping"
+# keep, extend and test during a trial (its watcher asks qubesd, too: gone here)
+fresh keepask "${GOOD}"
+LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=1h trial; w=$(field watcher); kill "$w"; waitfor "! alive $w" 5
+: > "$SIM/log"; echo "0 99" > "$SIM/no_answers"
+bash "$S" keep > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 1 ] && marker && on core-net-u && ! everset core-net-u True && ! everset core-net False &&
+    tail -n 1 "$SIM/out" | grep -q "qubesd does not say whether core-net-u runs: still a trial (back to core-net at about [0-9:]*); .* keep again$"' \
+   "keep while qubesd does not answer: says so, still a trial"
+e=$(field ends); bash "$S" extend 2h > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 1 ] && marker && [ "$(field ends)" = "$e" ] &&
+    tail -n 1 "$SIM/out" | grep -q "qubesd does not say whether core-net-u runs: the trial.s end is as it was; .* extend again$"' "extend, the same"
+echo "0 1" > "$SIM/no_answers"
+bash "$S" test > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && grep -q "^PASS running" "$SIM/out"' "test, one question that fails: core-net-u is not said to have stopped"
+echo "0 3" > "$SIM/no_answers"
+bash "$S" test > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && ! grep -q "^FAIL" "$SIM/out" && grep -q "^WARN running: qubesd does not say whether core-net-u runs" "$SIM/out" && grep -q "^PASS status" "$SIM/out"' \
+   "test, no answer to that at all: a warning, and the rest is tested"
+touch "$SIM/fail_dmesg"; bash "$S" test > "$SIM/out" 2>&1; r=$?; rm -f "$SIM/fail_dmesg"
+ok '[ $r = 0 ] && grep -q "^SKIP iommu: xl dmesg could not be read" "$SIM/out" && ! grep -q "^PASS iommu" "$SIM/out"' "test, xl dmesg fails: not taken for no DMA faults"
+rm -f "$SIM/no_answers"; echo "True 1" > "$SIM/fail_set_core-net-u_autostart"
+bash "$S" keep > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 1 ] && marker && autostart core-net True && ! autostart core-net-u True &&
+    tail -n 1 "$SIM/out" | grep -q "autostart of core-net-u not set: still a trial (.*); .* keep again$"' \
+   "keep, core-net-u's autostart cannot be set: still a trial, and it says what to type"
+echo "0 1" > "$SIM/no_answers"
+bash "$S" keep > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && ! marker && on core-net-u && autostart core-net-u True && ! autostart core-net True' "keep, one question that fails: asked again, and kept"
+fresh autostart4 "${GOOD}"
+switch; echo "False 1" > "$SIM/fail_set_core-net-u_autostart"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 1 ] && on core-net && up core-net && ! up core-net-u && saved &&
+    grep -q "core-net-u may still autostart, and take the NIC from core-net when dom0 starts: run .* rollback again, or qvm-prefs core-net-u autostart False" "$SIM/out"' \
+   "rollback, core-net-u's autostart cannot be cleared: the qubes are back, not said to be done, the command named"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-net && ! autostart core-net-u True && ! saved' "rollback again: cleared"
 
 # suspend: halted before, started again after, with the firewalls behind it
 U() { echo "$SIM/systemd/lq-mirage-net-suspend.service"; }
@@ -1467,6 +1597,30 @@ LQ_MIRAGE_NET_PROBE=none bash "$S" test > "$SIM/out" 2>&1; r=$?
 ok '[ $r != 0 ] && tail -n 3 "$SIM/out" | grep -q "core-fw"' "test after that: names it"
 : > "$SIM/log"; bash "$S" rollback > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && kept core-net 1' "rollback after that: restarts it"
+# core-net-u runs through no suspend because a question failed
+for n in 1 3; do
+    fresh "suspendask$n" "${GOOD}"
+    switch; echo "0 $n" > "$SIM/no_answers"
+    bash "$(C)" sleep-pre > "$SIM/out" 2>&1; r=$?
+    ok '[ $r = 0 ] && ! up core-net-u && mark && ! grep -q "not running" "$SIM/out" && { [ $n = 1 ] ||
+        grep -q "^suspend: qubesd does not say whether core-net-u runs: halting it all the same$" "$SIM/out"; }' \
+       "sleep-pre, qubesd silent for $n question(s): core-net-u halted all the same, and noted"
+    bash "$(C)" sleep-post > "$SIM/out" 2>&1; r=$?
+    ok '[ $r = 0 ] && up core-net-u && ! mark' "sleep-post after that: started again"
+done
+fresh suspenddown "${GOOD}"
+switch; touch "$SIM/qubesd_down"
+bash "$(C)" sleep-pre > "$SIM/out" 2>&1; r=$?; rm -f "$SIM/qubesd_down"
+ok '[ $r = 0 ] && up core-net-u && mark && grep -q "^suspend: core-net-u would not stop" "$SIM/out"' "sleep-pre, qubesd does not answer at all: says that core-net-u did not stop, and notes it"
+: > "$SIM/log"; bash "$(C)" sleep-post > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && up core-net-u && ! mark && grep -q "^resume: core-net-u was not halted before the suspend: restarting it" "$SIM/out" &&
+    before "qvm-shutdown --wait" "qvm-start core-net-u"' "sleep-post: a core-net-u that went through the suspend with the NIC is restarted"
+fresh suspendtrialask "${GOOD}"
+LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=1h trial; w=$(field watcher); echo "0 99" > "$SIM/no_answers"
+bash "$(C)" sleep-pre > "$SIM/out" 2>&1; r=$?; h=0; up core-net-u || h=1; rm -f "$SIM/no_answers"
+ok '[ $r = 0 ] && [ $h = 1 ] && grep -q "^suspend: not back on core-net (above): halting core-net-u all the same; .* rollback$" "$SIM/out"' \
+   "sleep-pre in a trial, qubesd silent: no rollback, but core-net-u is halted"
+ok 'waitfor "! marker && on core-net && up core-net" 30' "after resume the trial's watcher rolls back"
 fresh suspendnone 'link=down uplink=[none] mac=x' "${GOOD}"
 LQ_MIRAGE_NET_SUSPEND=none switch; r=$?
 ok '[ $r = 0 ] && on core-net-u && [ ! -e "$(U)" ] && ! grep -q "enable lq-mirage-net-suspend" "$SIM/log"' "LQ_MIRAGE_NET_SUSPEND=none: no suspend hook"
@@ -1531,12 +1685,11 @@ echo True > "$SIM/prefs/core-net-u/autostart"; uninstall --yes; r=$?
 ok '[ $r != 0 ] && unremoved && grep -q "core-net-u runs, or starts with dom0" "$SIM/out"' "uninstall while core-net-u autostarts: refused"
 echo False > "$SIM/prefs/core-net-u/autostart"
 touch "$SIM/qubesd_down"; uninstall --yes; r=$?; rm -f "$SIM/qubesd_down"
-ok '[ $r != 0 ] && unremoved && grep -q "could not list the qubes; nothing was removed" "$SIM/out"' "uninstall while qubesd does not answer: refused"
+ok '[ $r != 0 ] && unremoved && grep -q "could not list the qubes (does qubesd answer?): nothing was removed; .* uninstall again$" "$SIM/out"' "uninstall while qubesd does not answer: refused"
 # qubesd goes away while the question stands
-mkfifo "$W/late"
-{ exec 3> "$W/late"; for i in {1..50}; do ! grep -q "^to remove" "$SIM/out" || break; /usr/bin/sleep 0.1; done; touch "$SIM/qubesd_down"; echo y >&3; } &
+late "^to remove" touch "$SIM/qubesd_down"
 bash "$S" uninstall < "$W/late" > "$SIM/out" 2>&1; r=$?; wait $!; rm -f "$SIM/qubesd_down"
-ok '[ $r != 0 ] && unremoved && grep -q "^to remove" "$SIM/out" && tail -n 1 "$SIM/out" | grep -q "could not list the qubes; nothing was removed"' \
+ok '[ $r != 0 ] && unremoved && grep -q "^to remove" "$SIM/out" && tail -n 1 "$SIM/out" | grep -q "could not list the qubes (does qubesd answer?): nothing was removed"' \
    "uninstall, qubesd gone while the question stood: nothing removed"
 touch "$SIM/fail_get_core-net-u_autostart"; uninstall --yes; r=$?; rm -f "$SIM/fail_get_core-net-u_autostart"
 ok '[ $r != 0 ] && unremoved && grep -q "could not read whether core-net-u autostarts" "$SIM/out"' "uninstall, core-net-u's autostart cannot be read: refused"
@@ -1556,6 +1709,36 @@ ok '[ $r = 0 ] && [ "$(ls "$SIM/kdir")" = mine ] && [ ! -e "$SIM/lqstate" ]' "un
 fresh uninstallmany "${GOOD}"
 touch "$SIM/many_qubes"; uninstall --yes; r=$?
 ok '[ $r = 0 ] && removed && grep -q "^core-net-u is uninstalled$" "$SIM/out"' "uninstall among thousands of qubes: core-net-u is found, and removed"
+
+# whose kernel it is, and which qubes there are, only from an answer
+fresh uninstallmute "${GOOD}"
+bash "$S" install buildqube "$B" > /dev/null 2>&1
+touch "$SIM/vms/other"; mkdir -p "$SIM/prefs/other"; echo mirage-net > "$SIM/prefs/other/kernel"
+touch "$SIM/mute_other"; uninstall --yes; r=$?; rm -f "$SIM/mute_other"
+ok '[ $r != 0 ] && unremoved && tail -n 1 "$SIM/out" | grep -q "qubesd gives no answer about other (qvm-prefs other tells more): nothing was removed; .* uninstall again$"' \
+   "uninstall, qubesd says nothing about a qube: nothing removed, that one is named (the kernel may be its own)"
+touch "$SIM/mute_kernel_other" "$SIM/fail_get_other_kernel"; uninstall --yes; r=$?; rm -f "$SIM/fail_get_other_kernel"
+ok '[ $r != 0 ] && unremoved && tail -n 1 "$SIM/out" | grep -q "qubesd does not say which kernel other has: nothing was removed; .* uninstall again$"' \
+   "or nothing about its kernel alone: nothing removed"
+uninstall --yes; r=$?
+ok '[ $r = 0 ] && removed && [ -e "$SIM/kdir/vmlinuz" ] && grep -q "$SIM/kdir stays: it is the kernel of other" "$SIM/out"' \
+   "its kernel missing from qvm-ls, but qvm-prefs tells it: removed, the kernel that other uses stays"
+fresh installask "${GOOD}"
+bash "$S" install buildqube "$B" > /dev/null 2>&1
+opts='--ipv4=192.168.1.9/24 --ipv4-gateway=192.168.1.1'; echo "$opts" > "$SIM/prefs/core-net-u/kernelopts"
+: > "$SIM/log"; echo "0 1" > "$SIM/no_answers"
+bash "$S" install buildqube "$B" > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && ! grep -q "^qvm-create" "$SIM/log" && [[ "$(cat "$SIM/prefs/core-net-u/kernelopts")" == *"$opts"* ]]' \
+   "install again, one question that fails: the qube is not taken for a new one, its static address stays"
+echo "$opts" > "$SIM/prefs/core-net-u/kernelopts"; : > "$SIM/log"; echo "0 3" > "$SIM/no_answers"
+bash "$S" install buildqube "$B" > "$SIM/out" 2>&1; r=$?; rm -f "$SIM/no_answers"
+ok '[ $r = 1 ] && ! grep -q "^qvm-create" "$SIM/log" && [ "$(cat "$SIM/prefs/core-net-u/kernelopts")" = "$opts" ] &&
+    tail -n 1 "$SIM/out" | grep -q "qubesd does not say whether core-net-u exists: the kernel is in place, the qube as it was; .* install again$"' \
+   "install again, no answer to that at all: the qube is left as it was, and it says so"
+touch "$SIM/fail_get_core-net-u_kernelopts"
+bash "$S" install buildqube "$B" > "$SIM/out" 2>&1; r=$?; rm -f "$SIM/fail_get_core-net-u_kernelopts"
+ok '[ $r = 1 ] && [ "$(cat "$SIM/prefs/core-net-u/kernelopts")" = "$opts" ] && tail -n 1 "$SIM/out" | grep -q "could not read core-net-u.s kernelopts"' \
+   "install again, its kernelopts cannot be read: a static address in them is not written over"
 
 echo "SUMMARY ${passes} passed, ${fails} failed"
 exit $((fails > 0))

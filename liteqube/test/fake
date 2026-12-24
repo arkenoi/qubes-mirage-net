@@ -44,13 +44,25 @@
 # qubesadmin's does: interrupt_in_create sends Ctrl-C in between,
 # fail_property_P fails setting P (exit 2, the qube kept). qubesd_down:
 # every qvm-* call fails, as while qubesd restarts. blip_QUBE (a count):
-# that many qvm-check --running QUBE calls say it is not running.
-# copy_fail_on (a name): qvm-copy-to-vm stops after the first file of it,
-# keeping what came before. hup_in_rollback: as interrupt_in_rollback, a
-# hangup. qubesd_down_calls (a count): the next that many qvm-* calls fail.
-# many_qubes: qvm-ls lists 10000 more qubes after the others. fail_ls
-# ("SKIP N"): after SKIP more calls of qvm-ls, N fail. na_QUBE: qvm-ls cannot
-# tell QUBE's state (NA, as the real one prints it). noxid_QUBE: it says -1
+# that many questions about QUBE (qvm-check --running, qvm-ls) are told that
+# it is not running.
+# As the real one, qvm-remove refuses a qube that runs or is another's netvm.
+# As the real qvm-ls, it exits 0 and prints "-" for what qubesd did not tell
+# it, as for "none": mute_QUBE: nothing but NAME, STATE and CLASS of QUBE
+# (they come with the list of qubes; every other column is a question of its
+# own), and reading a property of QUBE fails; mute_netvm_QUBE,
+# mute_kernel_QUBE: the same for its netvm or its kernel alone, in qvm-ls
+# only. Always, or with a count in the file for that many calls of qvm-ls.
+# qvm-check --networked, like the real one, names those that are, on stderr.
+# no_answers ("SKIP N"): after SKIP more calls of qvm-check and qvm-ls, N
+# fail. down_after_status (a count): after the next answer of NetStatus that
+# many qvm-* calls fail. fail_dmesg: xl dmesg fails. copy_fail_on (a name):
+# qvm-copy-to-vm stops after the first file of it, keeping what came before.
+# hup_in_rollback: as interrupt_in_rollback, a hangup. qubesd_down_calls (a
+# count): the next that many qvm-* calls fail. many_qubes: qvm-ls lists 10000
+# more qubes after the others (dom0 first, always). fail_ls ("SKIP N"): after
+# SKIP more calls of qvm-ls, N fail. na_QUBE: qvm-ls cannot tell QUBE's state
+# (NA, as the real one prints it). noxid_QUBE: it says -1
 # for its xid, as for one that stops between the two questions.
 # fail_save_clients: writing the state's clients list fails.
 # halt_on_start_QUBE (a qube): it stops as QUBE starts. probe_stubborn:
@@ -104,6 +116,17 @@ users() {  # DEV [assignments]: the USED BY column
   done < "$f"
   local IFS=,; echo "${out[*]}" | sed 's/,/, /g'
 }
+# FLAG is there: always, or with a count in it, that many times
+still() {
+  [ -e "$1" ] || return 1; [ -s "$1" ] || return 0
+  local n; n=$(cat "$1"); [ "$n" -gt 0 ] || return 1; echo $((n - 1)) > "$1"
+}
+mute() { [ -e "$SIM/mute_$1" ] && { [ ! -s "$SIM/mute_$1" ] || [ "$(cat "$SIM/mute_$1")" -gt 0 ]; }; }
+provides() {
+  local v; v=$(cat "$SIM/prefs/$1/provides_network" 2>/dev/null) \
+    || case "$1" in core-net|core-net-u|core-fw|core-tor) v=True ;; *) v=False ;; esac
+  echo "${v:-False}"
+}
 case "$cmd" in qvm-*|qubes-prefs)
   if [ -e "$SIM/qubesd_down" ]; then log "$cmd $* FAILED: qubesd down"; echo "fake: qubesd does not answer" >&2; exit 1; fi
   if [ -s "$SIM/qubesd_down_calls" ]; then
@@ -111,12 +134,30 @@ case "$cmd" in qvm-*|qubes-prefs)
     if [ "$b" -gt 0 ]; then echo $((b - 1)) > "$SIM/qubesd_down_calls"; log "$cmd $* FAILED: qubesd down"; echo "fake: qubesd does not answer" >&2; exit 1; fi
   fi ;;
 esac
+case "$cmd" in qvm-check|qvm-ls)
+  if [ -s "$SIM/no_answers" ]; then
+    read -r skip b < "$SIM/no_answers"
+    if [ "$skip" -gt 0 ]; then echo "$((skip - 1)) $b" > "$SIM/no_answers"
+    elif [ "$b" -gt 0 ]; then echo "0 $((b - 1))" > "$SIM/no_answers"; log "$* FAILED"; echo "fake: qubesd does not answer" >&2; exit 1; fi
+  fi ;;
+esac
 case "$cmd" in
 qvm-check)
-  running=0; vm=""
-  for a in "$@"; do case "$a" in --running) running=1;; --quiet) ;; *) vm=$a;; esac; done
+  running=0; vm=""; networked=0; names=()
+  for a in "$@"; do case "$a" in --running) running=1;; --networked) networked=1;; --quiet) ;; *) vm=$a; names+=("$a");; esac; done
+  if [ $networked = 1 ]; then
+    yes=()
+    for n in "${names[@]}"; do
+      [ -e "$SIM/vms/$n" ] && ! mute "$n" && [ ! -e "$SIM/fail_get_${n}_netvm" ] || { echo "fake: qubesd does not answer" >&2; exit 1; }
+      if [ "$(provides "$n")" = True ] || [ -n "$(cat "$SIM/netvm/$n" 2>/dev/null)" ]; then yes+=("$n"); fi
+    done
+    [ ${#yes[@]} != 0 ] || { echo "qvm-check: None of qubes: networked" >&2; exit 1; }
+    printf 'qvm-check: %s: networked\n' "${yes[@]}" >&2
+    [ ${#yes[@]} = ${#names[@]} ] || exit 3
+    exit 0
+  fi
   [ -e "$SIM/vms/$vm" ] || exit 1
-  if [ $running = 1 ] && [ -s "$SIM/blip_$vm" ]; then
+  if [ $running = 1 ] && [ -e "$SIM/running/$vm" ] && [ -s "$SIM/blip_$vm" ]; then
     b=$(cat "$SIM/blip_$vm"); if [ "$b" -gt 0 ]; then echo $((b - 1)) > "$SIM/blip_$vm"; log "blip $vm"; exit 1; fi; fi
   [ $running = 0 ] || [ -e "$SIM/running/$vm" ] || exit 1
   exit 0 ;;
@@ -126,26 +167,50 @@ qvm-ls)
     if [ "$skip" -gt 0 ]; then echo "$((skip - 1)) $b" > "$SIM/fail_ls"
     elif [ "$b" -gt 0 ]; then echo "0 $((b - 1))" > "$SIM/fail_ls"; log "$* FAILED"; echo "fake: qubesd does not answer" >&2; exit 1; fi
   fi
-  # as the real one: any property by its name, "-" for an empty one
+  # as the real one: any property by its name, "-" for an empty one, and for
+  # one that dom0 does not have
   fields=NAME; prev=""
   for a in "$@"; do [ "$prev" != --fields ] || fields=$a; prev=$a; done
+  line=""
+  for p in ${fields//,/ }; do
+    case "$p" in NAME) v=dom0 ;; STATE) v=Running ;; XID) v=0 ;; CLASS) v=AdminVM ;; *) v=- ;; esac
+    line+="|$v"
+  done
+  echo "${line#|}"
   for f in "$SIM"/vms/*; do
-    n=$(basename "$f"); line=""
+    [ -e "$f" ] || continue   # (removed just now)
+    n=$(basename "$f"); line=""; quiet=""
+    case ",$fields," in *,XID,*|*,KERNEL,*|*,PROVIDES_NETWORK,*|*,NETVM,*)
+      ! still "$SIM/mute_netvm_$n" || quiet=NETVM
+      ! still "$SIM/mute_kernel_$n" || quiet=KERNEL
+      ! still "$SIM/mute_$n" || quiet=all ;;
+    esac
     for p in ${fields//,/ }; do
       case "$p" in
         NAME) v=$n ;;
         STATE) v=Halted
           if [ -e "$SIM/na_$n" ]; then v=NA; elif [ -e "$SIM/halting/$n" ]; then v=Halting
-          elif [ -e "$SIM/running/$n" ]; then v=Running; fi ;;
+          elif [ -e "$SIM/running/$n" ]; then
+            v=Running; if [ -s "$SIM/blip_$n" ] && still "$SIM/blip_$n"; then v=Halted; log "blip $n"; fi; fi ;;
+        CLASS) v=$(cat "$SIM/prefs/$n/klass" 2>/dev/null || echo AppVM) ;;
+        PROVIDES_NETWORK) v=$(provides "$n") ;;
         XID) v=-1; [ ! -e "$SIM/running/$n" ] || [ -e "$SIM/noxid_$n" ] || v=$(cat "$SIM/xid_$n" 2>/dev/null || echo 1) ;;
         NETVM) v=$(cat "$SIM/netvm/$n" 2>/dev/null) ;;
         *) v=$(cat "$SIM/prefs/$n/${p,,}" 2>/dev/null) ;;
       esac
+      case "$quiet $p" in *" NAME"|*" STATE"|*" CLASS") ;; "all "*|"NETVM NETVM"|"KERNEL KERNEL") v="" ;; esac
       line+="|${v:--}"
     done
     echo "${line#|}"
   done
-  [ ! -e "$SIM/many_qubes" ] || seq -f "some-other-qube-%g$(for p in ${fields//,/ }; do [ "$p" = NAME ] || printf '|-'; done)" 10000 ;;
+  if [ -e "$SIM/many_qubes" ]; then
+    line=""
+    for p in ${fields//,/ }; do
+      case "$p" in NAME) v=some-other-qube-%g ;; STATE) v=Halted ;; XID) v=-1 ;; PROVIDES_NETWORK) v=False ;; CLASS) v=AppVM ;; NETVM) v=core-tor ;; KERNEL) v=6.12 ;; *) v=- ;; esac
+      line+="|$v"
+    done
+    seq -f "${line#|}" 10000
+  fi ;;
 qvm-create)
   log "$*"; vm=${@: -1}
   [ ! -e "$SIM/vms/$vm" ] || { echo "fake: $vm exists" >&2; exit 1; }
@@ -173,6 +238,10 @@ qvm-kill)
 qvm-remove)
   vm=${@: -1}; log "$*"
   [ -e "$SIM/vms/$vm" ] || { echo "fake: no $vm" >&2; exit 1; }
+  [ ! -e "$SIM/running/$vm" ] || { echo "fake: $vm is running" >&2; exit 1; }
+  for c in "$SIM"/vms/*; do n=$(basename "$c")
+    [ "$(cat "$SIM/netvm/$n" 2>/dev/null)" != "$vm" ] || { echo "fake: $vm is in use as: netvm for $n" >&2; exit 1; }
+  done
   rm -rf "$SIM/vms/$vm" "$SIM/prefs/$vm" "$SIM/netvm/$vm" "$SIM/features/$vm" "$SIM/running/$vm" ;;
 qvm-tags) [ ! -e "$SIM/tags_$1" ] || exec cat "$SIM/tags_$1" ;;
 notify-send) log "$*" ;;
@@ -233,7 +302,7 @@ qvm-prefs)
     [ "$prop" = netvm ] && echo "$val" > "$SIM/netvm/$vm"
     exit 0
   fi
-  [ ! -e "$SIM/fail_get_${vm}_${prop}" ] || { echo "fake: qubesd does not answer" >&2; exit 1; }
+  [ ! -e "$SIM/fail_get_${vm}_${prop}" ] && ! mute "$vm" || { echo "fake: qubesd does not answer" >&2; exit 1; }
   if [ "$prop" = netvm ]; then cat "$SIM/netvm/$vm" 2>/dev/null || echo ""; exit 0; fi
   if [ "$prop" = xid ]; then if [ -e "$SIM/running/$vm" ]; then cat "$SIM/xid_$vm" 2>/dev/null || echo 1; else echo -1; fi; exit 0; fi
   cat "$SIM/prefs/$vm/$prop" 2>/dev/null || echo "" ;;
@@ -372,6 +441,7 @@ qvm-run)
   [ ! -e "$SIM/hang_status" ] || exec /usr/bin/sleep 60
   n=$(cat "$SIM/status_n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$SIM/status_n"
   line=$(sed -n "${n}p" "$SIM/status"); [ -n "$line" ] || line=$(tail -n 1 "$SIM/status")
+  [ ! -e "$SIM/down_after_status" ] || mv "$SIM/down_after_status" "$SIM/qubesd_down_calls"
   [ "$line" = NOAGENT ] && exit 1
   # status_flood: a hostile core-net-u: the line, lines made to look like the
   # script's own with a terminal sequence, then 50 MB
@@ -419,7 +489,9 @@ qubes-policy-lint)
 xl)
   [ -n "${FAKE_ROOT-}" ] || { echo "xl: must be run as root" >&2; exit 1; }
   # halt_on_dmesg: the qube under test stops (a crash) as test reads xl dmesg
-  if [ "${1-}" = dmesg ]; then cat "$SIM/xl_dmesg" 2>/dev/null || true
+  if [ "${1-}" = dmesg ]; then
+    [ ! -e "$SIM/fail_dmesg" ] || { echo "fake: xl dmesg failed" >&2; exit 1; }
+    cat "$SIM/xl_dmesg" 2>/dev/null || true
     if [ -e "$SIM/halt_on_dmesg" ]; then rm -f "$SIM/running/$(cat "$SIM/halt_on_dmesg")" "$SIM/halt_on_dmesg"; fi
   else echo "virt_caps : pv hvm hvm_directio pv_directio hap iommu_hap_pt_share"; fi ;;
 sleep)

@@ -434,8 +434,9 @@ How it differs from `switch`:
   the qube before the next `report`.
 - **A rollback that cannot begin moves no qube.** If qubesd does not
   answer (`qvm-ls` fails, which must not read as "no qube uses
-  core-net-u") or the list of qubes to move cannot be saved, `rollback`
-  stops (status 3) before it moves any.
+  core-net-u"), or not about every qube (see *Questions that fail*), or
+  the list of qubes to move cannot be saved, `rollback` stops (status 3)
+  before it moves any.
 
 The probe, its kill test and the watcher have, like the rest of the
 script, run only against the fake dom0 tools.
@@ -464,7 +465,9 @@ Qubes counts a qube that is going down as running, so `qvm-start
 --skip-if-running` would leave it to halt under its clients. It does not
 stop a core-net that serves a running qube (one started on it during
 `switch`'s prompt makes qubesd refuse the shutdown, so core-net never went
-down; or core-net was put back by hand after a rollback that died). It assigns the NIC with `no-strict-reset=true`, as
+down; or core-net was put back by hand after a rollback that died), or that
+may serve one: if qubesd does not say, that attempt of the rollback ends
+there. It assigns the NIC with `no-strict-reset=true`, as
 liteqube does for core-net (`LQ_NET_NO_STRICT_RESET=False` to require a
 reset). Once core-net-u has started, it turns ASPM L1.2 off on the NIC's
 PCIe link, through dom0 Linux's `/sys/bus/pci/devices/<NIC>/link/l1_2_aspm`
@@ -517,6 +520,23 @@ that all are back, and a later step failed) and the command to run. A
 well (it can only start while core-net is down), so remove that assignment
 with `qvm-pci` before deleting core-net-u.
 
+**Questions that fail.** What the script decides rests on qubesd's
+answers, and dom0 restarts qubesd in an update. A question that fails is
+asked again, up to 3 times, a second apart, and is never taken for a "no".
+`qvm-ls` hides one: for a qube that qubesd says nothing about it prints
+`-`, as for "none", and exits 0. The script tells the two apart
+(`provides_network` is True or False in every answer), and asks for a netvm
+or a kernel that alone is missing by itself. Without an answer about every
+qube, `switch` and `try` switch nothing, `uninstall` removes nothing and
+`rollback` moves no qube (status 3); without one about core-net-u, `keep`
+and `extend` leave the trial as it is, and `install` leaves the qube. Each
+says in one line what is not known, names the qubes, and ends with the
+command to type. `switch` and `try` look at core-net's qubes again once
+"Proceed?" is answered: if they are not the ones shown, nothing is switched,
+and the line names both. A qube that never gets an answer (`qvm-prefs NAME`
+tells more) must be repaired or removed first: until then nothing is
+switched, and no rollback goes through.
+
 **Suspend.** The unikernel cannot suspend itself, and when dom0 suspends,
 qubesd's hook (`qubes-suspend.service`) suspends or pauses every running
 qube. So `switch`, `try` and `keep` write
@@ -529,7 +549,10 @@ and dom0's suspend may too) and restarts the mirage firewalls it serves,
 as after `rollback`. That it runs after qubesd has resumed the other
 qubes rests on systemd stopping the two units in the reverse of their
 start order: not yet seen on the hardware. Only a core-net-u that was
-running is started again, and not while core-net runs. During a trial,
+running is started again, and not while core-net runs. If qubesd does not
+say whether it runs, it is halted and noted all the same; one that would
+not halt, and so kept the NIC through the suspend, is restarted after it.
+During a trial,
 a suspend rolls back to core-net first; the hook then stays, doing
 nothing, and `check` says so. The hook waits at most 60 s
 (`LQ_MIRAGE_NET_HOOK_LOCK_WAIT`) for another lq-mirage-net command, then
@@ -1912,6 +1935,18 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   L1.2, no firewall restart, the trial ignored, not removed, one try,
   core-net ignored, the lock waited for without limit, none from `try`)
   each fail a check.
+  Questions that fail (43 checks; 40 fail with the script before them).
+  The fake `qvm-ls`, as the real one, prints `-` for what qubesd did not
+  tell it: all of a qube but its name, state and class, or its netvm or
+  kernel alone. `rollback`, `switch`, `try` and `uninstall` then change
+  nothing and name the qube, or ask for the missing part and go on; one
+  question that fails, or two, changes nothing for any command. A qube put
+  on core-net, or taken from it, while "Proceed?" stands: nothing
+  switched. core-net-u seen stopped once, or three questions failing,
+  before its link is up: no rollback. Neither kept nor said to be, no
+  static address written over, core-net not stopped by force without an
+  answer; core-net-u halted before a suspend all the same, or named and
+  restarted after it.
   Of 93 changes that each break one of those properties, the 82 written
   before the third review each failed at least one check when written; on
   the final script only 26 have been run again (all fail a check: the run
