@@ -107,7 +107,11 @@ qvm-check)
   [ $running = 0 ] || [ -e "$SIM/running/$vm" ] || exit 1
   exit 0 ;;
 qvm-ls)
-  for f in "$SIM"/vms/*; do n=$(basename "$f"); v=$(cat "$SIM/netvm/$n" 2>/dev/null); echo "$n|${v:--}"; done ;;
+  for f in "$SIM"/vms/*; do
+    n=$(basename "$f"); v=$(cat "$SIM/netvm/$n" 2>/dev/null); k=""
+    case "$*" in *NETVM,KERNEL*) k="|$(cat "$SIM/prefs/$n/kernel" 2>/dev/null)" ;; esac
+    echo "$n|${v:--}$k"
+  done ;;
 qvm-create)
   log "$*"; vm=${@: -1}
   [ ! -e "$SIM/vms/$vm" ] || { echo "fake: $vm exists" >&2; exit 1; }

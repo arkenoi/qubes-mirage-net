@@ -11,6 +11,8 @@
 #   lq-mirage-net.sh logs                       # consoles and the boot shim's lines
 #   lq-mirage-net.sh aspm                       # ASPM L1.2 off on the NIC's link (switch does it)
 #   lq-mirage-net.sh rollback                   # clients back to core-net
+#   lq-mirage-net.sh uninstall [--yes]          # remove core-net-u, its kernel, its policy and the
+#                                               # saved state (reports too); after rollback only
 #
 # A trial, to test a build and go back by itself:
 #   lq-mirage-net.sh try [BUILD_QUBE [DIR]]     # install (with BUILD_QUBE), switch, test; rolled
@@ -1736,7 +1738,52 @@ cmd_rollback() {
     # above it stays, and status says so
     sudo rm -f "${STATE}/clients" "${STATE}/old-stopping" "${TRIALF}"
     echo "back on ${OLD}; ${VM} keeps its NIC assignment (it can only start while ${OLD} is down)"
+    [ ! -e "${POLICY}" ] || echo "${VM}, its kernel and its policy (${POLICY}) stay: $0 uninstall removes them"
     restart_mirage_fws ${clients}
+}
+
+# Removes what install, switch and the reports left in dom0. Not while VM
+# is in use or would start with dom0: that needs a rollback first. Run
+# again, it removes what an earlier one could not.
+cmd_uninstall() {
+    local yes="" ok="" list users f
+    case "${1:-}" in "") ;; --yes) yes=1 ;; *) die "uninstall [--yes]" ;; esac
+    if [ -e "${TRIALF}" ] || [ -e "${STATE}/clients" ]; then
+        die "a trial or a switch is not over: $0 rollback first; nothing was removed"
+    fi
+    # a qvm-ls that fails (qubesd restarting) must not read as "none"
+    list=$(qvm-ls --raw-data --fields NAME,NETVM,KERNEL) || die "could not list the qubes; nothing was removed"
+    users=$(awk -F'|' -v n="${VM}" '$2 == n {print $1}' <<<"${list}" | tr '\n' ' ')
+    [ -z "${users}" ] || die "still on ${VM}: ${users}- $0 rollback first, or give them another netvm; nothing was removed"
+    if qvm-check --quiet --running "${VM}" 2>/dev/null || [ "$(qvm-prefs "${VM}" autostart 2>/dev/null)" = True ]; then
+        die "${VM} runs, or starts with dom0: $0 rollback first; nothing was removed"
+    fi
+    echo "to remove: qube ${VM} (its kernelopts and NIC assignment too), ${KDIR}, ${POLICY}, ${STATE} (the saved reports too)"
+    if [ -z "${yes}" ]; then
+        read -r -p "Proceed? [y/N] " ok || true
+        [ "${ok}" = y ] || [ "${ok}" = Y ] || die "nothing was removed"
+    fi
+    if qvm-check --quiet "${VM}" 2>/dev/null; then
+        run qvm-remove --quiet --force "${VM}" || die "${VM} could not be removed; the rest was left as it is"
+    fi
+    sudo rm -f -- "${POLICY}" "${POLICY}.new" "${SWITCHED}" "${SWITCHED}.new"
+    aspm_boot_unhook
+    suspend_unhook
+    # another qube on this kernel would not start without it
+    users=$(awk -F'|' -v n="${VM}" -v k="${KERNEL}" '$3 == k && $1 != n {print $1}' <<<"${list}" | tr '\n' ' ')
+    if [ -n "${users}" ]; then
+        echo "${KDIR} stays: it is the kernel of ${users}" >&2
+    elif [ -d "${KDIR}" ]; then
+        for f in vmlinuz initramfs modules.img; do sudo rm -f -- "${KDIR}/${f}"; done
+        sudo rmdir -- "${KDIR}" || echo "${KDIR} stays: it holds files install did not put there" >&2
+    fi
+    for f in old-stopping suspended faults-at-start probe-creating watch.log watch.log.1 build-qube lq-mirage-net.sh; do
+        sudo rm -f -- "${STATE}/${f}"
+    done
+    sudo rm -f -- "${STATE}"/reports-sent-*
+    sudo rm -rf -- "${REPORTS}"
+    sudo rmdir -- "${STATE}" || echo "${STATE} stays: it holds files this script did not put there" >&2
+    echo "${VM} is uninstalled"
 }
 
 # "exit" on the line of "esac": bash has read it before the command runs,
@@ -1756,6 +1803,7 @@ case "${1:-}" in
     report)   shift; lock; cmd_report "$@" ;;
     # as when switch rolls back: no Ctrl-C, hangup or broken pipe stops it
     rollback) lock; trap '' INT TERM HUP PIPE; set +e; cmd_rollback ;;
+    uninstall) shift; lock; cmd_uninstall "$@" ;;
     watch)    shift; cmd_watch "$@" ;;   # started by try
     sleep-pre)  cmd_sleep_pre ;;         # lq-mirage-net-suspend.service
     sleep-post) cmd_sleep_post ;;

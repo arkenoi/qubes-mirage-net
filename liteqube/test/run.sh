@@ -1261,5 +1261,45 @@ ok '[ $r = 0 ] && short "$d/console.log" && short "$d/dm.log" && grep -q "^last"
    "collect then: the logs it keeps are cut short too"
 bash "$S" rollback > /dev/null 2>&1
 
+# uninstall: everything install, switch and collect put in dom0, but never the
+# network of a qube
+fresh uninstall "${GOOD}"
+B="$SIM/build"; mkdir -p "$B" "$SIM/tmp"; export TMPDIR="$SIM/tmp"
+{ head -c 514 /dev/zero; printf 'HdrS'; head -c 506 /dev/zero; } > "$B/vmlinuz"
+{ printf '\177ELF'; head -c 4092 /dev/zero; } > "$B/initramfs"
+head -c 8192 /dev/zero > "$B/modules.img"
+(cd "$B" && sha256sum vmlinuz initramfs modules.img > SHA256SUMS)
+bash "$S" install buildqube "$B" > /dev/null 2>&1
+removed() { [ ! -e "$SIM/vms/core-net-u" ]; }
+unremoved() { ! removed && [ -e "$SIM/kdir/vmlinuz" ] && [ -e "$SIM/policy.d/30-lq-mirage-net.policy" ] && [ -d "$SIM/lqstate" ]; }
+uninstall() { echo "${ANSWER:-}" | bash "$S" uninstall "$@" > "$SIM/out" 2>&1; }
+switch
+uninstall --yes; r=$?
+ok '[ $r != 0 ] && unremoved && on core-net-u && up core-net-u && grep -q "still on core-net-u: core-fw vault - .* rollback first" "$SIM/out"' \
+   "uninstall while switched: refused, names the qubes on core-net-u"
+bash "$S" collect > /dev/null 2>&1
+echo "core-fw" > "$SIM/lqstate/clients"; uninstall --yes; r=$?
+ok '[ $r != 0 ] && unremoved && grep -q "a switch is not over: .* rollback first" "$SIM/out"' "uninstall after a switch that did not finish: refused"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && unremoved && grep -q "its policy ($SIM/policy.d/30-lq-mirage-net.policy) stay: .* uninstall removes them" "$SIM/out"' \
+   "rollback: says that the qube, its kernel and its policy stay, and what removes them"
+echo True > "$SIM/prefs/core-net-u/autostart"; uninstall --yes; r=$?
+ok '[ $r != 0 ] && unremoved && grep -q "core-net-u runs, or starts with dom0" "$SIM/out"' "uninstall while core-net-u autostarts: refused"
+echo False > "$SIM/prefs/core-net-u/autostart"
+touch "$SIM/qubesd_down"; uninstall --yes; r=$?; rm -f "$SIM/qubesd_down"
+ok '[ $r != 0 ] && unremoved && grep -q "could not list the qubes; nothing was removed" "$SIM/out"' "uninstall while qubesd does not answer: refused"
+ANSWER=n uninstall; r=$?
+ok '[ $r != 0 ] && unremoved && grep -q "^to remove: qube core-net-u .*$SIM/lqstate" "$SIM/out"' "uninstall: lists what goes, and asks"
+bash "$S" uninstall < /dev/null > "$SIM/out" 2>&1; r=$?
+ok '[ $r != 0 ] && unremoved && grep -q "nothing was removed" "$SIM/out"' "uninstall with nobody to answer: nothing removed"
+touch "$SIM/vms/other" "$SIM/kdir/mine"; mkdir -p "$SIM/prefs/other"; echo mirage-net > "$SIM/prefs/other/kernel"
+ANSWER=y uninstall; r=$?
+ok '[ $r = 0 ] && removed && [ -z "$(ls "$SIM/policy.d")" ] && [ ! -e "$SIM/lqstate" ] && [ -z "$(ls "$SIM/systemd" 2>/dev/null)" ] &&
+    on core-net && up core-net && autostart core-net True' \
+   "uninstall: the qube, the policy, the units and the state are gone, core-net as it was"
+ok '[ -e "$SIM/kdir/vmlinuz" ] && grep -q "$SIM/kdir stays: it is the kernel of other" "$SIM/out"' "uninstall: a kernel that another qube uses stays"
+echo other-kernel > "$SIM/prefs/other/kernel"; uninstall --yes; r=$?
+ok '[ $r = 0 ] && [ "$(ls "$SIM/kdir")" = mine ] && [ ! -e "$SIM/lqstate" ]' "uninstall again: the kernel goes too, a file of somebody else's stays"
+
 echo "SUMMARY ${passes} passed, ${fails} failed"
 exit $((fails > 0))
