@@ -284,6 +284,21 @@ let comes_back () =
   settle ();
   Mirage_sleep.pass second;
   Client_vif.stop t;
+  settle ();
+  (* or closes, and never connects *)
+  let t, _, _ = serve 5 in
+  let pauses n = List.init n (fun _ -> close (); offered 5) in
+  let first = pauses 20 in
+  check "closes without a connection: a pause after every fifth"
+    (first = [ 0; 0; 0; 0; 0; 1; 0; 0; 0; 0; 0; 2; 0; 0; 0; 0; 0; 4; 0; 0 ])
+    "%s s" (show first);
+  let r = connect 5 in
+  settle ();
+  check "and it can still connect" (send r) "state %s" (back_state 5);
+  destroy 5;
+  settle ();
+  Mirage_sleep.pass second;
+  Client_vif.stop t;
   settle ()
 
 (* Before it ever connected, or while it was closed; dom0 taking the vif

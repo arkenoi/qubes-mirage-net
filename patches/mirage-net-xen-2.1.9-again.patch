@@ -20,7 +20,7 @@ it had for as long as its frontend stayed.
   can no longer be read, when our directory is gone, or when dom0 has set
   "online" to 0.
 - read_frontend_configuration answers a frontend that closes first, then
-  offers the vif again (InitWait).
+  offers the vif again (InitWait): five times, after that it fails.
 - init_backend ends its transaction also when a write in it fails: xenstored
   keeps an open one, and lets us have only so many.
 - wait_removed waits for the end of the vif alone, for whoever pauses before
@@ -227,7 +227,7 @@ diff -ruN a/lib/s.ml b/lib/s.ml
 diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
 --- a/lib/xenstore.ml
 +++ b/lib/xenstore.ml
-@@ -157,30 +157,112 @@
+@@ -157,30 +157,117 @@
        write_features h frontend `Client f.feature_requests
      ))
  
@@ -343,22 +343,27 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
 +    Xs.make ()
 +    >>= fun xsc ->
 +    let open Xen_os.Device_state in
-+    let rec handshake () =
++    (* A guest that starts may close once or twice before it connects. One
++       that does nothing else has us answer each of its closes: after a few,
++       this attempt has failed, and who makes them can pause before the next. *)
++    let rec handshake closes =
 +      wait_frontend id (function Initialised | Connected | Closing | Closed -> true | _ -> false)
 +      >>= function
++      | Closing | Closed when closes = 5 -> fail (Failure "the frontend closes again and again and does not connect")
 +      | (Closing | Closed) as was ->
 +        (* InitWait only once the frontend has left Closed: Windows' would
 +           take it for another connection to close. *)
 +        close_backend id was >>= fun () ->
 +        wait_frontend_ready id >>= fun () ->
-+        set_backend_state id InitWait >>= handshake
++        set_backend_state id InitWait >>= fun () ->
++        handshake (closes + 1)
 +      | _ -> return ()
 +    in
-+    handshake () >>= fun () ->
++    handshake 0 >>= fun () ->
      Xs.(immediate xsc
        (fun h ->
          read h (frontend / "tx-ring-ref")
-@@ -239,11 +321,19 @@
+@@ -239,11 +326,19 @@
      >>= fun backend ->
      Xs.make ()
      >>= fun xsc ->
@@ -381,7 +386,7 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
      >>= fun () ->
      Xs.(immediate xsc (fun h ->
        read h (backend / "frontend-id")
-@@ -313,9 +403,12 @@
+@@ -313,9 +408,12 @@
  
    let description = "Configuration information will be shared via Xenstore keys"
  
@@ -396,7 +401,7 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
      Xs.wait xsc (fun h ->
          Lwt.try_bind
            (fun () ->
-@@ -332,8 +425,8 @@
+@@ -332,8 +430,8 @@
            )
      )
  
@@ -407,7 +412,7 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
  
    let disconnect_frontend id =
      Xs.make ()
-@@ -344,19 +437,22 @@
+@@ -344,19 +442,22 @@
        write h (path / "state") Xen_os.Device_state.(to_string Closed)
      ))
  
