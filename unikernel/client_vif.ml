@@ -18,10 +18,14 @@ module Log = (val Logs.src_log src : Logs.LOG)
 (* Before the next connection after one that failed: a client can have each
    of them fail, and each costs us memory, hypercalls and XenStore requests.
    Doubled every time, up to a minute; as at first after a connection that
-   lasted a minute. One that its frontend closed is followed at once. *)
+   lasted a minute. One that its frontend closed is followed at once, as a
+   guest that starts closes once or twice; but one that does nothing else
+   costs as much as one that fails, and more than [closes_at_once] closes
+   without a connection that lasted are followed by the same pauses. *)
 let first_pause = Duration.of_sec 1
 let longest_pause = Duration.of_sec 60
 let lasted = Duration.of_sec 60
+let closes_at_once = 5
 
 type t = {
   vif : Dao.ClientVif.t;
@@ -66,24 +70,32 @@ let wait_pause t pause =
   in
   Lwt.pick [ Mirage_sleep.ns pause; fst t.gone; removed ]
 
-let rec connections t ~accept_gso run pause =
+let rec connections t ~accept_gso run ~closes pause =
   connection t ~accept_gso run >>= fun (ended, lasted) ->
-  let pause = if lasted then first_pause else pause in
+  let closes, pause = if lasted then (0, first_pause) else (closes, pause) in
+  let after_pause ~closes =
+    wait_pause t pause >>= fun () ->
+    if is_gone t then Lwt.return_unit
+    else connections t ~accept_gso run ~closes (min longest_pause (Int64.mul 2L pause))
+  in
   if is_gone t then Lwt.return_unit
   else
     match ended with
     | `Removed ->
         Log.info (fun f -> f "client vif %a: removed" Dao.ClientVif.pp t.vif);
         Dao.finish_removal t.vif
-    | `Closed ->
+    | `Closed when closes < closes_at_once ->
         Log.info (fun f -> f "client vif %a: closed" Dao.ClientVif.pp t.vif);
-        connections t ~accept_gso run pause
+        connections t ~accept_gso run ~closes:(closes + 1) pause
+    | `Closed ->
+        Log.info (fun f ->
+            f "client vif %a: closed again soon: to be served again in %a" Dao.ClientVif.pp t.vif Duration.pp pause);
+        after_pause ~closes
     | `Failed ex ->
         Log.warn (fun f ->
             f "client vif %a: failed (%s): disconnected, to be served again in %a" Dao.ClientVif.pp t.vif
               (Printexc.to_string ex) Duration.pp pause);
-        wait_pause t pause >>= fun () ->
-        if is_gone t then Lwt.return_unit else connections t ~accept_gso run (min longest_pause (Int64.mul 2L pause))
+        after_pause ~closes
 
 (* [run backend ~cleanup_tasks] is what is done with a connection: it ends
    with it, or fails if it cannot go on. [cleanup_tasks] are performed then,
@@ -93,7 +105,7 @@ let serve vif ~accept_gso run =
   let t = { vif; gone = Lwt.wait () } in
   let served =
     Lwt.catch
-      (fun () -> connections t ~accept_gso run first_pause)
+      (fun () -> connections t ~accept_gso run ~closes:0 first_pause)
       (fun ex ->
         Log.err (fun f -> f "client vif %a: %s: no longer served" Dao.ClientVif.pp vif (Printexc.to_string ex));
         Lwt.return_unit)
