@@ -1220,8 +1220,9 @@ waitfor "! alive $w" 10
 fresh fwretryclient "${GOOD}"
 mfw core-fw mirage-firewall; notrial; echo "core-net 1" > "$SIM/fail_set_vault_netvm"
 LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=1h trial; r=$?; w=$(pidof_watch)
-ok '[ $r = 1 ] && on core-net && up core-fw && ! saved && grep -q "the rollback failed (attempt 1 of 5)" "$SIM/out" && restarts 2 && ! due' \
-   "try: the same, another qube not reconnected at the first attempt"
+ok '[ $r = 1 ] && on core-net && up core-fw && ! saved && grep -q "the rollback failed (attempt 1 of 5)" "$SIM/out" && restarts 2 && ! due &&
+    grep -q "^not back on core-net: vault; fix that, then run .* rollback again$" "$SIM/out"' \
+   "try: the same, another qube not reconnected at the first attempt, which names it"
 waitfor "! alive $w" 10
 fresh fwretryself "${GOOD}"
 mfw core-fw mirage-firewall; notrial; echo "core-net 1" > "$SIM/fail_set_core-fw_netvm"
@@ -1250,6 +1251,8 @@ ok '[ $r = 1 ] && on core-net-u && up core-fw && restarts 0 && due && tail -n 1 
    "switch: a mirage firewall that does not shut down: switched, but the last line says it was not restarted, and exit 1"
 LQ_MIRAGE_NET_PROBE=none bash "$S" test > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 1 ] && grep -q "^FAIL firewall: core-fw was not restarted after its netvm was changed" "$SIM/out"' "test: a failed test"
+LQ_MIRAGE_NET_RESTART_FW=none LQ_MIRAGE_NET_PROBE=none bash "$S" test > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && ! grep -q "firewall:" "$SIM/out"' "test with LQ_MIRAGE_NET_RESTART_FW=none: says nothing of it"
 rm -f "$SIM/stuck_shutdown_core-fw"; qvm-shutdown core-fw; qvm-start core-fw   # by hand, as told
 LQ_MIRAGE_NET_PROBE=none bash "$S" test > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && ! grep -q "firewall:" "$SIM/out"' "test, once it was restarted by hand: seen"
@@ -1261,6 +1264,97 @@ ok '[ $r = 1 ] && on core-net && up core-fw && due && ! marker && tail -n 1 "$SI
 waitfor "! alive $w" 10
 rm -f "$SIM/stuck_shutdown_core-fw"; bash "$S" rollback > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && up core-fw && restarts 1 && ! due && [ ! -e "$SIM/lqstate/fw-down" ]' "rollback after that: restarts it"
+fresh fwlate "${GOOD}"
+mfw core-fw mirage-firewall; touch "$SIM/stuck_shutdown_core-fw"; switch
+LQ_MIRAGE_NET_PROBE=none bash "$S" test > /dev/null 2>&1
+rm -f "$SIM/running/core-fw" "$SIM/stuck_shutdown_core-fw"   # its shutdown goes through later than qvm-shutdown waited
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-fw && grep -q "^qvm-start --skip-if-running core-fw$" "$SIM/log" && [ "$(grep -c -- "--force core-fw" "$SIM/log")" = 1 ] &&
+    ! due && [ ! -e "$SIM/lqstate/fw-down" ]' "a firewall that halts later than its shutdown waited: the next command starts it"
+fresh fwstuckwatch "${GOOD}"
+mfw core-fw mirage-firewall; LQ_MIRAGE_NET_TRIAL=1h trial; w=$(field watcher)
+touch "$SIM/stuck_shutdown_core-fw"; bash "$S" extend 1s > /dev/null 2>&1
+ok 'waitfor "! alive $w" 40 && on core-net && due && grep -q "notify-send .*back on core-net, but not restarted: core-fw (" "$SIM/log"' \
+   "a trial's watcher rolls back, a mirage firewall does not shut down: its notice says that it was not restarted"
+
+# only a firewall whose netvm was changed is restarted
+fresh fwrefused "${GOOD}"
+mfw core-fw mirage-firewall; touch "$SIM/fail_pref_core-fw_netvm"
+switch; r=$?
+ok '[ $r = 1 ] && on core-net && up core-fw && ! saved && grep -q "switch failed" "$SIM/out" && restarts 0 && ! due' \
+   "switch: a mirage firewall that qubesd does not disconnect keeps its uplink: rolled back, and not restarted"
+fresh fwrefused2 "${GOOD}"
+mfw core-fw mirage-firewall; touch "$SIM/fail_pref_vault_netvm"
+switch; r=$?
+ok '[ $r = 1 ] && on core-net && up core-fw && ! saved && restarts 1 && ! due' "switch: the qube after it is not disconnected: rolled back, that firewall restarted once"
+fresh fwboot "${GOOD}"
+mfw core-fw mirage-firewall; mkdir -p "$SIM/lqstate"   # it has the xid of the note again, in another boot of dom0
+echo "core-fw 1 00000000-0000-0000-0000-000000000000" > "$SIM/lqstate/fw-restart"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && restarts 0 && ! due' "a note from an earlier boot of dom0: over, the firewall not restarted for it"
+echo "core-fw 1 $(cat /proc/sys/kernel/random/boot_id)" > "$SIM/lqstate/fw-restart"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && restarts 1 && ! due' "(and one from this boot: restarted)"
+
+# none is forgotten: not when the command is killed, and not because qubesd
+# leaves a question open, whichever it is
+fresh fwkilledswitch "${GOOD}"
+mfw core-fw mirage-firewall; echo core-net-u > "$SIM/kill_on_set_vault_netvm"
+switch; r=$?
+ok '[ $r != 0 ] && [ "$(cat "$SIM/netvm/core-fw")" = core-net-u ] && [ -z "$(cat "$SIM/netvm/vault")" ] && restarts 0 && due' "switch killed while it connects the qubes: the firewall is noted already"
+qvm-prefs vault netvm core-net-u   # by hand
+LQ_MIRAGE_NET_PROBE=none bash "$S" test > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 1 ] && grep -q "^FAIL firewall: core-fw was not restarted after its netvm was changed" "$SIM/out"' "test, the last qube connected by hand: names it"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-fw && restarts 1 && ! due && ! saved' "rollback after that: restarts it"
+fresh fwna "${GOOD}"
+mfw core-fw mirage-firewall; touch "$SIM/na_core-fw"
+switch; r=$?
+ok '[ $r = 1 ] && on core-net-u && up core-fw && restarts 0 && due && tail -n 1 "$SIM/out" | grep -q "^but not restarted, so their uplink may not follow the move: core-fw - "' \
+   "switch: qubesd cannot tell the firewall's state: switched, the last line says that it was not restarted"
+rm -f "$SIM/na_core-fw"; bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-fw && restarts 1 && ! due' "rollback, once it can: restarts it"
+# one qvm-ls after the other fails: nothing is changed, or the firewall is
+# restarted, or it stays noted and is named
+kept() { on "$1" && up "$1" && restarts "$2" && ! due; }
+named() { on "$1" && up "$1" && due && grep -q "^could not restart core-fw: " "$SIM/out"; }
+used=0
+for i in 0 1 2 3 4 5 6 7; do
+    fresh "fwlsswitch$i" "${GOOD}"
+    mfw core-fw mirage-firewall; echo "$i 1" > "$SIM/fail_ls"
+    switch; r=$?
+    [ "$(cat "$SIM/fail_ls")" != "0 0" ] || used=$((used + 1))
+    ok '{ [ $r != 0 ] && ! saved && kept core-net 0; } || { [ $r = 0 ] && kept core-net-u 1; } || { [ $r = 1 ] && named core-net-u; }' "switch, qvm-ls fails once, after $i calls"
+done
+ok '[ $used -ge 4 ] && [ $used -le 7 ]' "(all of a switch's calls of qvm-ls were among them)"
+used=0
+for i in 0 1 2 3 4; do
+    fresh "fwlsback$i" "${GOOD}"
+    mfw core-fw mirage-firewall; LQ_MIRAGE_NET_RESTART_FW=none switch; echo "$i 1" > "$SIM/fail_ls"
+    bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+    [ "$(cat "$SIM/fail_ls")" != "0 0" ] || used=$((used + 1))
+    ok '{ [ $r = 3 ] && kept core-net-u 0; } || { [ $r = 0 ] && { kept core-net 1 || named core-net; }; }' "rollback, qvm-ls fails once, after $i calls"
+done
+ok '[ $used -ge 2 ] && [ $used -le 4 ]' "(all of a rollback's calls of qvm-ls were among them)"
+for q in fail_get_vault_netvm na_core-fw; do
+    fresh "fwunread_$q" "${GOOD}"
+    mfw core-fw mirage-firewall; switch
+    qvm-prefs core-fw netvm ''; qvm-prefs vault netvm ''; echo "core-fw vault" > "$SIM/lqstate/clients"; touch "$SIM/$q"
+    bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+    ok '[ $r = 0 -o $q = na_core-fw ] && on core-net && ! saved' "rollback of qubes left without a netvm: none is forgotten because a question about it fails ($q)"
+done
+# its xid tells whether a firewall was started since: also one that was
+# started while it had no netvm needs its restart, and one without an xid
+# is on its way down, not started since
+fresh fwagain "${GOOD}"
+mfw core-fw mirage-firewall; echo core-fw > "$SIM/restart_on_set_vault_netvm"
+switch; r=$?
+ok '[ $r = 0 ] && on core-net-u && up core-fw && restarts 1 && ! due' "switch: a mirage firewall that is started again while it has no netvm is restarted all the same"
+fresh fwnoxid "${GOOD}"
+mfw core-fw mirage-firewall; mkdir -p "$SIM/lqstate"; echo core-fw > "$SIM/lqstate/fw-down"; touch "$SIM/noxid_core-fw"
+echo "core-fw 5 $(cat /proc/sys/kernel/random/boot_id)" > "$SIM/lqstate/fw-restart"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && up core-fw && restarts 1 && ! due' "a firewall on its way down, whose xid is not known any more: started again"
 
 # qubesd that stops answering while the clients have no netvm: the rollback
 # is tried again, and if that does not help, what is left says so
@@ -1360,6 +1454,17 @@ bash "$(C)" sleep-post > /dev/null 2>&1
 bash "$S" rollback > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && on core-net && [ ! -e "$(U)" ] && grep -q "^systemctl disable lq-mirage-net-suspend.service$" "$SIM/log"' \
    "rollback: the suspend hook disabled and removed"
+fresh suspendls 'link=down uplink=[none] mac=x' "${GOOD}"
+mfw core-fw mirage-firewall; switch
+bash "$(C)" sleep-pre > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && ! up core-net-u && due' "sleep-pre: the mirage firewall behind core-net-u is noted, to be restarted on resume"
+: > "$SIM/log"; echo "0 99" > "$SIM/fail_ls"
+bash "$(C)" sleep-post > "$SIM/out" 2>&1; r=$?; rm -f "$SIM/fail_ls"
+ok '[ $r = 0 ] && up core-net-u && restarts 0 && named core-net-u' "sleep-post, qubesd does not list the qubes: it is named, and stays noted"
+LQ_MIRAGE_NET_PROBE=none bash "$S" test > "$SIM/out" 2>&1; r=$?
+ok '[ $r != 0 ] && tail -n 3 "$SIM/out" | grep -q "core-fw"' "test after that: names it"
+: > "$SIM/log"; bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && kept core-net 1' "rollback after that: restarts it"
 fresh suspendnone 'link=down uplink=[none] mac=x' "${GOOD}"
 LQ_MIRAGE_NET_SUSPEND=none switch; r=$?
 ok '[ $r = 0 ] && on core-net-u && [ ! -e "$(U)" ] && ! grep -q "enable lq-mirage-net-suspend" "$SIM/log"' "LQ_MIRAGE_NET_SUSPEND=none: no suspend hook"
@@ -1438,6 +1543,7 @@ ok '[ $r != 0 ] && unremoved && grep -q "^to remove: qube core-net-u .*$SIM/lqst
 bash "$S" uninstall < /dev/null > "$SIM/out" 2>&1; r=$?
 ok '[ $r != 0 ] && unremoved && grep -q "nothing was removed" "$SIM/out"' "uninstall with nobody to answer: nothing removed"
 touch "$SIM/vms/other" "$SIM/kdir/mine"; mkdir -p "$SIM/prefs/other"; echo mirage-net > "$SIM/prefs/other/kernel"
+echo "core-fw 1 boot" > "$SIM/lqstate/fw-restart"; echo core-fw > "$SIM/lqstate/fw-down"
 ANSWER=y uninstall; r=$?
 ok '[ $r = 0 ] && removed && [ -z "$(ls "$SIM/policy.d")" ] && [ ! -e "$SIM/lqstate" ] && [ -z "$(ls "$SIM/systemd" 2>/dev/null)" ] &&
     on core-net && up core-net && autostart core-net True' \

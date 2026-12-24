@@ -65,7 +65,7 @@
 # LQ_MIRAGE_NET_RESTART_FW=none leaves them running as they are. One that
 # does not start again, or could not be shut down: switch names it last and
 # exits 1 (core-net-u keeps the network), and for try it is a failed test.
-# They are noted before their netvm is changed, until they have been
+# They are noted as their netvm is changed, until they (or dom0) have been
 # restarted: what one command, or one attempt of a rollback, leaves undone,
 # the next one does.
 #
@@ -213,8 +213,8 @@ LOGDIR=${LQ_MIRAGE_NET_LOGDIR:-/var/log/xen/console}
 TRIALF=${STATE}/trial
 # the mirage firewalls being restarted (restart_mirage_fws), one a line
 FW_DOWN=${STATE}/fw-down
-# those that have to be, as their netvm is being changed (note_fws): a line
-# each, with the xid it ran under then
+# those that have to be, as their netvm was changed (note_fws): a line each,
+# with the xid it runs under and dom0's boot (xids begin again with it)
 FW_STALE=${STATE}/fw-restart
 # VM was halted for a suspend: start it on resume
 SLEEP_MARK=${STATE}/suspended
@@ -354,6 +354,36 @@ has_name() { awk -F'|' -v n="$1" '($1 "") == n {f = 1} END {exit !f}'; }
 
 clients_of() {
     qvm-ls --raw-data --fields NAME,NETVM | awk -F'|' -v n="$1" '$2 == n {print $1}'
+}
+
+# Every qube, a line each: NAME|STATE|XID|PROVIDES_NETWORK|KERNEL|NETVM ("-":
+# none); 1 if qubesd does not answer. All that a decision needs from one
+# answer: of several questions one may fail, as while qubesd restarts, and
+# that reads as "not running", "no firewall" or "no netvm".
+all_qubes() {
+    local list
+    list=$(qvm-ls --raw-data --fields NAME,STATE,XID,PROVIDES_NETWORK,KERNEL,NETVM 2>/dev/null) && [ -n "${list}" ] || return 1
+    printf '%s\n' "${list}"
+}
+# The qubes of LIST (all_qubes) with the netvm NETVM
+clients_in() { awk -F'|' -v n="$2" '$6 == n {print $1}' <<< "$1"; }
+# QUBE as LIST has it: Q_STATE is what qvm-ls calls it (Running, Halted,
+# Halting, Paused, ...), "gone" if LIST has no such qube, "unknown" if LIST is
+# empty (qubesd did not answer) or says nothing about its state; Q_XID, "-" if
+# not known (-1: it stopped meanwhile); Q_NETVM; and Q_FW, its kernel if it is
+# a mirage firewall (provides_network, and "mirage" in the kernel's name),
+# else empty
+look_up() {
+    local line net kernel
+    Q_STATE=unknown; Q_XID=-; Q_NETVM=""; Q_FW=""
+    [ -n "$1" ] || return 0
+    line=$(awk -F'|' -v n="$2" '($1 "") == n' <<< "$1")
+    if [ -z "${line}" ]; then Q_STATE=gone; return 0; fi
+    IFS='|' read -r _ Q_STATE Q_XID net kernel Q_NETVM <<< "${line}"
+    case "${Q_STATE}" in ""|-|NA) Q_STATE=unknown ;; esac
+    [ "${Q_XID}" != -1 ] || Q_XID=-
+    [ "${Q_NETVM}" != - ] || Q_NETVM=""
+    case "${net} ${kernel}" in "True "*mirage*) Q_FW=${kernel} ;; esac
 }
 
 # PCI devices. Qubes R4.2 names one by its bus address (dom0:57_00.0); R4.3
@@ -563,6 +593,7 @@ hook_lock() {
     echo "$1: another lq-mirage-net command held the lock for ${HOOK_LOCK_S} s: going on without it" >&2 || true
 }
 cmd_sleep_pre() {
+    local list
     hook_lock suspend
     if [ -e "${TRIALF}" ]; then
         echo "suspend: a trial is under way: back to ${OLD} first" || true
@@ -575,8 +606,10 @@ cmd_sleep_pre() {
         echo "suspend: ${VM} is not running: nothing to do" || true
         return 0
     fi
-    # before the halt: resume starts it again even if the halt fails half-way
+    # before the halt: resume starts it again even if the halt fails half-way,
+    # and the mirage firewalls, even if qubesd does not list them then
     sudo touch "${SLEEP_MARK}" || true
+    if list=$(all_qubes); then note_fws "${list}" $(clients_in "${list}" "${VM}") || true; fi
     echo "suspend: halting ${VM}; the qubes behind it are without network until resume" || true
     if ! run qvm-shutdown --wait --force --timeout "${HALT_S}" "${VM}"; then
         run qvm-kill "${VM}" || echo "suspend: ${VM} would not stop" >&2 || true
@@ -829,9 +862,14 @@ wait_healthy() {
 # failure returns 1 (set -e does not apply in a function called from "if")
 # and the caller rolls back.
 switch_over() {
-    local clients=$1 sbdf=$2 c
-    note_fws ${clients} || return 1
-    for c in ${clients}; do run qvm-prefs --quiet --set "${c}" netvm '' || return 1; done
+    local clients=$1 sbdf=$2 list=$3 c
+    for c in ${clients}; do
+        run qvm-prefs --quiet --set "${c}" netvm '' || return 1
+        # each with its own netvm's change: one that keeps its netvm needs no
+        # restart. (Stopped just before this: rollback finds the qube without
+        # a netvm, and notes it.)
+        note_fws "${list}" "${c}" || return 1
+    done
     # for rollback: OLD may still be going down when this stops (a Ctrl-C,
     # or qvm-shutdown giving up); removed once the switch is done
     boot_id | sudo tee "${STATE}/old-stopping" > /dev/null || return 1
@@ -865,7 +903,7 @@ switch_ready() {
 switch_common() {
     local mode=$1; shift
     switch_ready
-    local dev=${1:-${DEV}} clients mine ok qid dvm halted stale
+    local dev=${1:-${DEV}} clients mine ok qid dvm list halted stale
     mine=$(clients_of "${VM}")
     [ -z "${mine}" ] || die "these qubes use ${VM} already: $(echo ${mine}); $0 rollback first"
     [ ! -e "${STATE}/clients" ] \
@@ -912,7 +950,9 @@ EOT
         pci_assign "${VM}" "${dev}"
     fi
     sudo mkdir -p "${STATE}"
-    halted_fws > /dev/null   # those started by hand since go off the list
+    # for note_fws: before any of them is without a network
+    list=$(all_qubes) \
+        || die "qvm-ls failed (does qubesd answer?): nothing switched (${dev} stays assigned to ${VM} as well)"
     # the watcher, before the first client is disconnected: no trial without it
     [ "${mode}" = switch ] || trial_start "${dev}" \
         || die "the trial's watcher did not start: nothing switched (${dev} stays assigned to ${VM} as well)"
@@ -922,7 +962,7 @@ EOT
     # interrupted (Ctrl-C while waiting, a closed terminal, or the pipe to a
     # "| tee" that died with it): back to OLD, as on a failure
     trap 'rollback_after "interrupted"' INT TERM HUP PIPE
-    switch_over "${clients}" "$(sbdf_of "${dev}")" || rollback_after "switch failed (see: $0 logs)"
+    switch_over "${clients}" "$(sbdf_of "${dev}")" "${list}" || rollback_after "switch failed (see: $0 logs)"
     # before the trial's time starts, and while an interruption still rolls back
     RESTART_WHY="the move to ${VM}"
     restart_mirage_fws ${clients}
@@ -1240,7 +1280,7 @@ watch_rollback() {
         if [ "${rc}" = 0 ]; then
             halted=$(halted_fws)
             stale=$(stale_fws)
-            desktop "The trial of ${VM} ${what}: back on ${OLD}${halted:+, but not running: ${halted}}${stale:+, but not restarted: ${stale}}(${STATE}/watch.log)"
+            desktop "The trial of ${VM} ${what}: back on ${OLD}${halted:+, but not running: ${halted% }}${stale:+, but not restarted: ${stale% }} (${STATE}/watch.log)"
             return 0
         fi
         if [ "${rc}" = 3 ]; then
@@ -1695,15 +1735,6 @@ old_halt() {
     qvm-check --quiet "${OLD}" 2>/dev/null && ! qvm-check --quiet --running "${OLD}" 2>/dev/null
 }
 
-# QUBE's kernel, if it is a mirage firewall (provides_network, "mirage" in
-# its kernel's name); 1: it is none; 2: qubesd did not say
-fw_kernel() {
-    local v
-    v=$(qvm-prefs -- "$1" provides_network 2>/dev/null) || return 2
-    [ "${v}" = True ] || return 1
-    v=$(qvm-prefs -- "$1" kernel 2>/dev/null) || return 2
-    case "${v}" in *mirage*) echo "${v}" ;; *) return 1 ;; esac
-}
 # FILE (FW_DOWN or FW_STALE) holds LINES from now on; without lines it goes
 fw_save() {
     if [ -n "$2" ]; then printf '%s\n' "$2" | sudo tee "$1" > /dev/null
@@ -1713,31 +1744,30 @@ fw_save() {
 fw_forget() { fw_save "$1" "$(awk -v n="$2" '($1 "") != n' "$1" 2>/dev/null)" || true; }
 fw_listed() { [ -n "$(awk -v n="$2" '($1 "") == n' "$1" 2>/dev/null)" ]; }
 
-# Before the netvm of QUBES is changed: those that run and are mirage
-# firewalls go into FW_STALE, which holds them until they have been restarted,
-# whichever command does that and however this one ends. So do those that
-# qubesd says nothing about: restart_mirage_fws asks again.
+# The netvm of QUBES is being changed: those that LIST (all_qubes) shows as
+# mirage firewalls, running or not known to be halted, go into FW_STALE, which
+# holds them until they have been restarted, whichever command does that and
+# however this one ends.
 note_fws() {
-    local c x add=""
+    local list=$1 c boot add=""
+    shift
     [ "${RESTART_FW}" = mirage ] || return 0
+    boot=$(boot_id) || return 1
     for c in "$@"; do
-        if ! qvm-check --quiet --running "${c}" 2>/dev/null; then
-            ! qvm-check --quiet "${c}" 2>/dev/null || continue   # halted
-        fi
-        fw_kernel "${c}" > /dev/null || [ $? = 2 ] || continue
-        x=$(qvm-prefs -- "${c}" xid 2>/dev/null) || x=""
-        add+="${c} ${x:--}"$'\n'
+        look_up "${list}" "${c}"
+        case "${Q_STATE}" in Halted|gone) continue ;; esac
+        [ -z "${Q_FW}" ] || add+="${c} ${Q_XID} ${boot}"$'\n'
     done
-    [ -z "${add}" ] || fw_save "${FW_STALE}" "$({ printf '%s' "${add}"; cat "${FW_STALE}" 2>/dev/null; } | awk '!seen[$1]++')"
+    [ -z "${add}" ] || fw_save "${FW_STALE}" \
+        "$({ printf '%s' "${add}"; cat "${FW_STALE}" 2>/dev/null; } | awk '!seen[$1]++')"
 }
-# QUBE is noted there, and has not been started since (by hand, say: every
-# start gives it another xid)
+# QUBE, which has the xid XID now (-: not known), is noted there and has not
+# been started since (by hand, say: every start gives it another xid)
 fw_stale() {
-    local was now
-    fw_listed "${FW_STALE}" "$1" || return 1
-    was=$(awk -v n="$1" '($1 "") == n {print $2}' "${FW_STALE}")
-    now=$(qvm-prefs -- "$1" xid 2>/dev/null) || now=""
-    [ "${was}" = - ] || [ -z "${now}" ] || [ "${was}" = "${now}" ]
+    local was
+    was=$(awk -v n="$1" -v b="$(boot_id)" '($1 "") == n && $3 == b {print $2}' "${FW_STALE}" 2>/dev/null) || true
+    [ -n "${was}" ] || return 1
+    [ "${was}" = - ] || [ "$2" = - ] || [ "${was}" = "$2" ]
 }
 
 # The last step of a switch and of a rollback: restart the mirage firewalls
@@ -1747,94 +1777,112 @@ fw_stale() {
 # failure left halted is started by the next one, whichever command that is.
 # One is in both lists until it has halted: it may be on its way down.
 restart_mirage_fws() {
-    local c k rc list why="${OLD}'s return"
+    local c list why="${OLD}'s return"
     [ -z "${RESTART_WHY:-}" ] || why=${RESTART_WHY}
-    note_fws "$@" || true
+    # by its xid now: one started since it was noted had the old netvm, or none
+    if list=$(all_qubes); then note_fws "${list}" "$@" || true; fi
     for c in $({ cut -d' ' -f1 "${FW_STALE}"; cat "${FW_DOWN}"; } 2>/dev/null | awk '!seen[$0]++'); do
-        if qvm-check --quiet --running "${c}" 2>/dev/null; then
-            if ! fw_stale "${c}"; then   # started since, by hand, say
-                fw_forget "${FW_STALE}" "${c}"; fw_forget "${FW_DOWN}" "${c}"
-                continue
-            fi
-            [ "${RESTART_FW}" = mirage ] || continue
-            rc=0; k=$(fw_kernel "${c}") || rc=$?
-            if [ "${rc}" = 1 ]; then
-                fw_forget "${FW_STALE}" "${c}"
-                continue
-            fi
-            # without a netvm it would need another restart once it has one
-            if [ "${rc}" = 0 ] && [ -z "$(qvm-prefs -- "${c}" netvm 2>/dev/null)" ]; then
-                echo "${c}: a mirage firewall without a netvm now: not restarted before it has one" >&2
-                continue
-            fi
-            if [ "${rc}" = 0 ]; then
-                echo "${c}: a mirage firewall (kernel ${k}), restarting it: its uplink may not follow ${why}; the qubes behind it are without network until it is up (LQ_MIRAGE_NET_RESTART_FW=none: not)"
-                fw_listed "${FW_DOWN}" "${c}" || fw_save "${FW_DOWN}" "$({ cat "${FW_DOWN}" 2>/dev/null; echo "${c}"; })" || true
-                if run qvm-shutdown --wait --force "${c}"; then
-                    fw_forget "${FW_STALE}" "${c}"   # any start will do now
-                    if run qvm-start "${c}"; then fw_forget "${FW_DOWN}" "${c}"; continue; fi
-                fi
-            fi
-        elif list=$(qvm-ls --raw-data --fields NAME) && ! has_name "${c}" <<< "${list}"; then
-            # removed since: forgotten
+        list=$(all_qubes) || list=""
+        look_up "${list}" "${c}"
+        case "${Q_STATE}" in
+        unknown)   # it stays noted
+            [ "${RESTART_FW}" = mirage ] || fw_listed "${FW_DOWN}" "${c}" || continue
+            ;;
+        gone)   # removed since: forgotten
             fw_forget "${FW_STALE}" "${c}"; fw_forget "${FW_DOWN}" "${c}"
             continue
-        elif fw_listed "${FW_DOWN}" "${c}"; then
+            ;;
+        Halted)
+            if ! fw_listed "${FW_DOWN}" "${c}"; then
+                fw_forget "${FW_STALE}" "${c}"   # halted by someone else: its next start will do
+                continue
+            fi
             echo "${c}: a mirage firewall that an earlier restart left halted, starting it"
             if run qvm-start --skip-if-running "${c}"; then
                 fw_forget "${FW_STALE}" "${c}"; fw_forget "${FW_DOWN}" "${c}"
                 continue
             fi
-        elif qvm-check --quiet "${c}" 2>/dev/null; then
-            fw_forget "${FW_STALE}" "${c}"   # halted by someone else: its next start will do
-            continue
-        fi
+            ;;
+        *)
+            if ! fw_stale "${c}" "${Q_XID}"; then   # started since, by hand, say
+                fw_forget "${FW_STALE}" "${c}"; fw_forget "${FW_DOWN}" "${c}"
+                continue
+            fi
+            [ "${RESTART_FW}" = mirage ] || continue
+            if [ -z "${Q_FW}" ]; then   # it has another kernel now
+                fw_forget "${FW_STALE}" "${c}"
+                continue
+            fi
+            # without a netvm it would need another restart once it has one
+            if [ -z "${Q_NETVM}" ]; then
+                echo "${c}: a mirage firewall without a netvm now: not restarted before it has one" >&2
+                continue
+            fi
+            echo "${c}: a mirage firewall (kernel ${Q_FW}), restarting it: its uplink may not follow ${why}; the qubes behind it are without network until it is up (LQ_MIRAGE_NET_RESTART_FW=none: not)"
+            fw_listed "${FW_DOWN}" "${c}" || fw_save "${FW_DOWN}" "$({ cat "${FW_DOWN}" 2>/dev/null; echo "${c}"; })" || true
+            if run qvm-shutdown --wait --force "${c}"; then
+                fw_forget "${FW_STALE}" "${c}"   # any start will do now
+                if run qvm-start "${c}"; then fw_forget "${FW_DOWN}" "${c}"; continue; fi
+            fi
+            ;;
+        esac
         echo "could not restart ${c}: qvm-shutdown --wait --force ${c} && qvm-start ${c}" >&2
     done
     return 0
 }
-# Those that did not come back, each followed by a space. One that runs again
-# goes off the list: halted later on purpose, it is not to be started. Not
-# while it still waits for its restart: it may be on its way down.
+# Those that did not come back, each followed by a space (also one that qubesd
+# says nothing about: it was going down). One that runs again goes off the
+# list: halted later on purpose, it is not to be started. Not while it still
+# waits for its restart: it may be on its way down.
 halted_fws() {
-    local c
-    for c in $(cat "${FW_DOWN}" 2>/dev/null); do
-        if ! qvm-check --quiet --running "${c}" 2>/dev/null; then printf '%s ' "${c}"
-        elif ! fw_stale "${c}"; then fw_forget "${FW_DOWN}" "${c}"; fi
+    local c list
+    [ -s "${FW_DOWN}" ] || return 0
+    list=$(all_qubes) || list=""
+    for c in $(cat "${FW_DOWN}"); do
+        look_up "${list}" "${c}"
+        case "${Q_STATE}" in
+            gone) fw_forget "${FW_DOWN}" "${c}" ;;
+            Halted|unknown) printf '%s ' "${c}" ;;
+            *) fw_stale "${c}" "${Q_XID}" || fw_forget "${FW_DOWN}" "${c}" ;;
+        esac
     done
 }
 # Those that run, but were not restarted, likewise
 stale_fws() {
-    local c
-    [ "${RESTART_FW}" = mirage ] || return 0
-    for c in $(cut -d' ' -f1 "${FW_STALE}" 2>/dev/null); do
-        ! { qvm-check --quiet --running "${c}" 2>/dev/null && fw_stale "${c}"; } || printf '%s ' "${c}"
+    local c list
+    [ "${RESTART_FW}" = mirage ] && [ -s "${FW_STALE}" ] || return 0
+    list=$(all_qubes) || list=""
+    for c in $(cut -d' ' -f1 "${FW_STALE}"); do
+        look_up "${list}" "${c}"
+        case "${Q_STATE}" in Halted|gone) continue ;; esac
+        ! fw_stale "${c}" "${Q_XID}" || printf '%s ' "${c}"
     done
 }
 
 # EVIDENCE_SAVED: rollback_after's earlier attempt got past that
 EVIDENCE_SAVED=""
 cmd_rollback() {
-    local clients c n failed="" auto_failed=""
+    local clients list c failed="" auto_failed=""
     # test's disposable goes (it is not moved to OLD)
     probe_cleanup || true
     # any qube using VM now (a qvm-ls that fails, as while qubesd restarts,
     # must not read as "none": they would stay on a halted VM), and those
     # an unfinished switch or rollback moved (it left their list) unless
     # their netvm was set to something else since
-    clients=$(clients_of "${VM}") \
+    list=$(all_qubes) \
         || die_unchanged "could not list the qubes using ${VM} (does qubesd answer?): no qube moved back; $0 rollback again"
-    halted_fws > /dev/null   # those started by hand since go off the list
+    clients=$(clients_in "${list}" "${VM}")
     # what shows how VM did, before it stops
     if [ -z "${EVIDENCE_SAVED}" ] && { qvm-check --quiet --running "${VM}" 2>/dev/null || [ -e "${TRIALF}" ]; }; then
         collect "${ROLLBACK_REASON:-rollback}" || echo "evidence not saved" >&2
     fi
     for c in $(cat "${STATE}/clients" 2>/dev/null || true); do
-        n=$(qvm-prefs -- "${c}" netvm 2>/dev/null) || continue
-        case "${n}" in
+        look_up "${list}" "${c}"
+        [ "${Q_STATE}" != gone ] || continue   # removed since
+        case "${Q_NETVM}" in
             ""|"${VM}") clients="${clients} ${c}" ;;
             "${OLD}") ;;
-            *) echo "${c}: netvm ${n} now, left as it is" ;;
+            *) echo "${c}: netvm ${Q_NETVM} now, left as it is" ;;
         esac
     done
     clients=$(printf '%s\n' ${clients} | sort -u)
@@ -1847,7 +1895,7 @@ cmd_rollback() {
     # from now on (no step above changed anything) TOR's
     # liteqube.WifiRequestAP goes to OLD again
     [ ! -e "${SWITCHED}" ] || run sudo rm -f "${SWITCHED}" || echo "could not remove ${SWITCHED}" >&2
-    note_fws ${clients} || echo "could not write ${FW_STALE}: a mirage firewall may stay without its restart" >&2
+    note_fws "${list}" ${clients} || echo "could not write ${FW_STALE}: a mirage firewall may stay without its restart" >&2
     for c in ${clients}; do run qvm-prefs --quiet --set "${c}" netvm '' || true; done
     run qvm-shutdown --wait --force "${VM}" || true
     # a VM that does not shut down holds the NIC that OLD needs
@@ -1864,7 +1912,7 @@ cmd_rollback() {
             || die "${OLD} did not start; $(echo ${clients}) have no netvm. Fix ${OLD}, then run $0 rollback again"
     fi
     for c in ${clients}; do
-        run qvm-prefs --quiet --set "${c}" netvm "${OLD}" || { echo "could not reconnect ${c} to ${OLD}" >&2; failed=1; }
+        run qvm-prefs --quiet --set "${c}" netvm "${OLD}" || { echo "could not reconnect ${c} to ${OLD}" >&2; failed+=" ${c}"; }
     done
     run qvm-prefs --quiet --set "${VM}" autostart False || true
     run qvm-prefs --quiet --set "${OLD}" autostart True || auto_failed=1
@@ -1875,7 +1923,7 @@ cmd_rollback() {
     # attempt leaves out what is on OLD already
     [ -z "${failed}${auto_failed}" ] || restart_mirage_fws ${clients}
     if [ -n "${failed}" ]; then
-        echo "some qubes are not back on ${OLD}; fix that, then run $0 rollback again" >&2
+        echo "not back on ${OLD}:${failed}; fix that, then run $0 rollback again" >&2
         return 1
     fi
     if [ -n "${auto_failed}" ]; then

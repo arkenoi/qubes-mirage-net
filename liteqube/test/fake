@@ -7,7 +7,9 @@
 # fail_pref_VM_PROP fails setting PROP of VM once, then goes;
 # fail_get_VM_PROP fails reading it; fail_set_VM_PROP, holding "VALUE N",
 # fails setting PROP of VM to VALUE, N times; kill_on_set_VM_PROP kills the
-# script as it sets PROP of VM, once);
+# script as it sets PROP of VM, once: to the value in the file, if it has one;
+# restart_on_set_VM_PROP, holding a qube's name: someone starts that qube
+# again just then, once);
 # crash_on_sleep (holding a qube's name) stops that qube at the next sleep;
 # interrupt_on_sleep sends SIGINT then, as Ctrl-C does, to the whole
 # process group (run.sh runs switch under setsid: the script and the command
@@ -46,7 +48,10 @@
 # copy_fail_on (a name): qvm-copy-to-vm stops after the first file of it,
 # keeping what came before. hup_in_rollback: as interrupt_in_rollback, a
 # hangup. qubesd_down_calls (a count): the next that many qvm-* calls fail.
-# many_qubes: qvm-ls lists 10000 more qubes after the others.
+# many_qubes: qvm-ls lists 10000 more qubes after the others. fail_ls
+# ("SKIP N"): after SKIP more calls of qvm-ls, N fail. na_QUBE: qvm-ls cannot
+# tell QUBE's state (NA, as the real one prints it). noxid_QUBE: it says -1
+# for its xid, as for one that stops between the two questions.
 # fail_save_clients: writing the state's clients list fails.
 # halt_on_start_QUBE (a qube): it stops as QUBE starts. probe_stubborn:
 # the probe keeps on (probe_slow) though it is killed.
@@ -116,12 +121,31 @@ qvm-check)
   [ $running = 0 ] || [ -e "$SIM/running/$vm" ] || exit 1
   exit 0 ;;
 qvm-ls)
+  if [ -s "$SIM/fail_ls" ]; then
+    read -r skip b < "$SIM/fail_ls"
+    if [ "$skip" -gt 0 ]; then echo "$((skip - 1)) $b" > "$SIM/fail_ls"
+    elif [ "$b" -gt 0 ]; then echo "0 $((b - 1))" > "$SIM/fail_ls"; log "$* FAILED"; echo "fake: qubesd does not answer" >&2; exit 1; fi
+  fi
+  # as the real one: any property by its name, "-" for an empty one
+  fields=NAME; prev=""
+  for a in "$@"; do [ "$prev" != --fields ] || fields=$a; prev=$a; done
   for f in "$SIM"/vms/*; do
-    n=$(basename "$f"); v=$(cat "$SIM/netvm/$n" 2>/dev/null); k=""
-    case "$*" in *NETVM,KERNEL*) k="|$(cat "$SIM/prefs/$n/kernel" 2>/dev/null)" ;; esac
-    echo "$n|${v:--}$k"
+    n=$(basename "$f"); line=""
+    for p in ${fields//,/ }; do
+      case "$p" in
+        NAME) v=$n ;;
+        STATE) v=Halted
+          if [ -e "$SIM/na_$n" ]; then v=NA; elif [ -e "$SIM/halting/$n" ]; then v=Halting
+          elif [ -e "$SIM/running/$n" ]; then v=Running; fi ;;
+        XID) v=-1; [ ! -e "$SIM/running/$n" ] || [ -e "$SIM/noxid_$n" ] || v=$(cat "$SIM/xid_$n" 2>/dev/null || echo 1) ;;
+        NETVM) v=$(cat "$SIM/netvm/$n" 2>/dev/null) ;;
+        *) v=$(cat "$SIM/prefs/$n/${p,,}" 2>/dev/null) ;;
+      esac
+      line+="|${v:--}"
+    done
+    echo "${line#|}"
   done
-  [ ! -e "$SIM/many_qubes" ] || seq -f "some-other-qube-%g|-|" 10000 ;;
+  [ ! -e "$SIM/many_qubes" ] || seq -f "some-other-qube-%g$(for p in ${fields//,/ }; do [ "$p" = NAME ] || printf '|-'; done)" 10000 ;;
 qvm-create)
   log "$*"; vm=${@: -1}
   [ ! -e "$SIM/vms/$vm" ] || { echo "fake: $vm exists" >&2; exit 1; }
@@ -197,7 +221,10 @@ qvm-prefs)
       read -r v n < "$SIM/fail_set_${vm}_${prop}"
       if [ "$v" = "$val" ] && [ "$n" -gt 0 ]; then
         echo "$v $((n - 1))" > "$SIM/fail_set_${vm}_${prop}"; echo "fake: cannot set $prop of $vm" >&2; exit 1; fi; fi
-    if [ -e "$SIM/kill_on_set_${vm}_${prop}" ]; then rm -f "$SIM/kill_on_set_${vm}_${prop}"; kill -KILL "$PPID"; exit 1; fi
+    f="$SIM/kill_on_set_${vm}_${prop}"
+    if [ -e "$f" ] && { [ ! -s "$f" ] || [ "$(cat "$f")" = "$val" ]; }; then rm -f "$f"; kill -KILL "$PPID"; exit 1; fi
+    f="$SIM/restart_on_set_${vm}_${prop}"
+    if [ -e "$f" ]; then read -r n < "$f"; rm -f "$f"; echo $(($(cat "$SIM/xid_$n" 2>/dev/null || echo 1) + 1)) > "$SIM/xid_$n"; fi
     if [ "$prop" = netvm ] && [ -e "$SIM/fail_netvm_$vm" ]; then echo "fake: cannot set netvm of $vm" >&2; exit 1; fi
     if [ "$prop" = netvm ] && [ "$val" = core-net-u ] && [ -e "$SIM/fail_attach_$vm" ]; then echo "fake: cannot attach $vm" >&2; exit 1; fi
     if [ "$prop" = netvm ] && [ -n "$val" ] && [ ! -e "$SIM/running/$val" ] && [ -e "$SIM/running/$vm" ]; then
