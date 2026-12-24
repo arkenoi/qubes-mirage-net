@@ -1,0 +1,20 @@
+#!/bin/bash
+# The uplink driver (igc/nic.ml) built natively and run against a simulated
+# card (test-igc/), with a clock the test moves on: a transmitter that stands
+# still is noticed and the card started again, and one that only waits is
+# let be. NIC_DIR may name another directory with nic.ml, regs.ml, pci.ml and
+# watchdog.ml (mutation checks).
+set -euo pipefail
+Q="$(dirname "$(realpath "$0")")"
+. "$Q/env.sh"
+W=${WORKDIR:-$(mktemp -d)}
+I=${NIC_DIR:-$Q/../igc}
+B="$W/igc-build"
+mkdir -p "$B"
+cp "$I"/{nic,regs,pci,watchdog}.ml "$Q"/../test-igc/*.ml "$Q"/../test-clients/mirage_{sleep,mtime}.ml "$B/"
+cd "$B"
+PKGS=lwt,lwt.unix,logs,fmt,cstruct,ipaddr,macaddr,mirage-net
+srcs=$(ocamlfind ocamldep -package $PKGS -sort *.ml)
+ocamlfind ocamlopt -package $PKGS -linkpkg -w -a $srcs -o test_igc >"$W/igc-build.log" 2>&1 \
+  || { cat "$W/igc-build.log"; echo "FAIL build"; exit 1; }
+timeout 120 ./test_igc
