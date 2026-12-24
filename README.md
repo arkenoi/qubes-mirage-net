@@ -1065,7 +1065,9 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   A core-tor that starts after the announcement gets no `TorSetAP` until
   the next one, which with the name it has stored changes nothing: Tor
   runs as core-tor's `rc.local` started it. If the uplink cannot be
-  brought up, `liteqube.Error` carries the reason. `liteqube.WifiMonitor`
+  brought up, `liteqube.Error` carries the reason, as much of it as fits:
+  qrexec takes 63 characters of service name and argument, which leaves 48
+  (`liteqube.NetStatus` and the console have all of it). `liteqube.WifiMonitor`
   (from dom0) sends the state again; `liteqube.WifiRequestAP` gets
   `TorSetAP` as soon as "connected" has been announced and still holds
   (asked during a glitch: once the state has held 3 s again), at most once
@@ -1448,6 +1450,9 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
     counts; the ports of the queries and those of the clients' UDP, up to
     where no port is free. With the waiters found by id alone, 4 of the 7
     cases fail.
+  - `notify`: the service names that the notifications call, for ten
+    reasons why there is no uplink and for a network's name of 31
+    characters: no longer than qrexec takes, and only its characters.
 - **nat** (`test-nat.sh`, a native build): `netcore/nat_table.ml` against a
   plain model, a list of connections by age: 200,000 random operations on a
   small table (translated both ways, added, evicted, removed), the same

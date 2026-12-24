@@ -85,6 +85,13 @@ let clean ~max s =
   let s = Buffer.contents b in
   if String.length s > max then String.sub s 0 max else s
 
+(* dom0's popup for a failure, which names this qube, has room for this much
+   of the reason: qrexec takes a service name with its argument of up to 63
+   characters. The rest is in liteqube.NetStatus and on the console. *)
+let error_service why =
+  let service = "liteqube.Error+" in
+  service ^ clean ~max:(63 - String.length service) why
+
 (* A network name as given (--net-name): it must be a valid argument as it
    is, so that it always names the same Tor state. *)
 let valid_name s = String.length s > 0 && String.length s <= 31 && String.for_all safe_char s
@@ -235,8 +242,7 @@ and drain t =
           t.resend <- false;
           let* () = announce t ~tor:false Disconnected in
           if t.error_ok then
-            call t ~vm:"dom0"
-              ~service:("liteqube.Error+" ^ clean ~max:100 ("Ethernet failed: " ^ why))
+            call t ~vm:"dom0" ~service:(error_service why)
               ~on_denied:(dom0_refused "liteqube.Error" (fun () -> t.error_ok <- false))
           else Lwt.return_unit)
   | None ->

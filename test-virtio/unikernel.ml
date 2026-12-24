@@ -417,7 +417,7 @@ let notify_unit () =
     scenario "uplink failure: disconnected, and the reason" ~until:60_000
       [ (0, fun n -> Notify.failed n "no uplink: igc: no I225/I226 (PCI 8086:15f3?)") ]
       (exactly
-         (disconnected 0 @ [ "0 dom0 liteqube.Error+Ethernet_failed_no_uplink_igc_no_I225_I226_PCI_8086_15f3_" ]))
+         (disconnected 0 @ [ "0 dom0 liteqube.Error+no_uplink_igc_no_I225_I226_PCI_8086_15f3_" ]))
   in
   let hang_first =
     let first = ref true in
