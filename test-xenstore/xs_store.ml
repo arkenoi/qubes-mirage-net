@@ -99,8 +99,9 @@ let children path =
   |> List.sort compare
 
 let transactions = ref 0l
+let open_transactions = ref [] (* xenstored keeps one until it is told of its end *)
 
-let answer (r : P.Request.payload) : P.Response.payload =
+let answer tid (r : P.Request.payload) : P.Response.payload =
   match r with
   | PathOp (p, Read) -> ( match read_opt p with Some v -> Read v | None -> Error "ENOENT")
   | PathOp (p, Directory) -> if read_opt p = None then Error "ENOENT" else Directory (children p)
@@ -117,8 +118,11 @@ let answer (r : P.Request.payload) : P.Response.payload =
         Unwatch
       end
       else Error "ENOENT"
-  | Transaction_start -> transactions := Int32.succ !transactions; Transaction_start !transactions
-  | Transaction_end _ -> Transaction_end
+  | Transaction_start ->
+      transactions := Int32.succ !transactions;
+      open_transactions := !transactions :: !open_transactions;
+      Transaction_start !transactions
+  | Transaction_end _ -> open_transactions := List.filter (( <> ) tid) !open_transactions; Transaction_end
   | _ -> Error "EINVAL"
 
 let handle pkt =
@@ -130,7 +134,7 @@ let handle pkt =
       match !refuse r with
       | Some e -> reply (P.Response.Error e)
       | None -> (
-          reply (answer r);
+          reply (answer (P.get_tid pkt) r);
           match r with Watch (p, token) -> event p token | _ -> ()))
 
 let rec read c buf ofs len =
