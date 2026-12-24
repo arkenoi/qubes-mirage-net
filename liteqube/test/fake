@@ -5,7 +5,9 @@
 # enough of each to exercise lq-mirage-net.sh; flags files in $SIM make
 # steps fail (fail_start_VM, fail_attach_VM, fail_netvm_VM, fail_assign;
 # fail_pref_VM_PROP fails setting PROP of VM once, then goes;
-# fail_get_VM_PROP fails reading it);
+# fail_get_VM_PROP fails reading it; fail_set_VM_PROP, holding "VALUE N",
+# fails setting PROP of VM to VALUE, N times; kill_on_set_VM_PROP kills the
+# script as it sets PROP of VM, once);
 # crash_on_sleep (holding a qube's name) stops that qube at the next sleep;
 # interrupt_on_sleep sends SIGINT then, as Ctrl-C does, to the whole
 # process group (run.sh runs switch under setsid: the script and the command
@@ -70,7 +72,7 @@
 # group, then hangs. late_start_QUBE: as another qube starts, QUBE comes
 # up first (a start of it that qubesd went on with after its client was
 # stopped). A qube does not start while another running qube has one of
-# its PCI devices (as libxl refuses). hang_status: NetStatus never
+# its PCI devices (as libxl refuses), and gets another xid each time. hang_status: NetStatus never
 # answers; status_flood: it answers far too much. fail_kill_QUBE:
 # qvm-kill QUBE fails. sudo_password: sudo from
 # a watcher (no terminal) fails, with or without -n; from an interactive
@@ -189,6 +191,11 @@ qvm-prefs)
     log "--set $vm $prop '$val'"
     if [ -e "$SIM/fail_pref_${vm}_${prop}" ]; then
       rm -f "$SIM/fail_pref_${vm}_${prop}"; echo "fake: cannot set $prop of $vm" >&2; exit 1; fi
+    if [ -e "$SIM/fail_set_${vm}_${prop}" ]; then
+      read -r v n < "$SIM/fail_set_${vm}_${prop}"
+      if [ "$v" = "$val" ] && [ "$n" -gt 0 ]; then
+        echo "$v $((n - 1))" > "$SIM/fail_set_${vm}_${prop}"; echo "fake: cannot set $prop of $vm" >&2; exit 1; fi; fi
+    if [ -e "$SIM/kill_on_set_${vm}_${prop}" ]; then rm -f "$SIM/kill_on_set_${vm}_${prop}"; kill -KILL "$PPID"; exit 1; fi
     if [ "$prop" = netvm ] && [ -e "$SIM/fail_netvm_$vm" ]; then echo "fake: cannot set netvm of $vm" >&2; exit 1; fi
     if [ "$prop" = netvm ] && [ "$val" = core-net-u ] && [ -e "$SIM/fail_attach_$vm" ]; then echo "fake: cannot attach $vm" >&2; exit 1; fi
     if [ "$prop" = netvm ] && [ -n "$val" ] && [ ! -e "$SIM/running/$val" ] && [ -e "$SIM/running/$vm" ]; then
@@ -199,6 +206,7 @@ qvm-prefs)
   fi
   [ ! -e "$SIM/fail_get_${vm}_${prop}" ] || { echo "fake: qubesd does not answer" >&2; exit 1; }
   if [ "$prop" = netvm ]; then cat "$SIM/netvm/$vm" 2>/dev/null || echo ""; exit 0; fi
+  if [ "$prop" = xid ]; then if [ -e "$SIM/running/$vm" ]; then cat "$SIM/xid_$vm" 2>/dev/null || echo 1; else echo -1; fi; exit 0; fi
   cat "$SIM/prefs/$vm/$prop" 2>/dev/null || echo "" ;;
 qvm-start)
   vm=${@: -1}; log "$*"
@@ -226,6 +234,7 @@ qvm-start)
   # as Qubes does: a halted netvm starts first
   nv=$(cat "$SIM/netvm/$vm" 2>/dev/null)
   if [ -n "$nv" ] && [ ! -e "$SIM/running/$nv" ]; then log "autostart $nv (netvm of $vm)"; touch "$SIM/running/$nv"; fi
+  echo $(($(cat "$SIM/xid_$vm" 2>/dev/null || echo 1) + 1)) > "$SIM/xid_$vm"
   touch "$SIM/running/$vm" ;;
 qvm-shutdown)
   vm=${@: -1}; log "$*"

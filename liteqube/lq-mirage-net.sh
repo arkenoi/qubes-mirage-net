@@ -63,8 +63,11 @@
 # netvm went away and came back, until it restarted. The qubes behind it lose their
 # network for that while; Qubes connects them again once it is up.
 # LQ_MIRAGE_NET_RESTART_FW=none leaves them running as they are. One that
-# does not start again: switch names it last and exits 1 (core-net-u keeps
-# the network), and for try it is a failed test.
+# does not start again, or could not be shut down: switch names it last and
+# exits 1 (core-net-u keeps the network), and for try it is a failed test.
+# They are noted before their netvm is changed, until they have been
+# restarted: what one command, or one attempt of a rollback, leaves undone,
+# the next one does.
 #
 # Connection notifications: core-net-u calls liteqube.SignalWifi (dom0) as
 # core-net does, and liteqube.TorSetAP+NAME (core-tor) only with a network
@@ -210,6 +213,9 @@ LOGDIR=${LQ_MIRAGE_NET_LOGDIR:-/var/log/xen/console}
 TRIALF=${STATE}/trial
 # the mirage firewalls being restarted (restart_mirage_fws), one a line
 FW_DOWN=${STATE}/fw-down
+# those that have to be, as their netvm is being changed (note_fws): a line
+# each, with the xid it ran under then
+FW_STALE=${STATE}/fw-restart
 # VM was halted for a suspend: start it on resume
 SLEEP_MARK=${STATE}/suspended
 REPORTS=${STATE}/reports
@@ -819,6 +825,7 @@ wait_healthy() {
 # and the caller rolls back.
 switch_over() {
     local clients=$1 sbdf=$2 c
+    note_fws ${clients} || return 1
     for c in ${clients}; do run qvm-prefs --quiet --set "${c}" netvm '' || return 1; done
     # for rollback: OLD may still be going down when this stops (a Ctrl-C,
     # or qvm-shutdown giving up); removed once the switch is done
@@ -853,7 +860,7 @@ switch_ready() {
 switch_common() {
     local mode=$1; shift
     switch_ready
-    local dev=${1:-${DEV}} clients mine ok qid dvm halted
+    local dev=${1:-${DEV}} clients mine ok qid dvm halted stale
     mine=$(clients_of "${VM}")
     [ -z "${mine}" ] || die "these qubes use ${VM} already: $(echo ${mine}); $0 rollback first"
     [ ! -e "${STATE}/clients" ] \
@@ -932,8 +939,10 @@ EOT
     echo "done: $(echo ${clients}) use ${VM}"
     if [ "${mode}" = switch ]; then
         halted=$(halted_fws)
-        [ -n "${halted}" ] || return 0
-        echo "but not running, the qubes behind them without network: ${halted}- start them with qvm-start" >&2
+        stale=$(stale_fws)
+        [ -n "${halted}${stale}" ] || return 0
+        [ -z "${stale}" ] || echo "but not restarted, so their uplink may not follow the move: ${stale}- qvm-shutdown --wait --force, then qvm-start them" >&2
+        [ -z "${halted}" ] || echo "but not running, the qubes behind them without network: ${halted}- start them with qvm-start" >&2
         return 1
     fi
     if ! cmd_test; then
@@ -1036,7 +1045,7 @@ rollback_after() {
     trap '' INT TERM HUP PIPE
     set +e
     echo "$1: rolling back to ${OLD}" >&2
-    local n
+    local n c left=""
     for n in 1 2 3 4 5; do
         ( cmd_rollback )
         case $? in
@@ -1046,8 +1055,13 @@ rollback_after() {
         esac
         [ "${n}" = 5 ] || { echo "the rollback failed (attempt ${n} of 5): again in 15 s" >&2; sleep 15; }
     done
-    if [ -s "${STATE}/clients" ]; then
-        echo "NOT rolled back: ${OLD} may be down, and these qubes may have no netvm now: $(tr "\n" " " < "${STATE}/clients")" >&2
+    for c in $(cat "${STATE}/clients" 2>/dev/null); do
+        [ "$(qvm-prefs -- "${c}" netvm 2>/dev/null)" = "${OLD}" ] || left="${left}${c} "
+    done
+    if [ -n "${left}" ]; then
+        echo "NOT rolled back: ${OLD} may be down, and these qubes may have no netvm now: ${left}" >&2
+    elif [ -s "${STATE}/clients" ]; then
+        echo "NOT wholly rolled back: the qubes use ${OLD} again, but a later step failed (above)" >&2
     else
         echo "NOT rolled back: ${OLD}'s qubes still use ${VM}" >&2
     fi
@@ -1205,7 +1219,7 @@ desktop() { timeout 10 notify-send "lq-mirage-net" "$1" > /dev/null 2>&1 < /dev/
 # if, between attempts, the rollback stopped being due (extend, or VM
 # running again after an attempt that changed nothing).
 watch_rollback() {
-    local token=$1 why=$2 what rc halted n=1
+    local token=$1 why=$2 what rc halted stale n=1
     trap '' INT TERM HUP PIPE
     set +e
     case "${why}" in
@@ -1219,7 +1233,8 @@ watch_rollback() {
         echo "$(date '+%F %T') trial ${token}: rollback ended (${rc})"
         if [ "${rc}" = 0 ]; then
             halted=$(halted_fws)
-            desktop "The trial of ${VM} ${what}: back on ${OLD}${halted:+, but not running: ${halted}}(${STATE}/watch.log)"
+            stale=$(stale_fws)
+            desktop "The trial of ${VM} ${what}: back on ${OLD}${halted:+, but not running: ${halted}}${stale:+, but not restarted: ${stale}}(${STATE}/watch.log)"
             return 0
         fi
         if [ "${rc}" = 3 ]; then
@@ -1579,6 +1594,9 @@ cmd_test() {
         test_console
     fi
     for c in $(halted_fws); do t_line FAIL "firewall: ${c} did not start again after its restart: qvm-start ${c}"; done
+    for c in $(stale_fws); do
+        t_line FAIL "firewall: ${c} was not restarted after its netvm was changed: its uplink may be dead: qvm-shutdown --wait --force ${c} && qvm-start ${c}"
+    done
     echo "not tested here: a link flap (unplug the cable 10 s, then link_flaps), a large download" \
          "(LQ_MIRAGE_NET_PROBE_URL), a client killed while sending (LQ_MIRAGE_NET_KILL_TEST=1)," \
          "clients other than the probe (fw-net, say, a mirage one), Windows clients, suspend"
@@ -1671,51 +1689,116 @@ old_halt() {
     qvm-check --quiet "${OLD}" 2>/dev/null && ! qvm-check --quiet --running "${OLD}" 2>/dev/null
 }
 
+# QUBE's kernel, if it is a mirage firewall (provides_network, "mirage" in
+# its kernel's name); 1: it is none; 2: qubesd did not say
+fw_kernel() {
+    local v
+    v=$(qvm-prefs -- "$1" provides_network 2>/dev/null) || return 2
+    [ "${v}" = True ] || return 1
+    v=$(qvm-prefs -- "$1" kernel 2>/dev/null) || return 2
+    case "${v}" in *mirage*) echo "${v}" ;; *) return 1 ;; esac
+}
+# FILE (FW_DOWN or FW_STALE) holds LINES from now on; without lines it goes
+fw_save() {
+    if [ -n "$2" ]; then printf '%s\n' "$2" | sudo tee "$1" > /dev/null
+    elif [ -e "$1" ]; then sudo rm -f "$1"; fi
+}
+# QUBE's line in FILE goes; and is there one?
+fw_forget() { fw_save "$1" "$(awk -v n="$2" '($1 "") != n' "$1" 2>/dev/null)" || true; }
+fw_listed() { [ -n "$(awk -v n="$2" '($1 "") == n' "$1" 2>/dev/null)" ]; }
+
+# Before the netvm of QUBES is changed: those that run and are mirage
+# firewalls go into FW_STALE, which holds them until they have been restarted,
+# whichever command does that and however this one ends. So do those that
+# qubesd says nothing about: restart_mirage_fws asks again.
+note_fws() {
+    local c x add=""
+    [ "${RESTART_FW}" = mirage ] || return 0
+    for c in "$@"; do
+        if ! qvm-check --quiet --running "${c}" 2>/dev/null; then
+            ! qvm-check --quiet "${c}" 2>/dev/null || continue   # halted
+        fi
+        fw_kernel "${c}" > /dev/null || [ $? = 2 ] || continue
+        x=$(qvm-prefs -- "${c}" xid 2>/dev/null) || x=""
+        add+="${c} ${x:--}"$'\n'
+    done
+    [ -z "${add}" ] || fw_save "${FW_STALE}" "$({ printf '%s' "${add}"; cat "${FW_STALE}" 2>/dev/null; } | awk '!seen[$1]++')"
+}
+# QUBE is noted there, and has not been started since (by hand, say: every
+# start gives it another xid)
+fw_stale() {
+    local was now
+    fw_listed "${FW_STALE}" "$1" || return 1
+    was=$(awk -v n="$1" '($1 "") == n {print $2}' "${FW_STALE}")
+    now=$(qvm-prefs -- "$1" xid 2>/dev/null) || now=""
+    [ "${was}" = - ] || [ -z "${now}" ] || [ "${was}" = "${now}" ]
+}
+
 # The last step of a switch and of a rollback: restart the mirage firewalls
-# among QUBES (running, provides_network, "mirage" in their kernel's name).
+# among QUBES, and those noted earlier (note_fws) that still wait for it.
 # Never fails: the qubes are moved by then. FW_DOWN names those it has begun
 # to shut down, until they have started again: one that an interruption or a
 # failure left halted is started by the next one, whichever command that is.
+# One is in both lists until it has halted: it may be on its way down.
 restart_mirage_fws() {
-    local c k list down rest up why="${OLD}'s return"
+    local c k rc list why="${OLD}'s return"
     [ -z "${RESTART_WHY:-}" ] || why=${RESTART_WHY}
-    down=$(cat "${FW_DOWN}" 2>/dev/null) || down=""
-    for c in $(printf '%s\n' "$@" ${down} | awk '!seen[$0]++'); do
-        rest=$(printf '%s\n' ${down} | grep -vxF -- "${c}") || true
-        up=""
+    note_fws "$@" || true
+    for c in $({ cut -d' ' -f1 "${FW_STALE}"; cat "${FW_DOWN}"; } 2>/dev/null | awk '!seen[$0]++'); do
         if qvm-check --quiet --running "${c}" 2>/dev/null; then
+            if ! fw_stale "${c}"; then
+                fw_forget "${FW_STALE}" "${c}"
+                continue
+            fi
             [ "${RESTART_FW}" = mirage ] || continue
-            [ "$(qvm-prefs -- "${c}" provides_network 2>/dev/null)" = True ] || continue
-            k=$(qvm-prefs -- "${c}" kernel 2>/dev/null) || continue
-            case "${k}" in *mirage*) ;; *) continue ;; esac
-            echo "${c}: a mirage firewall (kernel ${k}), restarting it: its uplink may not follow ${why}; the qubes behind it are without network until it is up (LQ_MIRAGE_NET_RESTART_FW=none: not)"
-            fw_down ${rest} "${c}"
-            run qvm-shutdown --wait --force "${c}" && run qvm-start "${c}" && up=1
-        elif [ "${rest}" = "${down}" ]; then
-            continue
+            rc=0; k=$(fw_kernel "${c}") || rc=$?
+            if [ "${rc}" = 1 ]; then
+                fw_forget "${FW_STALE}" "${c}"
+                continue
+            fi
+            # without a netvm it would need another restart once it has one
+            if [ "${rc}" = 0 ] && [ -z "$(qvm-prefs -- "${c}" netvm 2>/dev/null)" ]; then
+                echo "${c}: a mirage firewall without a netvm now: not restarted before it has one" >&2
+                continue
+            fi
+            if [ "${rc}" = 0 ]; then
+                echo "${c}: a mirage firewall (kernel ${k}), restarting it: its uplink may not follow ${why}; the qubes behind it are without network until it is up (LQ_MIRAGE_NET_RESTART_FW=none: not)"
+                fw_listed "${FW_DOWN}" "${c}" || fw_save "${FW_DOWN}" "$({ cat "${FW_DOWN}" 2>/dev/null; echo "${c}"; })" || true
+                if run qvm-shutdown --wait --force "${c}"; then
+                    fw_forget "${FW_STALE}" "${c}"   # any start will do now
+                    if run qvm-start "${c}"; then fw_forget "${FW_DOWN}" "${c}"; continue; fi
+                fi
+            fi
         elif list=$(qvm-ls --raw-data --fields NAME) && ! cut -d'|' -f1 <<< "${list}" | grep -qxF -- "${c}"; then
-            up=1   # removed since: forgotten
-        else
+            # removed since: forgotten
+            fw_forget "${FW_STALE}" "${c}"; fw_forget "${FW_DOWN}" "${c}"
+            continue
+        elif fw_listed "${FW_DOWN}" "${c}"; then
             echo "${c}: a mirage firewall that an earlier restart left halted, starting it"
-            run qvm-start --skip-if-running "${c}" && up=1
+            if run qvm-start --skip-if-running "${c}"; then
+                fw_forget "${FW_STALE}" "${c}"; fw_forget "${FW_DOWN}" "${c}"
+                continue
+            fi
+        elif qvm-check --quiet "${c}" 2>/dev/null; then
+            fw_forget "${FW_STALE}" "${c}"   # halted by someone else: its next start will do
+            continue
         fi
-        if [ -n "${up}" ]; then
-            down=${rest}; fw_down ${rest}
-        else
-            down=$(printf '%s\n' ${rest} "${c}")
-            echo "could not restart ${c}: qvm-shutdown --wait --force ${c} && qvm-start ${c}" >&2
-        fi
+        echo "could not restart ${c}: qvm-shutdown --wait --force ${c} && qvm-start ${c}" >&2
     done
     return 0
 }
-# Those of them that did not come back, each followed by a space
+# Those that did not come back, each followed by a space
 halted_fws() {
     local c
     for c in $(cat "${FW_DOWN}" 2>/dev/null); do qvm-check --quiet --running "${c}" 2>/dev/null || printf '%s ' "${c}"; done
 }
-# FW_DOWN's names from now on: QUBES
-fw_down() {
-    if [ $# = 0 ]; then sudo rm -f "${FW_DOWN}"; else printf '%s\n' "$@" | sudo tee "${FW_DOWN}" > /dev/null; fi || true
+# Those that run, but were not restarted, likewise
+stale_fws() {
+    local c
+    [ "${RESTART_FW}" = mirage ] || return 0
+    for c in $(cut -d' ' -f1 "${FW_STALE}" 2>/dev/null); do
+        ! { qvm-check --quiet --running "${c}" 2>/dev/null && fw_stale "${c}"; } || printf '%s ' "${c}"
+    done
 }
 
 # EVIDENCE_SAVED: rollback_after's earlier attempt got past that
@@ -1752,6 +1835,7 @@ cmd_rollback() {
     # from now on (no step above changed anything) TOR's
     # liteqube.WifiRequestAP goes to OLD again
     [ ! -e "${SWITCHED}" ] || run sudo rm -f "${SWITCHED}" || echo "could not remove ${SWITCHED}" >&2
+    note_fws ${clients} || echo "could not write ${FW_STALE}: a mirage firewall may stay without its restart" >&2
     for c in ${clients}; do run qvm-prefs --quiet --set "${c}" netvm '' || true; done
     run qvm-shutdown --wait --force "${VM}" || true
     # a VM that does not shut down holds the NIC that OLD needs
@@ -1775,6 +1859,9 @@ cmd_rollback() {
     aspm_boot_unhook || true
     # not from the hook itself (it stays, and does nothing with VM down)
     [ -n "${IN_SLEEP_HOOK}" ] || suspend_unhook || true
+    # the firewalls that are back, also when a step above failed: the next
+    # attempt leaves out what is on OLD already
+    [ -z "${failed}${auto_failed}" ] || restart_mirage_fws ${clients}
     if [ -n "${failed}" ]; then
         echo "some qubes are not back on ${OLD}; fix that, then run $0 rollback again" >&2
         return 1
@@ -1837,7 +1924,7 @@ cmd_uninstall() {
         for f in vmlinuz initramfs modules.img; do sudo rm -f -- "${KDIR}/${f}"; done
         sudo rmdir -- "${KDIR}" || echo "${KDIR} stays: it holds files install did not put there" >&2
     fi
-    for f in old-stopping fw-down suspended faults-at-start probe-creating watch.log watch.log.1 build-qube lq-mirage-net.sh; do
+    for f in old-stopping fw-down fw-restart suspended faults-at-start probe-creating watch.log watch.log.1 build-qube lq-mirage-net.sh; do
         sudo rm -f -- "${STATE}/${f}"
     done
     sudo rm -f -- "${STATE}"/reports-sent-*

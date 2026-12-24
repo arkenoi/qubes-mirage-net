@@ -1183,6 +1183,61 @@ bash "$S" rollback > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && on core-net && up core-fw && ! saved && [ ! -e "$SIM/lqstate/fw-down" ] &&
     grep -q "core-fw: a mirage firewall that an earlier restart left halted, starting it" "$SIM/out"' \
    "rollback after that, a new command: starts the firewall that the switch had halted"
+# a firewall whose netvm was changed is restarted whichever attempt of the
+# rollback goes through, and however an earlier one, or a command, ended
+restarts() { [ "$(grep -c "^qvm-start core-fw$" "$SIM/log")" = "$1" ]; }
+notrial() { echo "2026-12-17T11:00:01-00:00: [ERROR] [netif] something" >> "$SIM/logs/guest-core-net-u.log"; }   # try's tests fail
+due() { grep -q "^core-fw " "$SIM/lqstate/fw-restart" 2>/dev/null; }
+fresh fwretry "${GOOD}"
+mfw core-fw mirage-firewall; notrial; touch "$SIM/fail_pref_core-net_autostart"
+LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=1h trial; r=$?; w=$(pidof_watch)
+ok '[ $r = 1 ] && on core-net && up core-fw && ! saved && grep -q "the rollback failed (attempt 1 of 5)" "$SIM/out" && ! grep -q "attempt 2" "$SIM/out" && restarts 2 && ! due' \
+   "try: the rollback goes through at its second attempt (core-net's autostart): the mirage firewall restarted after it, too"
+waitfor "! alive $w" 10
+fresh fwretryclient "${GOOD}"
+mfw core-fw mirage-firewall; notrial; echo "core-net 1" > "$SIM/fail_set_vault_netvm"
+LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=1h trial; r=$?; w=$(pidof_watch)
+ok '[ $r = 1 ] && on core-net && up core-fw && ! saved && grep -q "the rollback failed (attempt 1 of 5)" "$SIM/out" && restarts 2 && ! due' \
+   "try: the same, another qube not reconnected at the first attempt"
+waitfor "! alive $w" 10
+fresh fwretryself "${GOOD}"
+mfw core-fw mirage-firewall; notrial; echo "core-net 1" > "$SIM/fail_set_core-fw_netvm"
+LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=1h trial; r=$?; w=$(pidof_watch)
+ok '[ $r = 1 ] && on core-net && up core-fw && ! saved && restarts 2 && ! due &&
+    outbefore "core-fw: a mirage firewall without a netvm now: not restarted before it has one" "the rollback failed (attempt 1 of 5)"' \
+   "try: the same, the firewall itself not reconnected at the first attempt: restarted once it is"
+waitfor "! alive $w" 10
+fresh fwretryswitch 'link=down uplink=[none]'
+mfw core-fw mirage-firewall; echo "True 5" > "$SIM/fail_set_core-net_autostart"
+LQ_MIRAGE_NET_WAIT=1 switch; r=$?
+ok '[ $r = 1 ] && on core-net && up core-fw && restarts 1 && ! due && tail -n 2 "$SIM/out" | grep -q "^NOT wholly rolled back: the qubes use core-net again, but a later step failed (above)$"' \
+   "switch: every attempt fails after the qubes are back: the firewall restarted once, and the end says that they are back"
+fresh fwkilled "${GOOD}"
+mfw core-fw mirage-firewall; switch; touch "$SIM/kill_on_set_core-net_autostart"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 137 ] && on core-net && restarts 1 && due' "rollback killed after the qubes are back: the firewall is still noted"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && on core-net && up core-fw && restarts 2 && ! due && ! saved' "rollback again: restarts it"
+bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && restarts 2' "and once only"
+fresh fwstuck "${GOOD}"
+mfw core-fw mirage-firewall; touch "$SIM/stuck_shutdown_core-fw"
+switch; r=$?
+ok '[ $r = 1 ] && on core-net-u && up core-fw && restarts 0 && due && tail -n 1 "$SIM/out" | grep -q "^but not restarted, so their uplink may not follow the move: core-fw - "' \
+   "switch: a mirage firewall that does not shut down: switched, but the last line says it was not restarted, and exit 1"
+LQ_MIRAGE_NET_PROBE=none bash "$S" test > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 1 ] && grep -q "^FAIL firewall: core-fw was not restarted after its netvm was changed" "$SIM/out"' "test: a failed test"
+rm -f "$SIM/stuck_shutdown_core-fw"; qvm-shutdown core-fw; qvm-start core-fw   # by hand, as told
+LQ_MIRAGE_NET_PROBE=none bash "$S" test > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && ! grep -q "firewall:" "$SIM/out"' "test, once it was restarted by hand: seen"
+fresh fwstucktry "${GOOD}"
+mfw core-fw mirage-firewall; touch "$SIM/stuck_shutdown_core-fw"
+LQ_MIRAGE_NET_PROBE=none LQ_MIRAGE_NET_TRIAL=1h trial; r=$?; w=$(pidof_watch)
+ok '[ $r = 1 ] && on core-net && up core-fw && due && ! marker && tail -n 1 "$SIM/out" | grep -q "^could not restart core-fw: "' \
+   "try: the same: a failed test, rolled back, and the last line says that it still waits for its restart"
+waitfor "! alive $w" 10
+rm -f "$SIM/stuck_shutdown_core-fw"; bash "$S" rollback > "$SIM/out" 2>&1; r=$?
+ok '[ $r = 0 ] && up core-fw && restarts 1 && ! due && [ ! -e "$SIM/lqstate/fw-down" ]' "rollback after that: restarts it"
 
 # qubesd that stops answering while the clients have no netvm: the rollback
 # is tried again, and if that does not help, what is left says so
