@@ -377,7 +377,7 @@ let fails () =
     "%d errors logged; %s; the thread %s" logged (held ()) (state served);
   Client_vif.stop t;
   (* XenStore refuses a read *)
-  let _, _, _ = serve 5 in
+  let t, _, _ = serve 5 in
   let refused = ref 0 in
   (Xs_store.refuse :=
      function
@@ -394,6 +394,7 @@ let fails () =
     (back_state 5) (held ());
   destroy 5;
   settle ();
+  Client_vif.stop t;
   (* or a write, while the vif is offered *)
   let refused = ref 0 in
   let refuse = function
@@ -421,9 +422,13 @@ let detached () =
   let fail_and_return n =
     for i = 1 to n do bad (); front_goes [ "5"; "6"; "1" ]; if i < n then ignore (offered 5) done
   in
+  let break_link = ref ignore in
+  let serve domid = let t, served, break = serve domid in break_link := break; (t, served) in
+  (* We ask such a client for nothing, and leave our own state as it is *)
+  let break_and_begin_anew () = ignore (connect 5); settle (); front_state 5 "1"; !break_link (); settle () in
   List.iter
     (fun (state, reach) ->
-      let t, served, _ = serve 5 in
+      let t, served = serve 5 in
       reach ();
       Xs_store.atomically (fun () ->
           Xs_store.write (back 5 ^ "/online") "0";
@@ -443,9 +448,10 @@ let detached () =
       ("after its client has closed", fun () -> ignore (connect 5); settle (); front_goes [ "5"; "6" ]);
       ("while its client stays on rings that failed", bad);
       ("in the pause after connections that failed", fun () -> fail_and_return 7);
+      ("in the pause while its client is at Initialising, we at Connected", break_and_begin_anew);
     ];
   (* What else can end the wait for that must not end the pause *)
-  let t, _, _ = serve 5 in
+  let t, _ = serve 5 in
   fail_and_return 4;
   let refused = ref 0 in
   let refuse = !Xs_store.refuse in
@@ -465,11 +471,11 @@ let detached () =
   settle ();
   (* The client can remove its frontend's state itself, and write it back as
      soon as we have seen that: after which of our requests, it can try *)
-  let early =
+  let early reach =
     List.filter
       (fun after ->
-        let t, _, _ = serve 5 in
-        fail_and_return 4;
+        let t, _ = serve 5 in
+        reach ();
         let requests = ref 0 in
         (Xs_store.before :=
            fun _ ->
@@ -478,17 +484,21 @@ let detached () =
         Xs_store.rm (front 5 ^ "/state");
         settle ();
         (Xs_store.before := fun _ -> ());
-        let offered = back_state 5 = "2" in
+        let offered = offered 5 <= 2 in
         destroy 5;
         settle ();
         Client_vif.stop t;
-        Mirage_sleep.pass second;
+        Mirage_sleep.pass (Int64.mul 2L second);
         settle ();
         offered)
       (List.init 20 succ)
   in
-  check "nor does its client" (early = []) "offered at once if its state is back after our request %s"
-    (match early with [] -> "none" | l -> String.concat "," (List.map string_of_int l));
+  let show = function [] -> "none" | l -> String.concat "," (List.map string_of_int l) in
+  let after_failures = early (fun () -> fail_and_return 4)
+  and at_connected = early (fun () -> fail_and_return 3; ignore (offered 5); break_and_begin_anew ()) in
+  check "nor does its client" (after_failures = [] && at_connected = [])
+    "offered within 2 s if its state is back after our request %s; if we were left at Connected, after our request %s"
+    (show after_failures) (show at_connected);
   settle ()
 
 (* ---- Two connections with one address (Address) ---- *)

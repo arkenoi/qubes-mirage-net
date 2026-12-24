@@ -78,7 +78,7 @@ let rec connections t ~accept_gso run ~closes pause =
   let closes, pause = if lasted then (0, first_pause) else (closes, pause) in
   let removed () =
     Log.info (fun f -> f "client vif %a: removed" Dao.ClientVif.pp t.vif);
-    Dao.finish_removal t.vif
+    Dao.finish_removal ~gone:(fun () -> is_gone t) t.vif
   in
   let after_pause ~closes =
     wait_pause t pause >>= fun why ->
