@@ -253,8 +253,9 @@ chmod +x lq-mirage-net.sh
                                     # clients move only once core-net-u reports a link
                                     # and an address (90 s, LQ_MIRAGE_NET_WAIT), else rollback
                                     # (switch DEV: the NIC as qvm-pci list names it)
-./lq-mirage-net.sh status           # liteqube.NetStatus (10 s at most); never starts core-net-u
-./lq-mirage-net.sh logs
+./lq-mirage-net.sh status           # liteqube.NetStatus (10 s and 4 KB at most, each line
+                                    # marked as core-net-u's); never starts core-net-u
+./lq-mirage-net.sh logs             # the ends of its logs, cut short, its lines indented
 ./lq-mirage-net.sh rollback         # back to core-net
 ```
 
@@ -1523,7 +1524,7 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   (refused until `rollback`); a rollback leaving alone a qube whose netvm
   was changed since; R4.3's device ids, and R4.2's taken for them; the WiFi
   card refused; `check` and `switch` with `qvm-pci` failing; `status` on a
-  halted qube. `install` from a build-qube directory: checksums computed in
+  halted qube, and with a NetStatus and logs of many megabytes. `install` from a build-qube directory: checksums computed in
   dom0, escape sequences planted in `SHA256SUMS` never reach the terminal,
   a damaged or oversized file refused, the temporary copies removed however
   it ends, the qube created if missing, and a second `install` keeping

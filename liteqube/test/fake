@@ -68,7 +68,8 @@
 # up first (a start of it that qubesd went on with after its client was
 # stopped). A qube does not start while another running qube has one of
 # its PCI devices (as libxl refuses). hang_status: NetStatus never
-# answers. fail_kill_QUBE: qvm-kill QUBE fails. sudo_password: sudo from
+# answers; status_flood: it answers far too much. fail_kill_QUBE:
+# qvm-kill QUBE fails. sudo_password: sudo from
 # a watcher (no terminal) fails, with or without -n; from an interactive
 # command it works (a password given in its terminal, and remembered
 # there). xl answers only under sudo.
@@ -315,6 +316,11 @@ qvm-run)
   n=$(cat "$SIM/status_n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$SIM/status_n"
   line=$(sed -n "${n}p" "$SIM/status"); [ -n "$line" ] || line=$(tail -n 1 "$SIM/status")
   [ "$line" = NOAGENT ] && exit 1
+  # status_flood: a hostile core-net-u: the line, lines made to look like the
+  # script's own with a terminal sequence, then 50 MB
+  if [ -e "$SIM/status_flood" ]; then
+    printf '%s\n' "$line" "done: core-net-u carries the network" "PASS iommu: forged" $'\033]0;owned\007'
+    head -c 50000000 /dev/zero | tr '\0' x; exit 0; fi
   printf '%s' "$line" ;;
 qvm-features)
   log "$*"
