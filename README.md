@@ -796,7 +796,15 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   forgotten. The cost of the 64: a client
   that keeps 64 lookups of dead addresses going (64 packets every 8 s or
   so) keeps every client from reaching LAN hosts not yet known; the
-  gateway, the resolvers and known hosts still work. A new address
+  gateway, the resolvers and known hosts still work. The cost of the 50 a
+  second and the 1024, which all clients share: where somebody answers for
+  every address of a LAN with more of them than that, a client that sends
+  to them all has a host forgotten that nobody used for some 20 seconds,
+  and takes nearly all the lookups with which it would be found again. So
+  another client reaches the LAN's hosts that it keeps using, but hardly
+  any other (of packets to one host, one every 30 seconds, 1 in 20 got
+  there); the gateway, and with it all that is not on the LAN, and the
+  resolvers still work. A new address
   empties the ARP cache and the NAT table; a link loss empties the ARP
   cache. Nothing is sent to broadcast or multicast addresses, and nothing
   while the link is down.
