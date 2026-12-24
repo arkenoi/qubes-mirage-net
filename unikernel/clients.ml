@@ -58,6 +58,9 @@ class client_iface eth backend ~domid ~(gateway_ip : Ipaddr.V4.t) ~client_ip cli
        loses, which must leave [gone] pending for the next write. *)
     val gone = Lwt.wait ()
     method shutdown = let p, u = gone in if Lwt.is_sleeping p then Lwt.wakeup_later u ()
+    val mutable has_address = false (* see Address: without it, nothing is taken from the client or sent to it *)
+    method has_address = has_address
+    method set_has_address b = has_address <- b
     method get_rules : Pf_qubes.Parse_qubes.rule list = rules
     method set_rules new_db =
       rules <- Netcore.Rules.of_qubesdb ~root:(Dao.db_root client_ip) (Qubes.DB.KeyMap.to_seq new_db)
@@ -94,7 +97,7 @@ class client_iface eth backend ~domid ~(gateway_ip : Ipaddr.V4.t) ~client_ip cli
               >|= Result.map_error (Fmt.str "%a" Netback.pp_error)))
 
     method private send write =
-      if not (Lwt.is_sleeping (fst gone)) then Lwt.return_unit
+      if not (has_address && Lwt.is_sleeping (fst gone)) then Lwt.return_unit
       else if pending >= max_pending_writes then begin
         dropped <- dropped + 1;
         if dropped land 1023 = 1 then
@@ -185,6 +188,7 @@ let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qube
       (fun () ->
         Netback.listen_gso backend ~header_size:Ethernet.Packet.sizeof_ethernet (fun frame gso ->
             match Ethernet.Packet.of_cstruct frame with
+            | _ when not iface#has_address -> Lwt.return_unit
             | Error err ->
                 Log.debug (fun f -> f "%s: invalid Ethernet frame: %s" link#log_header err);
                 Lwt.return_unit
@@ -214,7 +218,7 @@ let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qube
   Lwt.pick [ qubesdb_updater; listener ]
 
 (* A client vif's frontend has connected (Client_vif) *)
-let add_client ~router ~resolver vif client_ip qubesDB backend ~cleanup_tasks =
+let add_client ~router ~resolver ~addresses vif client_ip qubesDB backend ~cleanup_tasks =
   let domid = vif.Dao.ClientVif.domid in
   ClientEth.connect backend >>= fun eth ->
   let client_mac = Netback.frontend_mac backend in
@@ -222,24 +226,22 @@ let add_client ~router ~resolver vif client_ip qubesDB backend ~cleanup_tasks =
   let iface = new client_iface eth backend ~domid ~gateway_ip ~client_ip client_mac in
   Cleanup.on_cleanup cleanup_tasks (fun () -> iface#shutdown);
   let link = (iface :> Netcore.Fw_utils.client_link) in
-  Cleanup.on_cleanup cleanup_tasks (fun () -> Router.remove_client router link);
-  (* waits while an older client still holds the address; cancelled if this
-     one goes first *)
-  let adding = Router.add_client router link in
-  Cleanup.on_cleanup cleanup_tasks (fun () -> Lwt.cancel adding);
-  Lwt.async (fun () ->
-      Lwt.catch
-        (fun () -> adding)
-        (function
-          | Lwt.Canceled -> Lwt.return_unit
-          | ex ->
-              Log.warn (fun f -> f "Error with client %a: %s" Dao.ClientVif.pp vif (Printexc.to_string ex));
-              Lwt.return_unit));
+  let gain () =
+    iface#set_has_address true;
+    (* at once: whoever had it before has been removed *)
+    Lwt.async (fun () -> Router.add_client router link)
+  and lose () =
+    iface#set_has_address false;
+    Router.remove_client router link
+  in
+  let holder = Address.take addresses client_ip ~name:iface#log_header ~gain ~lose in
+  Cleanup.on_cleanup cleanup_tasks (fun () -> Address.release addresses client_ip holder);
   conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qubesDB
 
 (* Watch XenStore for clients coming and going. *)
 let wait_clients ~router ~resolver qubesDB =
   let clients : Client_vif.t Dao.VifMap.t ref = ref Dao.VifMap.empty in
+  let addresses = Address.create () in
   Dao.watch_clients @@ fun new_set ->
   Dao.VifMap.iter
     (fun key client ->
@@ -254,7 +256,7 @@ let wait_clients ~router ~resolver qubesDB =
       if not (Dao.VifMap.mem key !clients) then begin
         Log.info (fun f -> f "add client vif %a with IP %a" Dao.ClientVif.pp key Ipaddr.V4.pp ipaddr);
         let client, served =
-          Client_vif.serve key ~accept_gso:(client_gso ()) (add_client ~router ~resolver key ipaddr qubesDB)
+          Client_vif.serve key ~accept_gso:(client_gso ()) (add_client ~router ~resolver ~addresses key ipaddr qubesDB)
         in
         clients := Dao.VifMap.add key client !clients;
         (* dom0 can make the vif again before we have seen that it was gone *)

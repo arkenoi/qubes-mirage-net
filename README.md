@@ -833,9 +833,12 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   doubled each time up to 60 s, 1 s again after a connection of a minute;
   the client has to close its end first. dom0 owns the vif's XenStore
   directory; it is removed here only when dom0 takes the vif away and
-  waits for that, a second after our `Closed`. The Qubes firewall rules
-  for each client come from QubesDB (`/qubes-firewall/<ip>`) and are
-  re-read on change.
+  waits for that, a second after our `Closed`. Of several vifs with one
+  address (an HVM and its stub domain, a qube started again before its old
+  vif is gone) the one connected last has it, to send and to receive; when
+  it ends, the one connected last of the others (`unikernel/address.ml`).
+  The Qubes firewall rules for each client come from QubesDB
+  (`/qubes-firewall/<ip>`) and are re-read on change.
   NAT uses the uplink address. DNS sent to the virtual resolvers
   (`/qubes-netvm-primary-dns`, `-secondary-dns`) is redirected to the
   uplink's resolver, and other ports on those addresses are dropped.
@@ -1329,7 +1332,8 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   fails to connect again and again. What dom0 and the client see in
   XenStore at each step, the pauses, and no ring, event channel, watch or
   sleep left over (the netback without the last patch, connected once: 17
-  of 28 checks fail).
+  of 28 checks fail). And who has an address that several vifs come with
+  (`unikernel/address.ml`): 8 checks.
 - **netback** (`test-netback.sh`): the vendored netback as patched
   (mirage-net-xen's library, with the patched ring) built natively, with
   stand-ins for mirage-xen (grant copy and mapping, event channels) and
