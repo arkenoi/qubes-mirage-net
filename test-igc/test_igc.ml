@@ -1,0 +1,295 @@
+(* New for qubes-mirage-net: the driver (igc/nic.ml) against a simulated card
+   (card.ml) whose transmitter stands still, or only seems to. *)
+open Lwt.Infix
+module N = Nic
+
+let failed = ref 0
+let passed = ref 0
+
+let check name ok fmt =
+  Printf.ksprintf
+    (fun s ->
+      incr (if ok then passed else failed);
+      Printf.printf "%s %s: %s\n%!" (if ok then "PASS" else "FAIL") name s)
+    fmt
+
+(* What the driver logs at error level *)
+let errors = ref []
+
+let () =
+  let report _src level ~over k msgf =
+    msgf (fun ?header:_ ?tags:_ fmt ->
+        Format.kasprintf
+          (fun s ->
+            if level = Logs.Error then errors := s :: !errors;
+            over ();
+            k ())
+          fmt)
+  in
+  Logs.set_reporter { Logs.report };
+  Logs.set_level (Some Logs.Info)
+
+(* Time passes, 10 ms at a time; [f] runs after each step *)
+let step () =
+  Mirage_sleep.pass (Card.ms 10);
+  while Lwt.paused_count () > 0 do Lwt.wakeup_paused () done
+
+let run ?(f = fun () -> ()) seconds =
+  for _ = 1 to int_of_float (seconds *. 100.) do
+    step ();
+    f ()
+  done
+
+let frame n = Printf.sprintf "\x02\x00\x00\x00\x00\x01\x00\x1b\x21\x5a\x5b\x5c\x08\x00frame %8d%s" n (String.make 60 '.')
+
+(* What became of a write: [None] while it waits *)
+let write nic n =
+  let result = ref None and f = frame n in
+  Lwt.async (fun () ->
+      N.write nic ~size:(String.length f) (fun b ->
+          Cstruct.blit_from_string f 0 b 0 (String.length f);
+          String.length f)
+      >|= fun r -> result := Some r);
+  result
+
+(* The same with a frame for the NIC to segment *)
+let write_tso nic =
+  let c = Cstruct.create (14 + 40 + 3000) in
+  let result = ref None in
+  Cstruct.BE.set_uint16 c 12 0x0800;
+  Cstruct.set_uint8 c 14 0x45;
+  Cstruct.BE.set_uint16 c 16 (40 + 3000);
+  Cstruct.set_uint8 c 23 6;
+  Cstruct.set_uint8 c 46 0x50;
+  Lwt.async (fun () -> N.write_tso nic ~mss:1000 c >|= fun r -> result := Some r);
+  result
+
+let shown = function
+  | None -> "waits"
+  | Some (Ok ()) -> "sent"
+  | Some (Error e) -> Format.asprintf "%a" N.pp_error e
+
+let sent () = List.rev !Card.sent
+let resets () = List.length !Card.resets
+
+(* The driver on a card as good as new, its receive loop running *)
+type driver = { nic : N.t; received : int ref; links : string list ref }
+
+let start () =
+  Card.(cable := true; stuck := false; reset_helps := true; paused := false; phy_dead := false; xoffs := 0);
+  Card.power_on ();
+  let nic = ref None in
+  Lwt.async (fun () -> N.connect () >|= fun n -> nic := Some n);
+  while !nic = None do step () done;
+  let nic = Option.get !nic in
+  let received = ref 0 and links = ref [] in
+  N.on_link_change nic (fun l -> links := (match l with None -> "down" | Some _ -> "up") :: !links);
+  Lwt.async (fun () -> N.listen nic ~header_size:14 (fun _ -> incr received; Lwt.return_unit) >|= ignore);
+  run 2.;
+  Card.(sent := []; resets := []; faults := []; lost := 0);
+  errors := [];
+  { nic; received; links }
+
+let stop d =
+  Lwt.async (fun () -> N.disconnect d.nic);
+  run 1.
+
+let faults () = String.concat "; " !Card.faults
+
+(* ---- The decision alone ---- *)
+
+let decision () =
+  let module W = Watchdog in
+  let s n = Card.ms (n * 1000) in
+  let look ?(held = false) ?(moved = false) w n head = W.look w ~now:(s n) ~held ~moved ~head in
+  let all ?held ?moved head = let w = W.create () in List.init 100 (fun n -> look ?held ?moved w n (head n)) in
+  let fine = List.for_all (( = ) W.Fine) in
+  check "nothing waits, no link or a pause" (fine (all ~held:true (fun _ -> 7))) "100 s at one place";
+  check "the head goes on, no frame is done yet" (fine (all (fun n -> n / 4 mod 256))) "a step every 4 s";
+  check "round the ring to the same place" (fine (all ~moved:true (fun _ -> 7))) "frames were done";
+  let w = W.create () in
+  let r = List.init 12 (fun n -> look w n 7) in
+  check "5 s in one place" (List.nth r 5 = W.Restart && fine (List.filteri (fun i _ -> i < 5) r)) "a restart";
+  check "and 5 s more" (List.nth r 11 = W.Stall) "said, no restart";
+  let r = List.init 53 (fun n -> look w (12 + n) 7) in
+  check "a minute after the first restart" (List.nth r 52 = W.Fine && look w 65 7 = W.Restart && fine r) "the next";
+  check "counted" (w.stalls = 2 && w.restarts = 2) "%d stalls, %d restarts" w.stalls w.restarts;
+  let w = W.create () in
+  ignore (look w 0 7);
+  ignore (look w 4 7);
+  ignore (look ~held:true w 5 0);
+  let r = List.init 6 (fun n -> look w (6 + n) 7) in
+  check "a pause in between" (List.nth r 5 = W.Restart && fine (List.filteri (fun i _ -> i < 5) r)) "the time begins again"
+
+(* ---- A card that has reason to wait ---- *)
+
+let healthy () =
+  let d = start () in
+  let n = ref 0 and ok = ref 0 in
+  run 600. ~f:(fun () ->
+      incr n;
+      let r = write d.nic !n in
+      if !r = Some (Ok ()) then incr ok;
+      if !n mod 7 = 0 then Card.receive (frame !n));
+  check "a card at work" (resets () = 0 && !ok = !n && List.length !Card.sent = !n && !(d.received) = !n / 7)
+    "10 minutes, %d of %d frames sent, %d received, %d restarts" (List.length !Card.sent) !n !(d.received) (resets ());
+  run 600.;
+  check "a card with nothing to do" (resets () = 0 && !errors = []) "10 minutes, %d restarts" (resets ());
+  stop d
+
+let without_link () =
+  let d = start () in
+  Card.stuck := true;
+  let r = write d.nic 1 in
+  run 0.1;
+  Card.(cable := false; stuck := false);
+  run 300.;
+  let before = resets () in
+  Card.cable := true;
+  run 2.;
+  Card.transmit ();
+  run 10.;
+  check "no link" (before = 0 && resets () = 0 && !r = Some (Ok ()) && sent () = [ frame 1 ])
+    "a frame waited 5 minutes for it: %d restarts, %d sent then" (resets ()) (List.length (sent ()));
+  stop d
+
+let held_back () =
+  let d = start () in
+  Card.paused := true;
+  ignore (write d.nic 1);
+  run 300.;
+  let before = resets () in
+  Card.paused := false;
+  Card.transmit ();
+  run 10.;
+  check "a pause the other end asked for" (before = 0 && resets () = 0 && sent () = [ frame 1 ])
+    "5 minutes: %d restarts, %d frames sent then" (resets ()) (List.length (sent ()));
+  (* seen only in the count of PAUSE frames *)
+  Card.stuck := true;
+  ignore (write d.nic 2);
+  run 300. ~f:Card.xoff;
+  Card.stuck := false;
+  Card.transmit ();
+  run 10.;
+  check "one pause after another" (resets () = 0 && sent () = [ frame 1; frame 2 ]) "5 minutes: %d restarts, %d frames sent"
+    (resets ()) (List.length (sent ()));
+  stop d
+
+(* ---- A card that stands still ---- *)
+
+let stands_still () =
+  let d = start () in
+  (* somewhere in the ring, with frames received as well *)
+  for i = 1 to 300 do ignore (write d.nic i); Card.receive (frame i); step () done;
+  Card.sent := [];
+  Card.stuck := true;
+  for i = 1 to 3 do ignore (write d.nic (1000 + i)) done;
+  run 4.;
+  check "4 s without a frame sent" (resets () = 0 && !errors = []) "%d restarts" (resets ());
+  let status () = ignore (N.hw_counters d.nic) in
+  status ();
+  let refused = ref 0 in
+  let n = ref 2000 in
+  run 3.5 ~f:(fun () ->
+      status ();
+      incr n;
+      if resets () > 0 then
+        match !(write d.nic !n) with Some (Error _) -> incr refused | _ -> ());
+  check "then the card is started again" (resets () = 1 && N.tx_restarts d.nic = 1 && N.tx_stalls d.nic = 1)
+    "%d resets, %d stalls, %d restarts" (resets ()) (N.tx_stalls d.nic) (N.tx_restarts d.nic);
+  check "said once" (List.length !errors = 1) "%s" (String.concat " / " !errors);
+  check "no frame taken until the link is back" (!refused > 100 && sent () = []) "%d refused, %d sent" !refused
+    (List.length (sent ()));
+  run 3.;
+  check "the link went and came" (!(d.links) = [ "up"; "down" ]) "%s" (String.concat " after " !(d.links));
+  Card.receive (frame 0);
+  run 1.;
+  let r0 = !(d.received) in
+  let r = List.init 2500 (fun i -> let r = write d.nic (3000 + i) in Card.receive (frame i); step (); r) in
+  run 1.;
+  check "and it sends again" (List.for_all (fun r -> !r = Some (Ok ())) r && sent () = List.init 2500 (fun i -> frame (3000 + i)))
+    "%d frames, those of before gone" (List.length (sent ()));
+  check "and receives" (!(d.received) - r0 = 2500 && !Card.lost = 0) "%d frames, %d lost" (!(d.received) - r0) !Card.lost;
+  check "the whole ring is free" (N.tx_free d.nic = N.n_tx - 1) "%d descriptors" (N.tx_free d.nic);
+  run 120. ~f:(fun () -> ignore (write d.nic 1));
+  check "once was enough" (resets () = 1 && List.length !errors = 1) "%d resets in 2 minutes more" (resets ());
+  check "the card was let be while it was reset" (!Card.faults = []) "%s" (faults ());
+  stop d
+
+let full_ring () =
+  let d = start () in
+  Card.stuck := true;
+  (* these wait for room when the restart comes: they poll the ring, 2000
+     times 10 ms in this clock *)
+  let filling = List.init (N.n_tx - 1) (fun i -> write d.nic i) in
+  let waiting = write_tso d.nic :: List.init 20 (fun i -> write d.nic (1000 + i)) in
+  run 1.;
+  let ready = List.for_all (fun r -> !r = Some (Ok ())) filling && List.for_all (fun r -> !r = None) waiting in
+  run 5.5;
+  check "writers that wait for room" (ready && resets () = 1 && List.for_all (fun r -> match !r with Some (Error _) -> true | _ -> false) waiting)
+    "are told at the restart: %s" (shown !(List.hd waiting));
+  run 5.;
+  ignore (write d.nic 2000);
+  run 1.;
+  check "and none of it is sent later" (sent () = [ frame 2000 ] && !Card.faults = []) "%d frames %s" (List.length (sent ())) (faults ());
+  stop d
+
+let no_help () =
+  let d = start () in
+  Card.(stuck := true; reset_helps := false);
+  run 600. ~f:(fun () -> ignore (write d.nic 1));
+  let rec apart = function a :: (b :: _ as l) -> Int64.sub a b >= Card.ms 59_990 && apart l | _ -> true in
+  let n = resets () in
+  check "a card it does not help" (n >= 8 && n <= 10 && apart !Card.resets) "%d restarts in 10 minutes, a minute apart" n;
+  check "said twice each time, at the most" (List.length !errors <= 2 * n) "%d messages" (List.length !errors);
+  Card.stuck := false;
+  run 10. ~f:(fun () -> ignore (write d.nic 2));
+  check "until it works" (List.mem (frame 2) !Card.sent && !Card.faults = []) "%d frames %s" (List.length !Card.sent) (faults ());
+  stop d
+
+let bad_phy () =
+  let d = start () in
+  Card.stuck := true;
+  ignore (write d.nic 1);
+  Card.phy_dead := true;
+  run 12.;
+  ignore (write d.nic 2);
+  run 1.;
+  check "a PHY that does not answer" (resets () = 1 && sent () = [ frame 2 ]) "%d restarts, %d frames sent, %d messages" (resets ())
+    (List.length (sent ())) (List.length !errors);
+  stop d
+
+let switched_off () =
+  let d = start () in
+  N.set_tx_watchdog d.nic false;
+  Card.stuck := true;
+  ignore (write d.nic 1);
+  run 300.;
+  check "switched off" (resets () = 0 && !errors = [] && N.tx_stalls d.nic = 0) "%d restarts, %d messages" (resets ())
+    (List.length !errors);
+  stop d
+
+let ends_meanwhile () =
+  let d = start () in
+  Card.stuck := true;
+  ignore (write d.nic 1);
+  let tries = ref 0 in
+  while resets () = 0 && !tries < 1000 do incr tries; step () done;
+  Lwt.async (fun () -> Mirage_sleep.ns (Card.ms 5) >>= fun () -> N.disconnect d.nic);
+  run 10.;
+  check "the unikernel ends during a restart" (resets () = 1 && not (Card.bus_master () || Card.receiving ())) "bus mastering %s"
+    (if Card.bus_master () then "on" else "off")
+
+let () =
+  decision ();
+  healthy ();
+  without_link ();
+  held_back ();
+  stands_still ();
+  full_ring ();
+  no_help ();
+  bad_phy ();
+  switched_off ();
+  ends_meanwhile ();
+  Printf.printf "%d passed, %d failed\n" !passed !failed;
+  exit (if !failed = 0 then 0 else 1)

@@ -76,6 +76,7 @@ let ctrl_phy_rst = 0x80000000
 (* STATUS *)
 let status_fd = 0x00000001
 let status_lu = 0x00000002
+let status_txoff = 0x00000010 (* sending is paused (PAUSE received) *)
 let status_speed_mask = 0x000000C0
 let status_speed_100 = 0x00000040
 let status_speed_1000 = 0x00000080
@@ -206,6 +207,7 @@ let txd_stat_dd = 0x1
 (* Statistics (clear on read) and long-packet limit, igc_regs.h *)
 let crcerrs = 0x04000
 let mpc = 0x04010
+let xoffrxc = 0x04050 (* PAUSE frames received *)
 let rnbc = 0x040A0
 let ruc = 0x040A4
 let roc = 0x040AC

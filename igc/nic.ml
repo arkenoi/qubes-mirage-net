@@ -355,6 +355,10 @@ type t = {
   mutable woken : int; (* long sleeps that [wake] ended early *)
   mutable link_checks : int; (* link samples, about one a second *)
   mutable link_flaps : int; (* down-and-up between two samples, from ICR.LSC *)
+  mutable tx_watchdog : bool; (* restart a card whose transmitter stands still *)
+  watchdog : Watchdog.t;
+  mutable tx_moved : bool; (* a frame sent and taken back since the last link sample *)
+  mutable resetting : bool; (* its registers must not be touched, see [reset] *)
   tx_eop : int array; (* the packet starting at descriptor i ends at tx_eop.(i) *)
   mutable tso_frames : int;
   mutable tso_segments : int;
@@ -392,6 +396,12 @@ let rx_multi t = t.rx_multi
 let tx_holds t = t.tx_holds
 let tx_hold_timeouts t = t.tx_hold_timeouts
 
+(* Whether to look for a transmitter that stands still (on by default), how
+   often it did, and how often the card was restarted for it. *)
+let set_tx_watchdog t on = t.tx_watchdog <- on
+let tx_stalls t = t.watchdog.Watchdog.stalls
+let tx_restarts t = t.watchdog.Watchdog.restarts
+
 (* The poller's sleeps (their rate is the driver's wake-ups per second when
    idle), the long ones a write ended early, and the long sleep's length. *)
 let pp_poller ppf t = Fmt.pf ppf "sleeps=%d woken=%d idle_ms=%d" t.sleeps t.woken (t.idle_poll_us / 1000)
@@ -399,11 +409,13 @@ let pp_poller ppf t = Fmt.pf ppf "sleeps=%d woken=%d idle_ms=%d" t.sleeps t.woke
 (* Fold the clear-on-read hardware drop counters into [t.hwc]. *)
 let hw_counters t =
   let c = t.hwc and r x = rd t.hw x in
-  c.crcerrs <- c.crcerrs + r Regs.crcerrs;
-  c.mpc <- c.mpc + r Regs.mpc;
-  c.rnbc <- c.rnbc + r Regs.rnbc;
-  c.ruc <- c.ruc + r Regs.ruc;
-  c.roc <- c.roc + r Regs.roc;
+  if not t.resetting then begin
+    c.crcerrs <- c.crcerrs + r Regs.crcerrs;
+    c.mpc <- c.mpc + r Regs.mpc;
+    c.rnbc <- c.rnbc + r Regs.rnbc;
+    c.ruc <- c.ruc + r Regs.ruc;
+    c.roc <- c.roc + r Regs.roc
+  end;
   c
 
 let pp_counters ppf c =
@@ -518,6 +530,7 @@ let tx_reclaim t =
       let d = tx_desc t eop in
       if Int32.to_int (Cstruct.LE.get_uint32 d 12) land Regs.txd_stat_dd <> 0 then begin
         t.tx_clean <- (eop + 1) mod n_tx;
+        t.tx_moved <- true;
         go ()
       end
     end
@@ -625,6 +638,10 @@ let rec write t ~size fill =
     let* ok = wait_slots t 1 in
     if not ok then Lwt.return (Error (`Hw "TX ring full"))
     else if not t.active then Lwt.return (Error `Disconnected)
+    else if t.link = None then
+      (* it went down meanwhile, maybe for a restart of the card, when the
+         ring must be left alone *)
+      Lwt.return (Error (`Hw "link down"))
     else if free_slots t < 1 then
       (* another writer took the slot while this one was being woken *)
       write t ~size fill
@@ -731,6 +748,7 @@ let rec write_tso t ~mss frame =
         let* ok = wait_slots t (1 + n_data) in
         if not ok then Lwt.return (Error (`Hw "TX ring full"))
         else if not t.active then Lwt.return (Error `Disconnected)
+        else if t.link = None then Lwt.return (Error (`Hw "link down")) (* as in [write] *)
         else if free_slots t < 1 + n_data then write_tso t ~mss frame
         else begin
           (* nothing yields from here to the doorbell, as in [write] *)
@@ -880,6 +898,17 @@ let pp_state ppf t =
     pp_counters
     (hw_counters t)
 
+(* The link's new state, for [write] and for the hooks *)
+let set_link t l =
+  t.link <- l;
+  Watchdog.start_over t.watchdog;
+  (match l with
+   | Some s -> Log.info (fun m -> m "link up, %s" s)
+   | None -> Log.warn (fun m -> m "link down"));
+  List.iter
+    (fun f -> try f l with e -> Log.warn (fun m -> m "link hook raised %s" (Printexc.to_string e)))
+    t.link_hooks
+
 (* ICR's link status change cause latches with every interrupt masked. Set
    while STATUS shows the link it showed last time, the link went down and
    came back in between, which the hooks then see as a down and an up.
@@ -893,15 +922,6 @@ let check_link t =
   let flapped = rd t.hw (icr t.hw) land Regs.icr_lsc <> 0 in
   if flapped then wr t.hw (icr t.hw) Regs.icr_lsc;
   let l = link_status t.hw in
-  let report l =
-    t.link <- l;
-    (match l with
-     | Some s -> Log.info (fun m -> m "link up, %s" s)
-     | None -> Log.warn (fun m -> m "link down"));
-    List.iter
-      (fun f -> try f l with e -> Log.warn (fun m -> m "link hook raised %s" (Printexc.to_string e)))
-      t.link_hooks
-  in
   if l <> t.link then begin
     (* the change just seen may have latched the cause again after the read *)
     wr t.hw (icr t.hw) Regs.icr_lsc;
@@ -910,16 +930,120 @@ let check_link t =
     if flapped && t.link <> None && l <> None then begin
       t.link_flaps <- t.link_flaps + 1;
       Log.warn (fun m -> m "the link went down and came back at another speed since the last sample (ICR.LSC)");
-      report None
+      set_link t None
     end;
-    report l
+    set_link t l
   end
   else if flapped && l <> None then begin
     t.link_flaps <- t.link_flaps + 1;
     Log.warn (fun m -> m "the link went down and came back since the last sample (ICR.LSC)");
-    report None;
-    report l
+    set_link t None;
+    set_link t l
   end
+
+(* Whether the transmitter stands still and the card is to be restarted for
+   it (watchdog.ml). Once a second, after [check_link]; the registers are
+   read only while frames wait. We advertise no PAUSE and the card is told
+   to ignore it ([init_hw]), but if the other end's PAUSE frames hold it all
+   the same, there is nothing to repair. *)
+let tx_stands_still t now =
+  let hw = t.hw in
+  let waits = t.tx_clean <> t.tx_tail && t.link <> None in
+  let held =
+    (not waits) || rd hw Regs.status land Regs.status_txoff <> 0 || rd hw Regs.xoffrxc <> 0
+  in
+  let head = if held then 0 else rd hw Regs.tdh in
+  let moved = t.tx_moved in
+  t.tx_moved <- false;
+  let say what =
+    Log.err (fun m ->
+        m "the transmitter stands still: %d descriptors wait, TDH=%d TDT=%d tx_clean=%d tx_tail=%d TCTL=%#x \
+           TXDCTL=%#x STATUS=%#x CTRL=%#x; %s"
+          (n_tx - 1 - free_slots t) head (rd hw Regs.tdt) t.tx_clean t.tx_tail (rd hw Regs.tctl)
+          (rd hw Regs.txdctl) (rd hw Regs.status) (rd hw Regs.ctrl) what)
+  in
+  match Watchdog.look t.watchdog ~now ~held ~moved ~head with
+  | Fine -> false
+  | Stall ->
+      say "the card was restarted less than a minute ago, so not again yet";
+      false
+  | Restart ->
+      say "restarting the card";
+      true
+
+(* Stop both queues and turn off bus mastering, so that nothing is DMA'd any
+   more. *)
+let quiesce hw =
+  wr hw (imc hw) 0xffff_ffff;
+  wr hw Regs.rctl (rd hw Regs.rctl land lnot Regs.rctl_en);
+  wr hw Regs.tctl (rd hw Regs.tctl land lnot Regs.tctl_en);
+  wr hw Regs.rxdctl (rd hw Regs.rxdctl land lnot Regs.rxdctl_queue_enable);
+  wr hw Regs.txdctl (rd hw Regs.txdctl land lnot Regs.txdctl_queue_enable);
+  flush hw;
+  Pci.set_command hw.pci (Pci.command hw.pci land lnot Pci.cmd_bus_master)
+
+(* After a reset: our address alone, no multicast or VLAN filters, the link
+   (igc_init_hw_i225, igc_setup_copper_link_i225). An error names the step. *)
+let init_hw hw mac =
+  write_rar0 hw mac;
+  for i = 1 to 15 do
+    wr hw (Regs.ral i) 0;
+    wr hw (Regs.rah i) 0
+  done;
+  for i = 0 to 127 do wr hw (Regs.mta i) 0 done;
+  for i = 0 to 127 do wr hw (Regs.vfta i) 0 done;
+  (* igc_setup_copper_link_i225 *)
+  let ctrl = rd hw Regs.ctrl in
+  wr hw Regs.ctrl
+    (ctrl lor Regs.ctrl_slu
+    land lnot (Regs.ctrl_frcspd lor Regs.ctrl_frcdpx lor 0x0800_0000 (* RFCE *) lor 0x1000_0000 (* TFCE *)));
+  if hw.family = I225 then begin
+    wr hw Regs.i225_phpm (rd hw Regs.i225_phpm land lnot Regs.phpm_go_linkd);
+    (* igc_set_eee_i225 as FreeBSD runs it by default
+       (hw.igc.eee_setting=1, which is eee_disable): EEE out of
+       the advertisement and no low-power idle. Done before
+       autonegotiation, which carries the advertisement; FreeBSD
+       does it at the end of igc_if_init. *)
+    wr hw Regs.ipcnfg
+      (rd hw Regs.ipcnfg
+      land lnot (Regs.ipcnfg_eee_2_5g_an lor Regs.ipcnfg_eee_1g_an lor Regs.ipcnfg_eee_100m_an));
+    wr hw Regs.eeer
+      (rd hw Regs.eeer land lnot (Regs.eeer_tx_lpi_en lor Regs.eeer_rx_lpi_en lor Regs.eeer_lpi_fc));
+    Log.info (fun m -> m "EEE off: IPCNFG=%#x EEER=%#x" (rd hw Regs.ipcnfg) (rd hw Regs.eeer))
+  end;
+  let at where = Lwt_result.map_error (fun e -> (where, e)) in
+  let*? () = at "PHY power-up" (phy_power_up hw) in
+  at "autonegotiation" (phy_autoneg hw)
+
+(* Stop the card, reset it and set it up again, as Linux's igc does for a
+   transmitter that hangs (igc_reset_task): the link goes down, and comes
+   back in the time autonegotiation takes, which [check_link] sees. Until
+   then [write] turns every frame away. What waited in the rings is
+   forgotten, once, and only when the card can reach neither ring: their
+   buffers are the driver's own. *)
+let restart t =
+  let hw = t.hw in
+  ignore (hw_counters t); (* the reset clears them *)
+  set_link t None;
+  quiesce hw;
+  t.resetting <- true;
+  let* () = reset hw in
+  t.resetting <- false;
+  wr hw Regs.wuc 0;
+  let* r = init_hw hw t.mac in
+  (* the PHY was not reset: the link may well come back as it was *)
+  (match r with Ok () -> () | Error (where, e) -> Log.err (fun m -> m "restart: %s: %s" where e));
+  (* nothing yields from here on; [disconnect] may have come meanwhile *)
+  if t.active then begin
+    t.tx_tail <- 0;
+    t.tx_clean <- 0;
+    t.rx_next <- 0;
+    t.rx_discard <- false;
+    Pci.set_command hw.pci (Pci.command hw.pci lor Pci.cmd_mem lor Pci.cmd_intx_disable lor Pci.cmd_bus_master);
+    setup_rings t;
+    wr hw Regs.ctrl_ext (rd hw Regs.ctrl_ext lor Regs.ctrl_ext_drv_load)
+  end;
+  Lwt.return_unit
 
 let sleep t us =
   t.sleeps <- t.sleeps + 1;
@@ -957,11 +1081,19 @@ let listen_csum ?(rx_batch = fun poll -> poll ()) t fn =
       let n = rx_batch (fun () -> rx_poll t 64 fn) in
       tx_reclaim t;
       let now = Mirage_mtime.elapsed_ns () in
-      if Int64.sub now !last_link >= link_check_ns then begin
-        last_link := now;
-        t.link_checks <- t.link_checks + 1;
-        check_link t
-      end;
+      let stands_still =
+        Int64.sub now !last_link >= link_check_ns
+        && begin
+          last_link := now;
+          t.link_checks <- t.link_checks + 1;
+          check_link t;
+          t.tx_watchdog && tx_stands_still t now
+        end
+      in
+      if stands_still then
+        let* () = restart t in
+        loop 0
+      else
       let fast =
         if t.traffic then begin
           t.traffic <- false;
@@ -988,22 +1120,15 @@ let listen_csum ?(rx_batch = fun poll -> poll ()) t fn =
 
 let listen t ~header_size:_ fn = listen_csum t (fun frame _ -> fn frame)
 
-(* Stop both queues, release the device to firmware (igc_release_hw_control)
-   and turn off bus mastering, so nothing is DMA'd into memory Xen is about
-   to take back. *)
+(* [quiesce], so that nothing is DMA'd into memory Xen is about to take
+   back, and release the device to firmware (igc_release_hw_control). *)
 let disconnect t =
   if t.active then begin
     t.active <- false;
     wake t;
     let hw = t.hw in
-    wr hw (imc hw) 0xffff_ffff;
-    wr hw Regs.rctl (rd hw Regs.rctl land lnot Regs.rctl_en);
-    wr hw Regs.tctl (rd hw Regs.tctl land lnot Regs.tctl_en);
-    wr hw Regs.rxdctl (rd hw Regs.rxdctl land lnot Regs.rxdctl_queue_enable);
-    wr hw Regs.txdctl (rd hw Regs.txdctl land lnot Regs.txdctl_queue_enable);
-    flush hw;
-    wr hw Regs.ctrl_ext (rd hw Regs.ctrl_ext land lnot Regs.ctrl_ext_drv_load);
-    Pci.set_command hw.pci (Pci.command hw.pci land lnot Pci.cmd_bus_master)
+    quiesce hw;
+    wr hw Regs.ctrl_ext (rd hw Regs.ctrl_ext land lnot Regs.ctrl_ext_drv_load)
   end;
   Lwt.return_unit
 
@@ -1095,36 +1220,8 @@ let connect ?(qemu_igb = false) ?rx_test ?(idle_poll_ms = default_idle_poll_ms) 
               if valid mac then Lwt.return_unit
               else fail "MAC address" (Fmt.str "invalid address %a in RAR0 after reset" Macaddr.pp mac)
             in
-            write_rar0 hw mac;
-            for i = 1 to 15 do
-              wr hw (Regs.ral i) 0;
-              wr hw (Regs.rah i) 0
-            done;
-            for i = 0 to 127 do wr hw (Regs.mta i) 0 done;
-            for i = 0 to 127 do wr hw (Regs.vfta i) 0 done;
-            (* igc_setup_copper_link_i225 *)
-            let ctrl = rd hw Regs.ctrl in
-            wr hw Regs.ctrl
-              (ctrl lor Regs.ctrl_slu
-              land lnot (Regs.ctrl_frcspd lor Regs.ctrl_frcdpx lor 0x0800_0000 (* RFCE *) lor 0x1000_0000 (* TFCE *)));
-            if family = I225 then begin
-              wr hw Regs.i225_phpm (rd hw Regs.i225_phpm land lnot Regs.phpm_go_linkd);
-              (* igc_set_eee_i225 as FreeBSD runs it by default
-                 (hw.igc.eee_setting=1, which is eee_disable): EEE out of
-                 the advertisement and no low-power idle. Done before
-                 autonegotiation, which carries the advertisement; FreeBSD
-                 does it at the end of igc_if_init. *)
-              wr hw Regs.ipcnfg
-                (rd hw Regs.ipcnfg
-                land lnot (Regs.ipcnfg_eee_2_5g_an lor Regs.ipcnfg_eee_1g_an lor Regs.ipcnfg_eee_100m_an));
-              wr hw Regs.eeer
-                (rd hw Regs.eeer land lnot (Regs.eeer_tx_lpi_en lor Regs.eeer_rx_lpi_en lor Regs.eeer_lpi_fc));
-              Log.info (fun m -> m "EEE off: IPCNFG=%#x EEER=%#x" (rd hw Regs.ipcnfg) (rd hw Regs.eeer))
-            end;
-            let* r = phy_power_up hw in
-            let* () = match r with Ok () -> Lwt.return_unit | Error e -> fail "PHY power-up" e in
-            let* r = phy_autoneg hw in
-            let* () = match r with Ok () -> Lwt.return_unit | Error e -> fail "autonegotiation" e in
+            let* r = init_hw hw mac in
+            let* () = match r with Ok () -> Lwt.return_unit | Error (where, e) -> fail where e in
             let t =
               { hw; model; mac;
                 rx_ring = Hw.dma_alloc ~align:4096 (n_rx * desc_size);
@@ -1139,6 +1236,7 @@ let connect ?(qemu_igb = false) ?rx_test ?(idle_poll_ms = default_idle_poll_ms) 
                 rx_inflight = 0; rx_busy_drops = 0; rx_oom_drops = 0; rx_oom_gc = 0L; free_memory = Gc.full_major; tx_waiters = 0; tx_holds = 0; tx_hold_timeouts = 0; link_hooks = [];
                 idle_poll_us = idle_poll_ms * 1000; traffic = false; waker = None;
                 sleeps = 0; woken = 0; link_checks = 0; link_flaps = 0;
+                tx_watchdog = true; watchdog = Watchdog.create (); tx_moved = false; resetting = false;
                 tx_eop = Array.make n_tx 0; tso_frames = 0; tso_segments = 0; tso_refused = 0;
                 csum_good = 0; csum_ip = 0; csum_bad = 0; csum_none = 0;
                 hwc = { crcerrs = 0; mpc = 0; rnbc = 0; ruc = 0; roc = 0 } }

@@ -587,7 +587,8 @@ non-empty; the `--` lets qvm-prefs take a value that starts with `--`):
 it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
 `--tor-qube=QUBE` (default `core-tor`; empty: none), `--notify=false`,
 `--idle-poll-ms=N` (1 to 1000, default 10; see Polling below),
-`--client-gso=true` and `--client-gro=true` (EXPERIMENTAL, below).
+`--tx-watchdog=false` (never restart a NIC that has stopped sending, see
+below), `--client-gso=true` and `--client-gro=true` (EXPERIMENTAL, below).
 
 ### Trying the offloads (after the plain image works)
 
@@ -1071,6 +1072,16 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   `liteqube.NetStatus` shows `poll=[sleeps=N woken=N idle_ms=N]`: the
   rate of `sleeps` is the driver's wake-ups per second, `woken` counts the
   long sleeps a write ended.
+- **A NIC that stops sending is started again** (`igc/watchdog.ml`), as
+  Linux's igc does: with the link sample, the driver looks whether frames
+  wait in the TX ring and, for 5 s, none was finished and the NIC's head
+  has not moved, while the link is up and no PAUSE frame came. Then it logs
+  the registers once, stops the NIC, resets it and sets it up as at the
+  start. The link goes down for that (dom0 and Tor hear of it if it stays
+  down 3 s) and what waited in the rings is lost. At most once a minute; in
+  between a NIC that stands still again is only logged. `tx_stalls` and
+  `tx_restarts` in `liteqube.NetStatus`; `--tx-watchdog=false` switches it
+  off. Tested against a simulated NIC only: never seen on an I226.
 - **Not done**: IPv6 (not routed, as in the firewall), WiFi, jumbo frames,
   TX checksum offload for single frames, MSI/interrupts, Wake-on-LAN.
   Lost through NAT, as in qubes-mirage-firewall (mirage-tcpip's TCP
@@ -1126,8 +1137,9 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   `liteqube.WifiMonitor` and `liteqube.WifiRequestAP` (above), and
   `liteqube.NetStatus` (one line: link, address, counters including
   `rx_busy_drops`, `arp_drops`, `link_down_drops`, `uplink_write_errors`,
-  `tx_holds`, `client_busy_drops`, `client_tx_null` (TX requests from
-  clients that nothing else answered, answered NULL: malformed requests),
+  `tx_holds`, `tx_stalls`, `tx_restarts`, `client_busy_drops`,
+  `client_tx_null` (TX requests from clients that nothing else answered,
+  answered NULL: malformed requests),
   `client_tx_unreadable` (client packets dropped because a fragment's
   grant copy failed), `async_errors`, free
   memory, and the notifications: last state sent, calls, failures, refused
@@ -1313,6 +1325,15 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   taking what `ack_requests` takes, within the same bounds, and leaving
   `req_event` alone: 16 checks; unpatched, 8 of the first 12 fail (the
   other 4 need `take_requests`).
+- **igc** (`test-igc.sh`): the driver built natively against a simulated
+  I226-V (`test-igc/card.ml`: registers, PHY, both rings) and a clock the
+  test moves on. A NIC that stands still is restarted after 5 s, then sends
+  and receives 2500 frames each way; frames that waited, and writers that
+  waited for room, are not sent later; one the reset does not help is
+  restarted once a minute; none of it while frames flow, with nothing to
+  send, without link, under PAUSE, or switched off; the NIC is not touched
+  for 3 ms after its reset, and not started again once the unikernel is
+  ending: 31 checks, of which the driver without the watchdog fails 13.
 - **xenstore** (`test-xenstore.sh`): the vendored XenStore client as
   patched, built natively, against a xenstored in memory
   (`test-xenstore/xs_store.ml`): 20000 writes of a client's frontend state,

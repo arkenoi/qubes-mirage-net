@@ -54,6 +54,16 @@ let idle_poll_ms =
   in
   Mirage_runtime.register_arg Arg.(value & opt int Igc.Nic.default_idle_poll_ms doc)
 
+let tx_watchdog =
+  let doc =
+    Arg.info
+      ~doc:
+        "Restart the NIC when it has sent nothing for 5 s though frames wait, the link is up and no PAUSE holds \
+         it (igc/watchdog.ml), at most once a minute (--tx-watchdog=false: never)."
+      [ "tx-watchdog" ]
+  in
+  Mirage_runtime.register_arg Arg.(value & opt bool true doc)
+
 let ipv4 =
   let doc =
     Arg.info ~doc:"Static uplink address with its prefix length (192.168.1.10/24); default: DHCP." [ "ipv4" ]
@@ -201,14 +211,14 @@ let status uplink router nat notifier () =
   Fmt.str
     "link=%s uplink=[%a] mac=%a rx_pkts=%lu tx_pkts=%lu rx_errors=%d rx_busy_drops=%d link_flaps=%d hw=[%a] offload=[%a] poll=[%a] bad_checksum=%d csum_offloaded=%d csum_by_nic=%d \
      gso_frames=%d gso_refused=%d gro_frames=%d gro_segments=%d unparseable=%d dns_redirected=%d arp_drops=%d link_down_drops=%d uplink_write_errors=%d \
-     tx_holds=%d tx_hold_timeouts=%d client_busy_drops=%d client_tx_null=%d client_tx_unreadable=%d log_held=%d async_errors=%d mem_free=%.0f%% gc=[%a] ocaml=[%a] nat=%a rx_oom_drops=%d%s %s"
+     tx_holds=%d tx_hold_timeouts=%d tx_stalls=%d tx_restarts=%d client_busy_drops=%d client_tx_null=%d client_tx_unreadable=%d log_held=%d async_errors=%d mem_free=%.0f%% gc=[%a] ocaml=[%a] nat=%a rx_oom_drops=%d%s %s"
     (Option.value ~default:"down" (Igc.Nic.link nic))
     Fmt.(option ~none:(any "none") Uplink.pp_addr)
     (Uplink.addr uplink) Macaddr.pp (Uplink.mac uplink) s.Mirage_net.rx_pkts s.Mirage_net.tx_pkts
     (Igc.Nic.rx_errors nic) (Igc.Nic.rx_busy_drops nic) (Igc.Nic.link_flaps nic) Igc.Nic.pp_counters (Igc.Nic.hw_counters nic) Igc.Nic.pp_offload nic Igc.Nic.pp_poller nic
     c.Router.bad_checksum !Netcore.Verify.offloaded !Netcore.Verify.nic_checked c.gso_frames c.gso_refused c.gro_frames c.gro_segments c.unparseable c.dns_redirected (Uplink.arp_drops uplink) (Uplink.link_down_drops uplink)
     (Uplink.write_errors uplink)
-    (Igc.Nic.tx_holds nic) (Igc.Nic.tx_hold_timeouts nic)
+    (Igc.Nic.tx_holds nic) (Igc.Nic.tx_hold_timeouts nic) (Igc.Nic.tx_stalls nic) (Igc.Nic.tx_restarts nic)
     !Netcore.Client_frames.busy_drops (fst (Netif.tx_faults ())) (snd (Netif.tx_faults ()))
     (Netcore.Log_limit.held ()) !async_errors
     (100. *. Memory_pressure.fraction_free ())
@@ -279,6 +289,7 @@ let start () =
           (* Before the receive loop starts, which samples the link: the
              first "link up" comes through the hook. *)
           let nic = Uplink.nic uplink in
+          Igc.Nic.set_tx_watchdog nic (tx_watchdog ());
           let notifier = notifier ~link:(Option.is_some (Igc.Nic.link nic)) in
           Option.iter
             (fun n ->
