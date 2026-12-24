@@ -47,7 +47,9 @@ let directory ~handle dir =
 
 let db_root client_ip = "/qubes-firewall/" ^ Ipaddr.V4.to_string client_ip
 
-let vifs client domid =
+(* The vifs of one client, each with its address. What an error keeps from
+   being read is as it was in [known], and [failed] is told of it. *)
+let vifs client ~known ~failed domid =
   let open Lwt.Syntax in
   match int_of_string_opt domid with
   | None ->
@@ -55,67 +57,91 @@ let vifs client domid =
       Lwt.return []
   | Some domid ->
       let path = Fmt.str "backend/vif/%d" domid in
-      let vifs_of_domain handle =
-        let* devices = directory ~handle path in
-        let ip_of_vif device_id =
-          match int_of_string_opt device_id with
-          | None ->
-              Log.err (fun f ->
-                  f "Invalid device ID %S for domid %d" device_id domid);
-              Lwt.return_none
-          | Some device_id -> (
-              let vif = { ClientVif.domid; device_id } in
-              let get_client_ip () =
-                let* str =
-                  Xen_os.Xs.read handle (Fmt.str "%s/%d/ip" path device_id)
-                in
-                let client_ip = List.hd (String.split_on_char ' ' str) in
-                (* NOTE(dinosaure): it's safe to use [List.hd] here,
-               [String.split_on_char] can not return an empty list. *)
-                Lwt.return_some (vif, Ipaddr.V4.of_string_exn client_ip)
+      let ip_of_vif handle device_id =
+        match int_of_string_opt device_id with
+        | None ->
+            Log.err (fun f ->
+                f "Invalid device ID %S for domid %d" device_id domid);
+            Lwt.return_none
+        | Some device_id -> (
+            let vif = { ClientVif.domid; device_id } in
+            let get_client_ip () =
+              let* str =
+                Xen_os.Xs.read handle (Fmt.str "%s/%d/ip" path device_id)
               in
-              Lwt.catch get_client_ip @@ function
-              | Xs_protocol.Enoent _ -> Lwt.return_none
-              | Ipaddr.Parse_error (msg, client_ip) ->
-                  Log.err (fun f ->
-                      f "Error parsing IP address of %a from %s: %s"
-                        ClientVif.pp vif client_ip msg);
-                  Lwt.return_none
-              | exn ->
-                  (* not that it is gone: see watch_clients *)
-                  Log.err (fun f ->
-                      f "Error getting IP address of %a: %s" ClientVif.pp vif
-                        (Printexc.to_string exn));
-                  Lwt.fail exn)
-        in
-        Lwt_list.filter_map_p ip_of_vif devices
+              let client_ip = List.hd (String.split_on_char ' ' str) in
+              (* NOTE(dinosaure): it's safe to use [List.hd] here,
+             [String.split_on_char] can not return an empty list. *)
+              Lwt.return_some (vif, Ipaddr.V4.of_string_exn client_ip)
+            in
+            Lwt.catch get_client_ip @@ function
+            | Lwt.Canceled -> Lwt.fail Lwt.Canceled
+            | Xs_protocol.Enoent _ -> Lwt.return_none
+            | Ipaddr.Parse_error (msg, client_ip) ->
+                Log.err (fun f ->
+                    f "Error parsing IP address of %a from %s: %s"
+                      ClientVif.pp vif client_ip msg);
+                Lwt.return_none
+            | exn ->
+                failed (Fmt.str "Cannot read the IP address of %a (%s)" ClientVif.pp vif (Printexc.to_string exn));
+                Lwt.return (Option.map (fun ip -> (vif, ip)) (VifMap.find vif known)))
+      in
+      let vifs_of_domain handle =
+        Lwt.try_bind
+          (fun () -> directory ~handle path)
+          (Lwt_list.filter_map_p (ip_of_vif handle))
+          (function
+            | Lwt.Canceled -> Lwt.fail Lwt.Canceled
+            | exn ->
+                failed (Fmt.str "Cannot tell which vifs dom%d has (%s)" domid (Printexc.to_string exn));
+                Lwt.return (List.filter (fun (vif, _) -> vif.ClientVif.domid = domid) (VifMap.bindings known)))
       in
       Xen_os.Xs.immediate client vifs_of_domain
 
-(* Does not end: that would end the unikernel. Any exception but Eagain, from
-   what is done here or from the watch itself, ends the wait; the clients then
-   stay as they were last told to [fn], and are looked at again in a second,
-   by a new watch (which tells of what has changed until then). *)
-let rec watch_clients fn =
+(* Does not end: that would end the unikernel. An error leaves the clients it
+   is about as they were last told to [fn], all of them if it is not about
+   one, and the others are served all the same. It is logged once, however
+   long it lasts; until it is over, all are looked at again each second, by a
+   new watch (which tells of what has changed until then). *)
+let watch_clients fn =
   let backend_vifs = "backend/vif" in
-  Log.info (fun f -> f "Watching %s" backend_vifs);
-  Lwt.catch
-    (fun () ->
+  let known = ref VifMap.empty and logged = ref [] in
+  let rec watch () =
+    let errors = ref [] and watched = ref false in
+    let failed error = errors := error :: !errors in
+    let look handle =
+      errors := [];
+      directory ~handle backend_vifs >>= fun items ->
       Xen_os.Xs.make () >>= fun xs ->
-      Xen_os.Xs.wait xs (fun handle ->
-          directory ~handle backend_vifs >>= fun items ->
-          Xen_os.Xs.make () >>= fun xs ->
-          Lwt_list.map_p (vifs xs) items >>= fun items ->
-          fn (List.concat items |> VifMap.of_list) >>= fun () ->
-          (* Wait for further updates *)
-          Lwt.fail Xs_protocol.Eagain))
-    (function
-      | Lwt.Canceled -> Lwt.fail Lwt.Canceled
-      | ex ->
-          Log.err (fun f ->
-              f "Cannot tell which clients there are (%s): again in a second"
-                (Printexc.to_string ex));
-          Mirage_sleep.ns (Duration.of_sec 1) >>= fun () -> watch_clients fn)
+      Lwt_list.map_p (vifs xs ~known:!known ~failed) items >>= fun items ->
+      known := List.concat items |> VifMap.of_list;
+      fn !known >>= fun () ->
+      if !errors = [] then begin
+        (* the first look asks for the watches, which can still be refused *)
+        if !watched then logged := [];
+        watched := true;
+        (* Wait for further updates *)
+        Lwt.fail Xs_protocol.Eagain
+      end
+      else Lwt.return_unit
+    in
+    Lwt.catch
+      (fun () -> Xen_os.Xs.make () >>= fun xs -> Xen_os.Xs.wait xs look)
+      (function
+        | Lwt.Canceled -> Lwt.fail Lwt.Canceled
+        | ex ->
+            failed (Fmt.str "Cannot tell which clients there are (%s)" (Printexc.to_string ex));
+            Lwt.return_unit)
+    >>= fun () ->
+    List.iter
+      (fun error ->
+        if not (List.mem error !logged) then Log.err (fun f -> f "%s: again each second until it is known" error))
+      !errors;
+    logged := !errors;
+    Mirage_sleep.ns (Duration.of_sec 1) >>= watch
+  in
+  Log.info (fun f -> f "Watching %s" backend_vifs);
+  watch ()
 
 (* The driver domain's part of a vif's removal, once its state is Closed and
    either dom0 asked for that or the client's own directory is gone. libxl
