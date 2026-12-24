@@ -16,9 +16,6 @@ let () =
           (match level with Logs.Error | Logs.Warning -> incr logged | _ -> ());
           msgf (fun ?header:_ ?tags:_ fmt -> Format.ikfprintf (fun _ -> over (); k ()) Format.str_formatter fmt)) }
 
-(* the ports drawn from now on are those drawn after the last call *)
-let same_draws () = Mirage_crypto_rng.(set_default_generator (create ~seed:"the same again" (module Fortuna)))
-
 let same a b = Ipaddr.V4.compare a b = 0
 let show p = Printf.sprintf "%s to %s, protocol %d" (Ipaddr.V4.to_string p.Wire.src) (Ipaddr.V4.to_string p.dst) p.proto
 let world () = let w = make () in (w, client w a_ip, client w b_ip)
