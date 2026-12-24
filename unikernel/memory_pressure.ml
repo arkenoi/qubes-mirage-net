@@ -30,6 +30,7 @@ let fraction_free () =
 
 let init () = Forced_gc.run Gc.full_major
 let policy = Memory_policy.create ()
+let changes = ref 0 (* of its state *)
 
 let reclaim gc =
   Forced_gc.run gc;
@@ -48,11 +49,15 @@ let status () =
         f "full collection %d%s: %.0f%% free before, %.0f%% after, %Ld ms in all" policy.forced
           (if policy.compactions <> c then " with a compaction" else "")
           (100. *. policy.before) (100. *. policy.after) (Int64.div policy.forced_ns 1_000_000L));
-  if s <> was then
-    Log.warn (fun f ->
-        f "memory %s (%.0f%% free)"
-          (match s with `Ok -> "ok again" | `Memory_critical -> "CRITICAL: dropping packets")
-          (100. *. fraction_free ()));
+  if s <> was then begin
+    incr changes;
+    if Memory_policy.to_say !changes then
+      Log.warn (fun f ->
+          f "memory %s (%.0f%% free)%s"
+            (match s with `Ok -> "ok again" | `Memory_critical -> "CRITICAL: dropping packets")
+            (100. *. fraction_free ())
+            (if !changes > 16 then Fmt.str ", time %d" ((!changes + 1) / 2) else ""))
+  end;
   s
 
 let ok () = status () = `Ok

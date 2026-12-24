@@ -74,6 +74,15 @@ let create ?(ok_above = 0.25) ?(critical_below = 0.20) ?(interval_ns = 5_000_000
     compact_interval_ns; wait_ns = interval_ns; state = `Ok; last = None; compacted = None;
     forced = 0; compactions = 0; forced_ns = 0L; before = 0.; after = 0. }
 
+(* Whether the [n]th change of the state since boot (the first is 1, and to
+   critical) gets a line in the log: the first eight times that memory ran
+   short, then one time in 128. Near the threshold the state can change twenty
+   times a second for as long as the load lasts. Each "critical" that is said
+   has its "ok again". *)
+let to_say n =
+  let time = (n - 1) / 2 in
+  time < 8 || time mod 128 = 0
+
 (* [free ()] is the free fraction now; [collect ()] collects and returns
    it after, [compact ()] compacts and does the same; [now ()] is a
    monotonic clock in ns. *)

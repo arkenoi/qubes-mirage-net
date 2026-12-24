@@ -140,6 +140,11 @@ let () =
     "stuck at 16% for 10 s, all of it in use: critical all the time, 10 collections and 1 compaction a second";
   at_s 10.05; free := 0.30;
   ok (step t = `Ok) "and ok as soon as more than 25% is free";
+  (* a load that keeps it at the threshold: 10,000 changes in ten minutes *)
+  let said = List.filter Memory_policy.to_say (List.init 10_000 succ) in
+  ok (List.length said = 94) (Printf.sprintf "of 10,000 changes of the state %d are logged" (List.length said));
+  ok (List.for_all (fun n -> Memory_policy.to_say (if n land 1 = 1 then n + 1 else n - 1)) said)
+    "each \"critical\" with its \"ok again\"";
   real_collector ();
   Printf.printf "SUMMARY %d passed, %d failed\n" !passes !fails;
   exit (if !fails > 0 then 1 else 0)
