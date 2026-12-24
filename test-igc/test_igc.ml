@@ -269,16 +269,22 @@ let switched_off () =
     (List.length !errors);
   stop d
 
-let ends_meanwhile () =
+(* [ms] after the reset: for the first three the card must be let be *)
+let ends_meanwhile ms =
   let d = start () in
   Card.stuck := true;
   ignore (write d.nic 1);
+  let pass_1ms () = Mirage_sleep.pass (Card.ms 1); while Lwt.paused_count () > 0 do Lwt.wakeup_paused () done in
   let tries = ref 0 in
-  while resets () = 0 && !tries < 1000 do incr tries; step () done;
-  Lwt.async (fun () -> Mirage_sleep.ns (Card.ms 5) >>= fun () -> N.disconnect d.nic);
+  while resets () = 0 && !tries < 10_000 do incr tries; pass_1ms () done;
+  for _ = 1 to ms do pass_1ms () done;
+  ignore (Format.asprintf "%a" N.pp_state d.nic);
+  Lwt.async (fun () -> N.disconnect d.nic);
+  let at_once = not (Card.bus_master ()) in
   run 10.;
-  check "the unikernel ends during a restart" (resets () = 1 && not (Card.bus_master () || Card.receiving ())) "bus mastering %s"
-    (if Card.bus_master () then "on" else "off")
+  check (Printf.sprintf "the unikernel ends %d ms after the reset" ms)
+    (resets () = 1 && at_once && (not (Card.bus_master () || Card.receiving ())) && !Card.faults = [])
+    "bus mastering %s %s" (if Card.bus_master () then "on" else "off") (faults ())
 
 let () =
   decision ();
@@ -290,6 +296,6 @@ let () =
   no_help ();
   bad_phy ();
   switched_off ();
-  ends_meanwhile ();
+  List.iter ends_meanwhile [ 0; 1; 2; 5 ];
   Printf.printf "%d passed, %d failed\n" !passed !failed;
   exit (if !failed = 0 then 0 else 1)

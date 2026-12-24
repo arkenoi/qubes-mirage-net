@@ -888,6 +888,7 @@ let rx_poll t budget fn =
 
 let pp_state ppf t =
   let hw = t.hw in
+  let rd hw r = if t.resetting then 0 else rd hw r in
   Fmt.pf ppf
     "RDH=%d RDT=%d rx_next=%d TDH=%d TDT=%d tx_clean=%d tx_tail=%d rx_errors=%d rx_multi=%d \
      rx_inflight=%d rx_busy_drops=%d tx_waiters=%d tx_holds=%d tx_hold_timeouts=%d %a link_checks=%d link_flaps=%d csum_good=%d csum_ip=%d \
@@ -1121,14 +1122,19 @@ let listen_csum ?(rx_batch = fun poll -> poll ()) t fn =
 let listen t ~header_size:_ fn = listen_csum t (fun frame _ -> fn frame)
 
 (* [quiesce], so that nothing is DMA'd into memory Xen is about to take
-   back, and release the device to firmware (igc_release_hw_control). *)
+   back, and release the device to firmware (igc_release_hw_control). While
+   the card is reset for a [restart] there is nothing to do: it has been
+   quiet since before, its registers must not be touched, and the reset
+   itself releases it. *)
 let disconnect t =
   if t.active then begin
     t.active <- false;
     wake t;
     let hw = t.hw in
-    quiesce hw;
-    wr hw Regs.ctrl_ext (rd hw Regs.ctrl_ext land lnot Regs.ctrl_ext_drv_load)
+    if not t.resetting then begin
+      quiesce hw;
+      wr hw Regs.ctrl_ext (rd hw Regs.ctrl_ext land lnot Regs.ctrl_ext_drv_load)
+    end
   end;
   Lwt.return_unit
 
