@@ -24,7 +24,7 @@ run() { bash "$SCRIPT" lib "$@" > "$T/out" 2>&1; r=$?; }
 fresh() { rm -rf lib; cp -r "$1" lib; }
 
 fresh v0; run one.patch two.patch three.patch
-ok '[ $r = 0 ] && as v3' "a tree as pulled: every patch applied"
+ok '[ $r = 0 ] && as v3 && ! grep -q warning out' "a tree as pulled: every patch applied"
 run one.patch two.patch three.patch
 ok '[ $r = 0 ] && as v3' "again: nothing to do"
 sed -i 's/line 7 fixed/line 7/' lib/lib/a.ml; cp -r lib before; run one.patch two.patch three.patch
@@ -43,7 +43,13 @@ ok '[ $r != 0 ] && grep -q "another set of patches" out && as v2' "a patch taken
 run one.patch two.patch three.patch
 ok '[ $r = 0 ] && as v3 && [ "$(grep -c "three.patch" out)" = 1 ] && ! grep -q "one.patch" out' "a patch added at the end: only that one applied"
 fresh v3; run one.patch two.patch three.patch
-ok '[ $r = 0 ] && as v3 && [ -s lib/.core-net-u-patches ]' "a tree patched before there were stamps: known, and stamped"
+ok '[ $r = 0 ] && as v3 && [ -s lib/.core-net-u-patches ] && grep -q "warning: lib has no .core-net-u-patches" out' \
+    "a tree patched before there were stamps: known, and stamped, with a warning"
+run one.patch two.patch three.patch
+ok '[ $r = 0 ] && ! grep -q warning out' "again, now with its stamp: no warning"
+fresh v2; sed -i 's/^line 20$/line 20 changed/' lib/lib/a.ml; run one.patch two.patch
+ok '[ $r = 0 ] && grep -q "warning: lib has no .core-net-u-patches" out' \
+    "one that carries an older version of a patch, which changed more, no stamp: the warning"
 fresh v1; run one.patch two.patch three.patch
 ok '[ $r = 0 ] && as v3' "one that carries the first patch of three only: the others applied"
 fresh v2; run one-better.patch two.patch

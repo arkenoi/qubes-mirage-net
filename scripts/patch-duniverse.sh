@@ -8,9 +8,10 @@
 # patch changed, removed or put in between, stops the build with a message.
 # Patches added at the end of the list are applied to a tree that carries
 # the ones before them. A tree without a stamp (just pulled, or patched
-# before there were stamps) is known by the patches that reverse. They are
-# tried on copies first, with no fuzz, so one that does not fit exactly
-# (after a pull fetched another version) leaves the tree as it was.
+# before there were stamps) is known by the patches that reverse, and if any
+# does, a warning says that nothing else in it was checked. They are tried on
+# copies first, with no fuzz, so one that does not fit exactly (after a pull
+# fetched another version) leaves the tree as it was.
 # Called by unikernel/Makefile.user and test-virtio/Makefile.user before
 # every build; it can be run by hand the same way.
 set -eu
@@ -97,6 +98,9 @@ apply_patches() {
     else
         # no stamp: a pristine tree, or one patched before there were stamps
         while [ "$applied" -gt 0 ] && ! are_applied "$applied" "$@"; do applied=$((applied - 1)); done
+        # a patch reverses also where an older version of it changed more
+        [ "$applied" = 0 ] ||
+            echo "$label: warning: $dir has no $(basename "$stamp"), and is taken as patched because the patches reverse: another patch in it, or more of an older version of one, would not show. If in doubt: $again" >&2
     fi
     if [ "$applied" -lt $# ]; then
         new_trial
