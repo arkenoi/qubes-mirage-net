@@ -87,49 +87,51 @@ let pp_error ppf = function
   | `Bad_transport_checksum -> Fmt.string ppf "bad TCP/UDP/ICMP checksum"
   | `Parse s -> Fmt.pf ppf "unparseable: %s" s
 
-(* As Nat_packet.of_ipv4_packet, plus the checks. Fragments are reassembled
-   first (their individual checksums cover nothing at layer 4). *)
 (* Packets from the uplink whose TCP or UDP checksum the NIC checked and
    found right ([nic_l4_ok]), not reassembled: the software check is
    skipped, the one that reads the whole payload. The IPv4 header is still
    checked here; a NIC error or no verdict leaves it all to the software. *)
 let nic_checked = ref 0
 
-let of_ipv4_packet ?(sender_offload = false) ?(nic_l4_ok = false) cache ~now packet :
-    Fragments.Cache.t * (Nat_packet.t option, error) result =
-  if not (ipv4_header_ok packet) then (cache, Error `Bad_ip_checksum)
+(* [transport] is all that [ip] carries *)
+let of_transport ~sender_offload ~nic_l4_ok (ip : Ipv4_packet.t) transport : (Nat_packet.t option, error) result =
+  if
+    not
+      ((nic_l4_ok && (ip.proto = 6 || ip.proto = 17) && (incr nic_checked; true))
+      || transport_ok ~sender_offload ip transport)
+  then Error `Bad_transport_checksum
+  else
+    match Ipv4_packet.Unmarshal.int_to_protocol ip.proto with
+    | Some `TCP -> (
+        match Tcp.Tcp_packet.Unmarshal.of_cstruct transport with
+        | Error e -> Error (`Parse ("TCP: " ^ e))
+        | Ok (tcp, payload) -> Ok (Some (`IPv4 (ip, `TCP (tcp, payload)))))
+    | Some `UDP -> (
+        match Udp_packet.Unmarshal.of_cstruct transport with
+        | Error e -> Error (`Parse ("UDP: " ^ e))
+        | Ok (udp, payload) -> Ok (Some (`IPv4 (ip, `UDP (udp, payload)))))
+    | Some `ICMP -> (
+        match Icmpv4_packet.Unmarshal.of_cstruct transport with
+        | Error e -> Error (`Parse ("ICMP: " ^ e))
+        | Ok (header, payload) -> Ok (Some (`IPv4 (ip, `ICMP (header, payload)))))
+    | None -> Error (`Parse (Fmt.str "IP protocol %d not forwarded" ip.proto))
+
+(* As Nat_packet.of_ipv4_packet, plus the checks. Fragments are reassembled
+   first (their individual checksums cover nothing at layer 4), in
+   [fragments], the sender's Fragment_cache: Ok None is a fragment that
+   completes nothing. A packet that is whole does not go there. *)
+let of_ipv4_packet ?(sender_offload = false) ?(nic_l4_ok = false) fragments ~now packet :
+    (Nat_packet.t option, error) result =
+  if not (ipv4_header_ok packet) then Error `Bad_ip_checksum
   else
     match Ipv4_packet.Unmarshal.of_cstruct packet with
-    | Error e -> (cache, Error (`Parse e))
-    | Ok (ip_packet, payload) -> (
-        let cache', r = Fragments.process cache now ip_packet payload in
-        ( cache',
-          match r with
-          | None -> Ok None
-          | Some (ip, transport) -> (
-              (* reassembly accepts offsets up to 8191 * 8 + payload *)
-              if Ipv4_wire.sizeof_ipv4 + Cstruct.length ip.Ipv4_packet.options + Cstruct.length transport > 0xffff
-              then Error (`Parse "reassembled datagram longer than 65535 bytes")
-              else if
-                not
-                  ((nic_l4_ok
-                   && Cstruct.BE.get_uint16 packet 6 land 0x3fff = 0 (* not a fragment *)
-                   && (ip.proto = 6 || ip.proto = 17)
-                   && (incr nic_checked; true))
-                  || transport_ok ~sender_offload ip transport)
-              then Error `Bad_transport_checksum
-              else
-                match Ipv4_packet.Unmarshal.int_to_protocol ip.proto with
-                | Some `TCP -> (
-                    match Tcp.Tcp_packet.Unmarshal.of_cstruct transport with
-                    | Error e -> Error (`Parse ("TCP: " ^ e))
-                    | Ok (tcp, payload) -> Ok (Some (`IPv4 (ip, `TCP (tcp, payload)))))
-                | Some `UDP -> (
-                    match Udp_packet.Unmarshal.of_cstruct transport with
-                    | Error e -> Error (`Parse ("UDP: " ^ e))
-                    | Ok (udp, payload) -> Ok (Some (`IPv4 (ip, `UDP (udp, payload)))))
-                | Some `ICMP -> (
-                    match Icmpv4_packet.Unmarshal.of_cstruct transport with
-                    | Error e -> Error (`Parse ("ICMP: " ^ e))
-                    | Ok (header, payload) -> Ok (Some (`IPv4 (ip, `ICMP (header, payload)))))
-                | None -> Error (`Parse (Fmt.str "IP protocol %d not forwarded" ip.proto))) ))
+    | Error e -> Error (`Parse e)
+    | Ok (ip, payload) when ip.off land 0x3fff = 0 -> of_transport ~sender_offload ~nic_l4_ok ip payload
+    | Ok (ip, payload) -> (
+        match Fragment_cache.add fragments ~now ip payload with
+        | None -> Ok None
+        | Some (ip, transport) ->
+            (* the first fragment may have had more IP options than the last *)
+            if Ipv4_wire.sizeof_ipv4 + Cstruct.length ip.options + Cstruct.length transport > 0xffff then
+              Error (`Parse "reassembled datagram longer than 65535 bytes")
+            else of_transport ~sender_offload ~nic_l4_ok:false ip transport)
