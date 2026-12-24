@@ -58,7 +58,7 @@ val qrexec : ?timeout:unit Lwt.t -> t -> vm:string -> service:string -> client -
     length less than 64. Otherwise [Invalid_argument] is raised.
     qubes-mirage-net: if [timeout] resolves before dom0 has answered, the
     call fails ([client] gets [`Error]). In qrexec V3, [service] (with its
-    "+argument") is not limited here; [vm] must be under 64 bytes. The
+    "+argument") may have 64999 bytes, [vm] 63, and [service] no NUL. The
     connection is over, and dom0 is told so, once [client] has returned:
     use the flow, and close it, before that. *)
 

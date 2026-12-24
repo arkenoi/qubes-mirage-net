@@ -15,9 +15,12 @@
    waits for any more is closed; a message's length is checked before it
    is read (2.0.0 and 2.1.0 read whatever length the peer's header gives);
    a hello must be 4 bytes and, on a call's connection, come within 15 s,
-   and one that fails closes that vchan; exec takes calls from dom0 only.
-   Otherwise the agent side (connect, listen, Flow, exec) is 2.0.0's. Each
-   change is marked "qubes-mirage-net". *)
+   and one that fails closes that vchan; exec takes calls from dom0 only; a
+   message of an unknown kind in such a call ends what the call reads, and
+   no longer closes the vchan on which the call's end sends its exit code; a
+   service name longer than dom0's daemon takes is refused. Otherwise the
+   agent side (connect, listen, Flow, exec) is 2.0.0's. Each change is
+   marked "qubes-mirage-net". *)
 
 open Lwt.Infix
 open Qubes (* qubes-mirage-net: outside the library *)
@@ -133,8 +136,9 @@ module Flow = struct
     | `Data_stdin, empty when String.length empty = 0 -> Lwt.return `Eof
     | `Data_stdin, data -> Lwt.return (`Ok data)
     | ty, _ ->
+      (* qubes-mirage-net: no disconnect here (2.0.0's): the end of the call
+         (with_flow) sends its exit code on the flow, then closes it *)
       Log.err (fun f -> f "Unknown message type %ld received" (int_of_type ty));
-      QV.disconnect flow.dstream >>= fun () ->
       Lwt.return `Eof
 
   let read flow =
@@ -488,6 +492,10 @@ let service_params ~version ~service ~vm ~request_id =
        as 2.1.0 does; the check for a NUL in it is new here *)
     if String.contains service '\000'
     then raise (Invalid_argument "Qubes.RExec.qrexec: NUL in service");
+    (* qubes-mirage-net: MAX_SERVICE_NAME_LEN, 65000 with the NUL. At a
+       longer one dom0's qrexec-daemon for this qube ends itself. *)
+    if String.length service >= 65000
+    then raise (Invalid_argument "Qubes.RExec.qrexec: service too long");
     let buf = String.concat "" [
         (zero_pad vm target_domain_len);
         (zero_pad request_id request_id_len);

@@ -1,0 +1,53 @@
+vchan 6.0.2: an end that has been closed is not touched again.
+
+For qubes-mirage-net (EXPERIMENTAL), applied by unikernel/Makefile.user.
+Once the client of a vchan has closed its end, the vchan's pages are no
+longer mapped, but a read or a write after that still used them, which ends
+the unikernel. The qrexec agent (unikernel/qrexec_agent.ml) is the client
+of every call dom0 makes. A read at a closed end gives the end of the
+stream now, a write says that the vchan is closed. One who waits at the
+moment of the close is not woken by it. qubes-mirage-tor has the same
+change.
+
+Test: scripts/test-qrexec.sh.
+
+diff -ruN a/lib/endpoint.ml b/lib/endpoint.ml
+--- a/lib/endpoint.ml
++++ b/lib/endpoint.ml
+@@ -226,7 +226,12 @@
+       wr_ring_size vch - Int32.(wr_prod vch - wr_cons vch |> to_int)
+     )
+ 
++(* PATCH (qubes-mirage-net): once we have closed our end, a client's pages
++   are unmapped, and to look at them ends the unikernel: whoever reads or
++   writes after that is told that the vchan is closed. One who waits at that
++   moment is not woken by it. *)
+ let state vch =
++  if vch.closed then Exited else
+   let client_state =
+     match state_of_live (get_vchan_interface_cli_live vch.shared_page)
+     with Ok st -> st | _ -> raise (Invalid_argument "cli_live")
+@@ -277,6 +282,7 @@
+ (* Read a chunk in a blocking fashion. Note this returns a
+    reference to the data in the ring. *)
+ let rec _read_one vch event =
++  if vch.closed then Lwt.return `Eof else
+   (* wait until at least 1 byte is available or the connection has closed *)
+   let avail = fast_get_data_ready vch 1 in
+   let state = state vch in
+@@ -299,6 +305,7 @@
+       Lwt.return (`Ok buf)
+ 
+ let read vch =
++  if vch.closed then Lwt.return (Ok `Eof) else begin
+   (* signal the remote that we've consumed the last block of data it sent us *)
+   set_rd_cons vch Int32.(of_int vch.ack_up_to);
+   send_notify vch Read;
+@@ -310,6 +317,7 @@
+     Lwt.return @@ Ok (`Data buf)
+   | `Eof -> Lwt.return @@ Ok `Eof
+   | `Error m -> Lwt.return (Error m)
++  end
+ 
+ let server ~domid ~port ?(read_size=1024) ?(write_size=1024) () =
+   (* The vchan convention is that the 'server' allocates and

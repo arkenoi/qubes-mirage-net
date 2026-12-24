@@ -225,9 +225,11 @@ the page), `patches/shared-memory-ring-3.2.1-indices.patch`
 `patches/shared-memory-ring-3.2.1-take-requests.patch` (requests taken
 without re-arming req_event),
 `patches/shared-memory-ring-3.2.1-attach.patch` (a ring that a back end has
-served before is taken over where that one stopped) and
+served before is taken over where that one stopped),
 `patches/xenstore-2.4.0-watch-events.patch` (a delivered watch event is
-forgotten; a client can cause as many as it likes);
+forgotten; a client can cause as many as it likes) and
+`patches/vchan-6.0.2-closed-end.patch` (an end of a vchan that has been
+closed is not touched again);
 `test-virtio/Makefile.user` applies
 `patches/mirage-solo5-0.10.0-sleepers.patch`, the main-loop fix, to the
 test image. Each patch's header says why. The lists are in
@@ -1175,8 +1177,9 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   4.3), while the copy speaks V3 (Qubes 4.2; 4.3 still accepts it). Neither
   tells dom0 when a call is over (`MSG_CONNECTION_TERMINATED`), so each
   call to dom0 would keep one of dom0's vchan ports for that qube for
-  good; the copy does. **Never run on Qubes**: tested against a fake clock, and with
-  the console standing in for qrexec.
+  good; the copy does. **Never run on Qubes**: the notifications are tested
+  against a fake clock, and with the console standing in for qrexec, the
+  copy over vchans in memory (`test-qrexec.sh`).
 - qrexec: `qubes.WaitForSession`, `qubes.SetDateTime` (ignored),
   `liteqube.WifiMonitor` and `liteqube.WifiRequestAP` (above), and
   `liteqube.NetStatus` (one line: link, address, counters including
@@ -1391,6 +1394,18 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   which netback watches, and 20000 late events of a watch that has ended,
   leave nothing behind (unpatched, 232 bytes each); requests are answered
   after them, and the wait ends when the state says so.
+- **qrexec** (`test-qrexec.sh`): `unikernel/qrexec_agent.ml`, with the
+  vendored mirage-qubes' messages and vchan as patched, built natively over
+  vchans in memory (`test-qrexec/`), the test playing dom0's daemon and the
+  other end of each call: a call from dom0, with the longest messages there
+  are; a message that does not belong into a call, or of a length that no
+  message has, ends that call, with its exit code, and no other; a call
+  from another qube is refused with nothing of it mapped; a call to dom0
+  that is answered, refused, not answered, answered too late, or answered
+  without a hello; the longest service name; the end of the vchan to dom0.
+  The pages a client has unmapped are out of reach there: with vchan 6.0.2
+  as it is, or a message of an unknown kind and the agent as it was, the
+  test ends at one, as the unikernel did. 29 checks.
 - **clients** (`test-clients.sh`): `unikernel/dao.ml` and
   `unikernel/client_vif.ml`, with the vendored netback, built natively
   against the same xenstored in memory, the test playing dom0: a client, or
@@ -2094,18 +2109,17 @@ Left open (documented, judged not worth an untestable change):
   until it recovers. The QEMU suites have no `dsthost=` rule, nor a
   resolver of their own; `test-netcore.sh dns` has both.
 
-- From the review of the notifications, in the qrexec copy (no test here
-  runs it: it needs Xen): a call's vchan waits for its peer to connect with
-  no time limit (`Vchan_xen.server` returns nothing to cancel before then,
-  so a limit needs a copy of its set-up); the call itself fails at 15 s,
-  but the shared page, the grant and the event channel stay. A peer that
-  maps the page and never unmaps it keeps them too, with a thread retrying
-  the unshare every 10 s, and `MSG_CONNECTION_TERMINATED` is sent only
-  after that unshare (for a call to another qube it frees nothing in dom0
-  anyway). A hostile core-tor gets one call per "connected" announcement
-  (it can no longer ask for one), so this is bounded by how often the link
-  comes back; a cap on the calls not yet released would bound it in any
-  case.
+- From the review of the notifications, in the qrexec copy: a call's vchan
+  waits for its peer to connect with no time limit (`Vchan_xen.server`
+  returns nothing to cancel before then, so a limit needs a copy of its
+  set-up); the call itself fails at 15 s, but the shared page, the grant and
+  the event channel stay. A peer that maps the page and never unmaps it
+  keeps them too, with a thread retrying the unshare every 10 s, and
+  `MSG_CONNECTION_TERMINATED` is sent only after that unshare (for a call to
+  another qube it frees nothing in dom0 anyway). A hostile core-tor gets one
+  call per "connected" announcement (it can no longer ask for one), so this
+  is bounded by how often the link comes back; a cap on the calls not yet
+  released would bound it in any case.
 
 Also known: mirage-nat promotes the request and response keys of a flow
 separately in its LRU, so eviction can leave a flow with only its request
@@ -2326,6 +2340,8 @@ changes that break them.
   charrua 3.2.1 does (PR #157), and adds the client identifier.
 - `patches/xenstore-2.4.0-watch-events.patch`: a change to
   ocaml-xenstore 2.4.0, LGPL-2.1 with a linking exception.
+- `patches/vchan-6.0.2-closed-end.patch`: a change to ocaml-vchan 6.0.2,
+  ISC, under the notice of the file it changes.
 - Everything else is new and has no licence chosen yet.
 - Linux's igc driver and QEMU's igb model (GPL) were read as references
   only. No code was copied from them.
