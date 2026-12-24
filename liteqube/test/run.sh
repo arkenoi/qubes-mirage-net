@@ -1347,6 +1347,14 @@ ok '[ $r != 0 ] && unremoved && grep -q "core-net-u runs, or starts with dom0" "
 echo False > "$SIM/prefs/core-net-u/autostart"
 touch "$SIM/qubesd_down"; uninstall --yes; r=$?; rm -f "$SIM/qubesd_down"
 ok '[ $r != 0 ] && unremoved && grep -q "could not list the qubes; nothing was removed" "$SIM/out"' "uninstall while qubesd does not answer: refused"
+# qubesd goes away while the question stands
+mkfifo "$W/late"
+{ exec 3> "$W/late"; for i in {1..50}; do ! grep -q "^to remove" "$SIM/out" || break; /usr/bin/sleep 0.1; done; touch "$SIM/qubesd_down"; echo y >&3; } &
+bash "$S" uninstall < "$W/late" > "$SIM/out" 2>&1; r=$?; wait $!; rm -f "$SIM/qubesd_down"
+ok '[ $r != 0 ] && unremoved && grep -q "^to remove" "$SIM/out" && tail -n 1 "$SIM/out" | grep -q "could not list the qubes; nothing was removed"' \
+   "uninstall, qubesd gone while the question stood: nothing removed"
+touch "$SIM/fail_get_core-net-u_autostart"; uninstall --yes; r=$?; rm -f "$SIM/fail_get_core-net-u_autostart"
+ok '[ $r != 0 ] && unremoved && grep -q "could not read whether core-net-u autostarts" "$SIM/out"' "uninstall, core-net-u's autostart cannot be read: refused"
 ANSWER=n uninstall; r=$?
 ok '[ $r != 0 ] && unremoved && grep -q "^to remove: qube core-net-u .*$SIM/lqstate" "$SIM/out"' "uninstall: lists what goes, and asks"
 bash "$S" uninstall < /dev/null > "$SIM/out" 2>&1; r=$?
