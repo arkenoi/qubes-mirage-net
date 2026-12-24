@@ -9,7 +9,7 @@
    firewall, except that the routing core is shared with the QEMU tests. *)
 
 open Lwt.Infix
-module Netback = Netif.Make (Xenstore.Make (Xen_os.Xs))
+module Netback = Client_vif.Netback
 module ClientEth = Ethernet.Make (Netback)
 module Router = Netcore.Router
 
@@ -132,7 +132,8 @@ class client_iface eth backend ~domid ~(gateway_ip : Ipaddr.V4.t) ~client_ip cli
     method log_header = log_header
   end
 
-(* Listen on a new client's interface, and follow its firewall rules. *)
+(* Listen on a new client's interface, and follow its firewall rules, until
+   the connection ends. *)
 let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qubesDB =
   let { Dao.ClientVif.domid; device_id } = vif in
   Log.info (fun f -> f "Client %d:%d (IP: %a) ready" domid device_id Ipaddr.V4.pp client_ip);
@@ -210,20 +211,11 @@ let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qube
      log is limited, see Netcore.Log_limit), and ring indices out of range
      are ignored (patches/shared-memory-ring-3.2.1-indices.patch), so
      whatever it does stops its own traffic, not everyone's. *)
-  Lwt.async (fun () ->
-      Lwt.catch
-        (fun () -> Lwt.pick [ qubesdb_updater; listener ])
-        (fun e ->
-          Log.err (fun f -> f "%s: client link failed (%s): disconnected" link#log_header (Printexc.to_string e));
-          Cleanup.cleanup cleanup_tasks;
-          Lwt.return_unit));
-  Lwt.return_unit
+  Lwt.pick [ qubesdb_updater; listener ]
 
-(* A new client vif was found in XenStore: connect to it. *)
-let add_client ~router ~resolver vif client_ip qubesDB ~cleanup_tasks =
-  Log.info (fun f -> f "add client vif %a with IP %a" Dao.ClientVif.pp vif Ipaddr.V4.pp client_ip);
-  let { Dao.ClientVif.domid; device_id } = vif in
-  Netback.make_backend ~accept_gso:(client_gso ()) ~domid ~device_id () >>= fun backend ->
+(* A client vif's frontend has connected (Client_vif) *)
+let add_client ~router ~resolver vif client_ip qubesDB backend ~cleanup_tasks =
+  let domid = vif.Dao.ClientVif.domid in
   ClientEth.connect backend >>= fun eth ->
   let client_mac = Netback.frontend_mac backend in
   let gateway_ip = Router.client_gw router in
@@ -243,39 +235,33 @@ let add_client ~router ~resolver vif client_ip qubesDB ~cleanup_tasks =
           | ex ->
               Log.warn (fun f -> f "Error with client %a: %s" Dao.ClientVif.pp vif (Printexc.to_string ex));
               Lwt.return_unit));
-  Lwt.catch
-    (fun () -> conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qubesDB)
-    (fun exn ->
-      Log.warn (fun f -> f "Error with client %a: %s" Dao.ClientVif.pp vif (Printexc.to_string exn));
-      Lwt.return_unit)
+  conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qubesDB
 
 (* Watch XenStore for clients coming and going. *)
 let wait_clients ~router ~resolver qubesDB =
-  let clients : Cleanup.t Dao.VifMap.t ref = ref Dao.VifMap.empty in
+  let clients : Client_vif.t Dao.VifMap.t ref = ref Dao.VifMap.empty in
   Dao.watch_clients @@ fun new_set ->
   Dao.VifMap.iter
-    (fun key cleanup ->
+    (fun key client ->
       if not (Dao.VifMap.mem key new_set) then begin
         clients := Dao.VifMap.remove key !clients;
         Log.info (fun f -> f "client %a has gone" Dao.ClientVif.pp key);
-        Cleanup.cleanup cleanup
+        Client_vif.stop client
       end)
     !clients;
   Dao.VifMap.iter
     (fun key ipaddr ->
       if not (Dao.VifMap.mem key !clients) then begin
-        let cleanup_tasks = Cleanup.create () in
-        Lwt.async (fun () ->
-            Lwt.catch
-              (fun () -> add_client ~router ~resolver key ipaddr qubesDB ~cleanup_tasks)
-              (function
-                | Xs_protocol.Error _ ->
-                    Log.warn (fun f -> f "Client %a has not terminated its vif initialisation" Dao.ClientVif.pp key);
-                    Lwt.return_unit
-                | e ->
-                    Log.warn (fun f -> f "Client %a: %s" Dao.ClientVif.pp key (Printexc.to_string e));
-                    Lwt.return_unit));
-        clients := Dao.VifMap.add key cleanup_tasks !clients
+        Log.info (fun f -> f "add client vif %a with IP %a" Dao.ClientVif.pp key Ipaddr.V4.pp ipaddr);
+        let client, served =
+          Client_vif.serve key ~accept_gso:(client_gso ()) (add_client ~router ~resolver key ipaddr qubesDB)
+        in
+        clients := Dao.VifMap.add key client !clients;
+        (* dom0 can make the vif again before we have seen that it was gone *)
+        Lwt.on_termination served (fun () ->
+            match Dao.VifMap.find key !clients with
+            | Some current when current == client -> clients := Dao.VifMap.remove key !clients
+            | _ -> ())
       end)
     new_set;
   Lwt.return_unit

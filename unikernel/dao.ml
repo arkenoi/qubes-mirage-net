@@ -117,6 +117,32 @@ let rec watch_clients fn =
                 (Printexc.to_string ex));
           Mirage_sleep.ns (Duration.of_sec 1) >>= fun () -> watch_clients fn)
 
+(* The driver domain's part of a vif's removal, once its state is Closed and
+   either dom0 asked for that or the client's own directory is gone. libxl
+   waits for Closed and then, up to 10 s, for the directory to disappear, and
+   does nothing about it itself until those have passed; but it also fails if
+   the directory is gone before it has read the state, so that stays there
+   for a second. One that is no longer Closed is another vif's, which dom0
+   has made since. The transaction's body does not fail: xenstored would
+   keep the transaction open. *)
+let finish_removal { ClientVif.domid; device_id } =
+  let path = Fmt.str "backend/vif/%d/%d" domid device_id in
+  let failed ex =
+    Log.warn (fun f -> f "Cannot remove %s: %s" path (Printexc.to_string ex));
+    Lwt.return_unit
+  in
+  Mirage_sleep.ns (Duration.of_sec 1) >>= fun () ->
+  Xen_os.Xs.make () >>= fun xs ->
+  Lwt.catch
+    (fun () ->
+      Xen_os.Xs.transaction xs (fun handle ->
+          Lwt.catch
+            (fun () ->
+              Xen_os.Xs.read handle (path ^ "/state") >>= fun state ->
+              if Xen_os.Device_state.(of_string state = Closed) then Xen_os.Xs.rm handle path else Lwt.return_unit)
+            (function Xs_protocol.Enoent _ -> Lwt.return_unit | ex -> failed ex)))
+    failed
+
 type netvm_config = {
   client_gw : Ipaddr.V4.t; (* our address on every client link *)
   virtual_dns : Ipaddr.V4.t list; (* resolvers clients were told to use *)

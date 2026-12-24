@@ -211,7 +211,9 @@ frames), `patches/mirage-net-xen-2.1.9-copy-batch.patch` (a frame's grant
 copies in one hypercall), `patches/mirage-net-xen-2.1.9-mtu-range.patch`
 (a client's MTU only in 576..65535),
 `patches/mirage-net-xen-2.1.9-write-now.patch` (a frame that can go out at
-once does, without Lwt),
+once does, without Lwt), `patches/mirage-net-xen-2.1.9-again.patch` (a
+vif whose client closes and comes back is connected again, and no wait
+outlives the vif),
 `patches/mirage-xen-9.0.1-sleepers.patch` (new sleeps armed on every
 main-loop iteration), `patches/mirage-xen-9.0.1-copy-batch.patch`
 (`Xen.Import.copy_batch`: up to 32 grant copies in one GNTTABOP_copy
@@ -570,14 +572,11 @@ add liteqube's own (core-tor to core-net) if that is missing.
    not map for devices". Any driver failure leaves the qube up in a
    degraded mode, so `status` (`FAILED: ...`) says why.
 6. **Clients**: `add client vif ...`, `Client ... ready`. Then from a client
-   qube: ping, DNS (10.139.1.1 → the LAN's resolver), browsing. A Windows
-   HVM client is not expected to work: its PV network driver runs a close
-   cycle before it connects, which the 2.1.9 backend does not answer, so
-   the guest wedges (mirage-net-xen#121 and #129, both open, fix this in
-   the backend; neither is in this tree). A backend that answers a close
-   also leaves the vif's XenStore entry in place, and `unikernel/clients.ml`
-   (as qubes-mirage-firewall) drops a client only when that entry goes, so
-   taking either fix needs a close signal from the backend as well.
+   qube: ping, DNS (10.139.1.1 → the LAN's resolver), browsing. A client
+   whose driver is loaded again (`client vif ...: closed`) is connected
+   again. A Windows HVM client has not been tried: its PV network driver
+   runs a close cycle before it connects, which is answered now (see
+   *Clients* below), as the native test has it, not Windows itself.
 
 Kernel options (`qvm-prefs core-net-u kernelopts -- '...'`, kept
 non-empty; the `--` lets qvm-prefs take a value that starts with `--`):
@@ -826,8 +825,17 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   empties the ARP cache and the NAT table; a link loss empties the ARP
   cache. Nothing is sent to broadcast or multicast addresses, and nothing
   while the link is down.
-- **Clients**: one netback per vif. The Qubes firewall rules for each client
-  come from QubesDB (`/qubes-firewall/<ip>`) and are re-read on change.
+- **Clients**: one netback per vif, connected again when the client's
+  driver closes and comes back (Linux after a kexec, Windows at every
+  start), with new rings once everything of the last connection is given
+  back (`unikernel/client_vif.ml`). A connection that fails (rings that
+  cannot be mapped, say) is given back and the vif served again after 1 s,
+  doubled each time up to 60 s, 1 s again after a connection of a minute;
+  the client has to close its end first. dom0 owns the vif's XenStore
+  directory; it is removed here only when dom0 takes the vif away and
+  waits for that, a second after our `Closed`. The Qubes firewall rules
+  for each client come from QubesDB (`/qubes-firewall/<ip>`) and are
+  re-read on change.
   NAT uses the uplink address. DNS sent to the virtual resolvers
   (`/qubes-netvm-primary-dns`, `-secondary-dns`) is redirected to the
   uplink's resolver, and other ports on those addresses are dropped.
@@ -1308,12 +1316,20 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   which netback watches, and 20000 late events of a watch that has ended,
   leave nothing behind (unpatched, 232 bytes each); requests are answered
   after them, and the wait ends when the state says so.
-- **clients** (`test-clients.sh`): `unikernel/dao.ml` built natively
+- **clients** (`test-clients.sh`): `unikernel/dao.ml` and
+  `unikernel/client_vif.ml`, with the vendored netback, built natively
   against the same xenstored in memory, the test playing dom0: a client, or
   one of its vifs, that is removed between two of our reads takes only
   itself away; any other error of XenStore's, and a refused watch, is
   logged, leaves the clients as they are and has them looked at again a
-  second later (the unikernel ended before: 8 of 14 checks fail).
+  second later (the unikernel ended before: 8 of 14 checks fail). And one
+  vif from connection to connection, the test playing its frontend: it
+  connects, sends, and is destroyed; closes and comes back 20 times;
+  goes before it has connected, or once it has closed; is detached; and
+  fails to connect again and again. What dom0 and the client see in
+  XenStore at each step, the pauses, and no ring, event channel, watch or
+  sleep left over (the netback without the last patch, connected once: 17
+  of 28 checks fail).
 - **netback** (`test-netback.sh`): the vendored netback as patched
   (mirage-net-xen's library, with the patched ring) built natively, with
   stand-ins for mirage-xen (grant copy and mapping, event channels) and
@@ -2102,8 +2118,7 @@ way and pushes, so that a later listen owes nothing (the close patch's
 cancel used to leave that batch unanswered and unpushed; this unikernel
 cancels only at a client's teardown). The native netback suite shows each
 path, with and without the patch. A client that keeps sending malformed
-requests stays connected (Linux's netback would disable its vif; with
-2.1.9 a close ejects the device for good).
+requests stays connected (Linux's netback would disable its vif).
 
 Two more agents (Claude, read-only) reviewed the R1 fix (commit bf3ad35),
 each finding checked by a third that tried to refute it. On the netback
@@ -2208,6 +2223,7 @@ changes that break them.
 - `patches/mirage-net-xen-2.1.9-client-gso.patch`,
   `patches/mirage-net-xen-2.1.9-close.patch`,
   `patches/mirage-net-xen-2.1.9-unanswered.patch`,
+  `patches/mirage-net-xen-2.1.9-again.patch`,
   `patches/mirage-xen-9.0.1-sleepers.patch`,
   `patches/mirage-solo5-0.10.0-sleepers.patch`,
   `patches/shared-memory-ring-3.2.1-indices.patch`,

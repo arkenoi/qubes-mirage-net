@@ -10,6 +10,8 @@ let read_backend_mac _ = Lwt.return (Macaddr.of_string_exn "fe:ff:ff:ff:ff:ff")
 let mtu = ref 1500
 let read_mtu _ = Lwt.return !mtu
 
+let wait_frontend_ready _ = Lwt.return_unit
+
 let read_frontend_configuration _ =
   match !frontend with Some f -> Lwt.return f | None -> Lwt.fail_with "no frontend configuration"
 

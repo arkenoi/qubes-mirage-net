@@ -37,8 +37,17 @@ let the = { inbuf = Buffer.create 4096; inpos = 0; cond = Lwt_condition.create (
 let create () = Lwt.return the
 let destroy _ = Lwt.return_unit
 
+let held = ref false
+
 let push pkt =
   Buffer.add_bytes the.inbuf (P.to_bytes pkt);
+  if not !held then Lwt_condition.broadcast the.cond ()
+
+(* What dom0 does in one transaction: nobody sees half of it *)
+let atomically f =
+  held := true;
+  f ();
+  held := false;
   Lwt_condition.broadcast the.cond ()
 
 let event path token = push (P.Response.print (P.Response.Watchevent (path, token)) 0l 0l)
