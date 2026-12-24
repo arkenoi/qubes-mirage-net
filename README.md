@@ -339,6 +339,8 @@ How it differs from `switch`:
     since dropped out of the ring, is missed. `iommu=debug`'s map and unmap
     lines are not faults, nor is the first line of `xl dmesg` (once the
     ring has wrapped, the tail of an older line).
+  - The mirage firewalls restarted after the move: one that did not start
+    again fails.
   - A probe: a disposable, `lq-mirage-net-probe`, from the default
     disposable template (`qubes-prefs default_dispvm`;
     `LQ_MIRAGE_NET_PROBE=NAME` for another, `none` for no probe; a Whonix
@@ -439,7 +441,9 @@ qube they moved that is a running mirage firewall (`provides_network`,
 (a qubes-mirage-firewall) stayed dead after the way back until it was
 restarted. The qubes behind it are without network for that while, and
 Qubes connects them again once it is up; `LQ_MIRAGE_NET_RESTART_FW=none`
-leaves it, and a restart that fails only says how to do it by hand. One
+leaves it. One that does not start again changes nothing for the qubes
+that were moved: `rollback` says how to start it, `switch` also names it in
+its last line and exits 1, and in a trial it is a failed test. One
 that an interruption or a failure left halted is noted in
 `/var/lib/qubes/lq-mirage-net/fw-down`, and the next `rollback` (or
 `switch`) starts it. A

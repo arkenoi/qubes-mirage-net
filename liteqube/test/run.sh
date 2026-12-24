@@ -1141,6 +1141,23 @@ ok '[ $r = 0 ] && on core-net && up core-fw && [ ! -e "$SIM/lqstate/fw-down" ]' 
 echo core-fw > "$SIM/lqstate/fw-down"; rm -f "$SIM/running/core-fw" "$SIM/vms/core-fw"; : > "$SIM/log"
 bash "$S" rollback > "$SIM/out" 2>&1; r=$?
 ok '[ $r = 0 ] && ! grep -q "^qvm-start.* core-fw" "$SIM/log" && [ ! -e "$SIM/lqstate/fw-down" ]' "rollback: a firewall removed meanwhile is forgotten"
+fresh fwfailswitch 'link=down uplink=[none] mac=x' "${GOOD}"
+mfw core-fw mirage-firewall; touch "$SIM/fail_start_core-fw"
+switch; r=$?
+ok '[ $r = 1 ] && on core-net-u && up core-net-u && ! up core-fw && ! saved && autostart core-net-u True &&
+    tail -n 1 "$SIM/out" | grep -q "^but not running, the qubes behind them without network: core-fw - "' \
+   "switch: a mirage firewall that does not start again: switched, but the last line names it, and exit 1"
+fresh fwfailtry "${GOOD}"
+mfw core-fw mirage-firewall; touch "$SIM/fail_start_core-fw"
+LQ_MIRAGE_NET_TRIAL=1h trial; r=$?; w=$(pidof_watch)
+ok '[ $r = 1 ] && on core-net && up core-net && ! marker && grep -q "^FAIL firewall: core-fw did not start again" "$SIM/out"' \
+   "try: a mirage firewall that does not start again is a failed test: rolled back"
+waitfor "! alive $w" 10
+fresh fwfailwatch "${GOOD}"
+mfw core-fw mirage-firewall; LQ_MIRAGE_NET_TRIAL=1h trial; w=$(field watcher)
+touch "$SIM/fail_start_core-fw"; bash "$S" extend 1s > /dev/null 2>&1
+ok 'waitfor "! alive $w" 40 && on core-net && grep -q "notify-send .*back on core-net, but not running: core-fw (" "$SIM/log"' \
+   "a trial's watcher rolls back, a mirage firewall does not start again: its notice names it"
 fresh fwtry "${GOOD}"
 mfw core-fw mirage-firewall
 LQ_MIRAGE_NET_TRIAL=1h trial; r=$?; w=$(field watcher)

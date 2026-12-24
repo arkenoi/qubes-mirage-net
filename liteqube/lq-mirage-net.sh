@@ -62,7 +62,9 @@
 # a mirage firewall's uplink (fw-net's) was seen to stay dead after its
 # netvm went away and came back, until it restarted. The qubes behind it lose their
 # network for that while; Qubes connects them again once it is up.
-# LQ_MIRAGE_NET_RESTART_FW=none leaves them running as they are.
+# LQ_MIRAGE_NET_RESTART_FW=none leaves them running as they are. One that
+# does not start again: switch names it last and exits 1 (core-net-u keeps
+# the network), and for try it is a failed test.
 #
 # Connection notifications: core-net-u calls liteqube.SignalWifi (dom0) as
 # core-net does, and liteqube.TorSetAP+NAME (core-tor) only with a network
@@ -851,7 +853,7 @@ switch_ready() {
 switch_common() {
     local mode=$1; shift
     switch_ready
-    local dev=${1:-${DEV}} clients mine ok qid dvm
+    local dev=${1:-${DEV}} clients mine ok qid dvm halted
     mine=$(clients_of "${VM}")
     [ -z "${mine}" ] || die "these qubes use ${VM} already: $(echo ${mine}); $0 rollback first"
     [ ! -e "${STATE}/clients" ] \
@@ -928,7 +930,12 @@ EOT
     # after the trap: its message must not roll back a switch whose output is gone
     suspend_hook
     echo "done: $(echo ${clients}) use ${VM}"
-    [ "${mode}" = try ] || return 0
+    if [ "${mode}" = switch ]; then
+        halted=$(halted_fws)
+        [ -n "${halted}" ] || return 0
+        echo "but not running, the qubes behind them without network: ${halted}- start them with qvm-start" >&2
+        return 1
+    fi
     if ! cmd_test; then
         if [ "${ON_FAIL}" = stay ]; then
             echo "a test failed; LQ_MIRAGE_NET_ON_FAIL=stay: ${VM} stays up until the trial ends" >&2
@@ -1198,7 +1205,7 @@ desktop() { timeout 10 notify-send "lq-mirage-net" "$1" > /dev/null 2>&1 < /dev/
 # if, between attempts, the rollback stopped being due (extend, or VM
 # running again after an attempt that changed nothing).
 watch_rollback() {
-    local token=$1 why=$2 what rc n=1
+    local token=$1 why=$2 what rc halted n=1
     trap '' INT TERM HUP PIPE
     set +e
     case "${why}" in
@@ -1211,7 +1218,8 @@ watch_rollback() {
         rc=$?
         echo "$(date '+%F %T') trial ${token}: rollback ended (${rc})"
         if [ "${rc}" = 0 ]; then
-            desktop "The trial of ${VM} ${what}: back on ${OLD} (${STATE}/watch.log)"
+            halted=$(halted_fws)
+            desktop "The trial of ${VM} ${what}: back on ${OLD}${halted:+, but not running: ${halted}}(${STATE}/watch.log)"
             return 0
         fi
         if [ "${rc}" = 3 ]; then
@@ -1555,6 +1563,7 @@ test_kill() {
 }
 
 cmd_test() {
+    local c
     set +e
     T_PASS=0 T_WARN=0 T_FAIL=0 T_SKIP=0
     echo "== test ${VM} (EXPERIMENTAL)"
@@ -1569,6 +1578,7 @@ cmd_test() {
         t_line FAIL "running: ${VM} is not running"
         test_console
     fi
+    for c in $(halted_fws); do t_line FAIL "firewall: ${c} did not start again after its restart: qvm-start ${c}"; done
     echo "not tested here: a link flap (unplug the cable 10 s, then link_flaps), a large download" \
          "(LQ_MIRAGE_NET_PROBE_URL), a client killed while sending (LQ_MIRAGE_NET_KILL_TEST=1)," \
          "clients other than the probe (fw-net, say, a mirage one), Windows clients, suspend"
@@ -1697,6 +1707,11 @@ restart_mirage_fws() {
         fi
     done
     return 0
+}
+# Those of them that did not come back, each followed by a space
+halted_fws() {
+    local c
+    for c in $(cat "${FW_DOWN}" 2>/dev/null); do qvm-check --quiet --running "${c}" 2>/dev/null || printf '%s ' "${c}"; done
 }
 # FW_DOWN's names from now on: QUBES
 fw_down() {
