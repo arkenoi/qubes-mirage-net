@@ -728,6 +728,95 @@ let one_address () =
   check "all gone" (is [] && Address.Map.is_empty addresses.holders) "%s" (shown ());
   check "never two at a time" (!clashes = 0) "%d times" !clashes
 
+(* XenStore can refuse any request. Each one of a client's close, and each one
+   of the vif's removal, is refused in turn, alone and with the next one: the
+   client is served again, and the vif goes, within seconds. The client's
+   driver takes each step when it sees ours, as Linux' and Windows' do. *)
+let refused () =
+  let doing : [ `Start | `Close | `Work ] ref = ref `Start and closes = ref 0 and rings = ref None in
+  let driver () =
+    let state s = if Xs_store.read_opt (front 5 ^ "/state") <> Some s then front_state 5 s in
+    if Xs_store.read_opt (front 5 ^ "/state") <> None then
+      match (!doing, back_state 5) with
+      | `Start, "2" when !closes > 0 -> decr closes; doing := `Close
+      | `Start, "2" -> rings := Some (connect 5); doing := `Work
+      | (`Start | `Close), "4" | `Close, "2" -> state "5"
+      | (`Start | `Close), "5" -> state "6"
+      | `Start, "6" -> state "1"
+      | `Close, "6" -> doing := `Start
+      | _ -> ()
+  in
+  let works () = match (!doing, !rings) with `Work, Some r when back_state 5 = "4" -> send r | _ -> false in
+  let until limit ok =
+    let rec go n =
+      for _ = 1 to 6 do settle (); driver () done;
+      ok () || (n > 0 && begin Mirage_sleep.pass (Int64.div second 4L); go (n - 1) end)
+    in
+    go (4 * limit)
+  in
+  (* libxl waits 10 s for our Closed, then, by force, once more, and as long
+     for the end of the directory *)
+  let taken_away () =
+    detach_vif 5;
+    let closed () = back_state 5 = "6" || back_state 5 = "none" in
+    (until 10 closed || begin Xs_store.rm (front 5); detach_vif 5; until 10 closed end)
+    && until 10 (fun () -> back_state 5 = "none")
+  in
+  let left = ref 0 and row = ref 1 and armed = ref false in
+  let refuse kind r =
+    if !armed && kind r then begin
+      decr left;
+      if !left <= 0 && !left > - !row then Some "EIO" else None
+    end
+    else None
+  in
+  let each_in_turn ?(watches = true) name ~first then_ =
+    List.iter
+      (fun (what, kind, n) ->
+        let bad = ref [] and left_over = ref [] and cases = ref 0 and longest = ref 0L in
+        let rec case k =
+          doing := `Start;
+          rings := None;
+          closes := if first then 0 else 1;
+          left := k;
+          row := n;
+          armed := not first;
+          let t, served, _ = serve ~refuse:(refuse kind) 5 in
+          let connected = (not first) || until 20 works in
+          if first then Mirage_sleep.pass second;
+          let since = !Mirage_sleep.now in
+          armed := true;
+          let good = connected && then_ () in
+          armed := false;
+          longest := max !longest (Int64.sub !Mirage_sleep.now since);
+          if not good then bad := Printf.sprintf "%d (we are at %s)" k (back_state 5) :: !bad;
+          if back_state 5 <> "none" then destroy 5;
+          let gone = until 20 (fun () -> back_state 5 = "none") in
+          Client_vif.stop t;
+          settle ();
+          if (not gone) || held () <> nothing || Lwt.is_sleeping served then
+            left_over := Printf.sprintf "%d (%s)" k (held ()) :: !left_over;
+          if !left <= 0 then begin incr cases; if k < 200 then case (k + 1) end
+        in
+        case 1;
+        let shown = function [] -> "" | l -> "; not with number " ^ String.concat ", " (List.rev l) in
+        check (Printf.sprintf "%s, %s refused" name what) (!bad = [] && !cases > 0) "%d requests, at most %.2f s%s" !cases
+          (Int64.to_float !longest /. 1e9) (shown !bad);
+        check (Printf.sprintf "%s, %s refused: nothing is left" name what) (!left_over = []) "%d requests%s" !cases
+          (shown !left_over))
+      (let open Xs_protocol.Request in
+       let read = function PathOp (_, (Read | Directory)) -> true | _ -> false
+       and write = function PathOp (_, (Write _ | Rm)) -> true | _ -> false
+       and commit = function Transaction_end true -> true | _ -> false
+       and watch = function Watch _ -> true | _ -> false in
+       [ ("a read", read, 1); ("two reads", read, 2); ("a write", write, 1); ("two writes", write, 2);
+         ("a commit", commit, 1); ("two commits", commit, 2) ]
+       @ if watches then [ ("a watch", watch, 1); ("two watches", watch, 2) ] else [])
+  in
+  each_in_turn "a client closes once before it connects" ~first:false (fun () -> until 20 works);
+  each_in_turn "a client closes and comes back" ~first:true (fun () -> doing := `Close; until 20 works);
+  each_in_turn "dom0 takes a vif away" ~watches:false ~first:true (fun () -> doing := `Close; taken_away ())
+
 let () =
   one_address ();
   which_clients ();
@@ -740,5 +829,6 @@ let () =
   detached ();
   taken_while_connecting ();
   breaks_at_once ();
+  refused ();
   Printf.printf "%d passed, %d failed\n" !passed !failed;
   exit (if !failed = 0 then 0 else 1)

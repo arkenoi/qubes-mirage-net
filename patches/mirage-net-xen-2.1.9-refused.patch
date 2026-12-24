@@ -1,0 +1,100 @@
+mirage-net-xen 2.1.9 (https://github.com/mirage/mirage-net-xen, ISC licence:
+the copyright notice in lib/netif.ml applies), patched for qubes-mirage-net,
+on top of mirage-net-xen-2.1.9-log-limit.patch: a state that XenStore refuses
+to write.
+
+The end of a connection wrote our Closing and our Closed, and logged a write
+that was refused as if it had been made. The frontend waited for the state
+that it had not seen, and the next attempt waited for the frontend. Windows'
+driver waits for both states, so such a client had no network until dom0
+attached its vif again.
+
+- xenstore.ml: `close_backend` ends with the error of a write that is refused,
+  as does the write of InitWait: the attempt has failed, and the caller begins
+  another one after its pause
+- xenstore.ml: `wait_frontend_ready` answers a close that the frontend has
+  begun, unless our own state is Closed
+
+diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
+--- a/lib/xenstore.ml
++++ b/lib/xenstore.ml
+@@ -199,11 +199,6 @@
+             if wanted state then return state else fail Xs_protocol.Eagain)
+         removed)
+ 
+-  let wait_frontend_ready id =
+-    wait_frontend id
+-      Xen_os.Device_state.(function Initialising | Initialised | Connected -> true | _ -> false)
+-    >|= ignore
+-
+   let wait_removed id =
+     Lwt.catch
+       (fun () -> wait_frontend id (fun _ -> false) >|= ignore)
+@@ -234,8 +229,8 @@
+           else Xs.write h (backend / "state") (Xen_os.Device_state.to_string state))
+         (function Xs_protocol.Enoent _ -> return () | e -> fail e))
+ 
+-  (* The same on the way out of a connection, where an error of XenStore's
+-     does not keep us from the next step. *)
++  (* The same where nobody can try again: an error of XenStore's is only
++     logged. *)
+   let set_backend_state id state =
+     Lwt.catch
+       (fun () -> write_backend_state id state)
+@@ -247,18 +242,44 @@
+      found in state [was]. One that is Closing waits for our Closing before
+      it goes to Closed. One that is neither is asked to close, and not
+      waited for: Windows' stays Connected whatever we write, and the next
+-     connection takes its rings over as they are. *)
++     connection takes its rings over as they are.
++     A write that XenStore refuses ends this with its error: the frontend
++     would wait for the state that it has not seen, and we for the frontend. *)
+   let close_backend id was =
+     let open Xen_os.Device_state in
+     begin
+       if was = Closed then return ()
+       else
+-        set_backend_state id Closing >>= fun () ->
++        write_backend_state id Closing >>= fun () ->
+         wait_frontend id (function Closed | Initialising | Initialised | Connected -> true | _ -> false)
+         >|= ignore
+     end
+     >>= fun () ->
+-    set_backend_state id Closed
++    write_backend_state id Closed
++
++  let backend_state id =
++    backend id >>= fun backend ->
++    Xs.make () >>= fun xsc ->
++    Lwt.catch
++      (fun () -> Xs.(immediate xsc (fun h -> read h (backend / "state"))))
++      (function Xs_protocol.Enoent _ -> fail Vif_removed | e -> fail e)
++    >|= Xen_os.Device_state.of_string
++
++  (* A close that the frontend has begun is answered first, unless our own
++     state is Closed: it began while nobody served the vif, or one of our
++     requests was refused at the end of the connection before. A frontend that
++     waits for our Closing and our Closed, as Windows' does, would wait for
++     them for ever, and we for it. *)
++  let wait_frontend_ready id =
++    let open Xen_os.Device_state in
++    let ready = function Initialising | Initialised | Connected -> true | _ -> false in
++    let closing = function Closing | Closed -> true | _ -> false in
++    wait_frontend id (fun state -> ready state || closing state) >>= fun was ->
++    if ready was then return ()
++    else
++      backend_state id >>= fun ours ->
++      begin if ours = Closed then return () else close_backend id was end >>= fun () ->
++      wait_frontend id ready >|= ignore
+ 
+   let read_frontend_configuration id =
+     frontend id
+@@ -278,7 +299,7 @@
+            take it for another connection to close. *)
+         close_backend id was >>= fun () ->
+         wait_frontend_ready id >>= fun () ->
+-        set_backend_state id InitWait >>= fun () ->
++        write_backend_state id InitWait >>= fun () ->
+         handshake (closes + 1)
+       | _ -> return ()
+     in

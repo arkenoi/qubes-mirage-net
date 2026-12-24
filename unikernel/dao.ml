@@ -151,34 +151,34 @@ let watch_clients fn =
    Initialising, which we never write, is another vif's, which dom0 has made
    since: true then. Any other state is still that of the vif to remove, which
    a pause can have left there (Client_vif). Once [gone ()], the vif has been
-   seen to be gone, and what is there is another's that is served already. The
-   transaction's body does not fail: xenstored would keep the transaction
-   open. *)
-let rec finish_removal ~gone ({ ClientVif.domid; device_id } as vif) =
+   seen to be gone, and what is there is another's that is served already. A
+   step that xenstored refuses is tried again a second later, a few times: a
+   directory that stayed would make libxl's removal fail. *)
+let rec finish_removal ?(tries = 5) ~gone ({ ClientVif.domid; device_id } as vif) =
   let path = Fmt.str "backend/vif/%d/%d" domid device_id in
-  let failed ex =
-    Log.warn (fun f -> f "Cannot remove %s: %s" path (Printexc.to_string ex));
-    Lwt.return `Gone
-  in
   Mirage_sleep.ns (Duration.of_sec 1) >>= fun () ->
-  Xen_os.Xs.make () >>= fun xs ->
   Lwt.catch
     (fun () ->
+      Xen_os.Xs.make () >>= fun xs ->
       Xen_os.Xs.transaction xs (fun handle ->
-          Lwt.catch
-            (fun () ->
-              Xen_os.Xs.read handle (path ^ "/state") >>= fun state ->
-              match Xen_os.Device_state.of_string state with
-              | _ when gone () -> Lwt.return `Gone
-              | Closed -> Xen_os.Xs.rm handle path >|= fun () -> `Gone
-              | Initialising -> Lwt.return `Made_again
-              | _ -> Xen_os.Xs.write handle (path ^ "/state") Xen_os.Device_state.(to_string Closed) >|= fun () -> `Closed)
-            (function Xs_protocol.Enoent _ -> Lwt.return `Gone | ex -> failed ex)))
-    failed
+          Xen_os.Xs.read handle (path ^ "/state") >>= fun state ->
+          match Xen_os.Device_state.of_string state with
+          | _ when gone () -> Lwt.return `Gone
+          | Closed -> Xen_os.Xs.rm handle path >|= fun () -> `Gone
+          | Initialising -> Lwt.return `Made_again
+          | _ -> Xen_os.Xs.write handle (path ^ "/state") Xen_os.Device_state.(to_string Closed) >|= fun () -> `Closed))
+    (function
+      | Xs_protocol.Enoent _ -> Lwt.return `Gone
+      | Lwt.Canceled -> Lwt.fail Lwt.Canceled
+      | ex ->
+          Log.warn (fun f -> f "Cannot remove %s: %s" path (Printexc.to_string ex));
+          Lwt.return `Refused)
   >>= function
   | `Gone -> Lwt.return_false
   | `Made_again -> Lwt.return_true
-  | `Closed -> finish_removal ~gone vif
+  | `Closed -> finish_removal ~tries ~gone vif
+  | `Refused when tries > 1 -> finish_removal ~tries:(tries - 1) ~gone vif
+  | `Refused -> Lwt.return_false
 
 type netvm_config = {
   client_gw : Ipaddr.V4.t; (* our address on every client link *)

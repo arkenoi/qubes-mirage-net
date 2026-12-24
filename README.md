@@ -229,7 +229,9 @@ connected), `patches/mirage-net-xen-2.1.9-accept.patch` (a client's frame is
 copied only if there is memory for it, else answered `ERROR`),
 `patches/mirage-net-xen-2.1.9-log-limit.patch` (what a client can cause
 with every frame is logged the first, the tenth, the hundredth time and so
-on, not each time),
+on, not each time), `patches/mirage-net-xen-2.1.9-refused.patch` (a state
+that XenStore refuses to write ends the attempt, and the next one answers a
+client's close that was not answered),
 `patches/mirage-xen-9.0.1-sleepers.patch` (new sleeps armed on every
 main-loop iteration), `patches/mirage-xen-9.0.1-copy-batch.patch`
 (`Xen.Import.copy_batch`: up to 32 grant copies in one GNTTABOP_copy
@@ -1450,7 +1452,11 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   connection that fails and none for others, and no ring, event channel,
   watch or sleep left over, also when a step of the teardown fails or the
   link breaks while XenStore has not answered yet (the netback without
-  `-again`, connected once: 17 of 28 checks fail). And who has an address
+  `-again`, connected once: 17 of 28 checks fail). And XenStore refuses each
+  request in turn, alone and with the next one, while a client closes and
+  comes back and while dom0 takes the vif away: the client is served, or the
+  vif gone, within 3 s (of these 44 checks 15 fail with the netback without
+  `-refused`, 12 with a removal that is tried once). And who has an address
   that several vifs come with (`unikernel/address.ml`). Then the
   client side as a whole: `unikernel/clients.ml` with the real `netcore/`
   on a card whose wire the test holds. A client's datagram goes to the

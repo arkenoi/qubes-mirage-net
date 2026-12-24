@@ -165,7 +165,12 @@ let handle pkt =
   | Some r -> (
       !before r;
       match !refuse r with
-      | Some e -> reply (P.Response.Error e)
+      | Some e ->
+          (* a commit that is refused has ended the transaction all the same *)
+          (match r with
+           | Transaction_end _ -> open_transactions := List.filter (( <> ) (P.get_tid pkt)) !open_transactions
+           | _ -> ());
+          reply (P.Response.Error e)
       | None -> (
           reply (answer (P.get_tid pkt) r);
           match r with Watch (p, token) -> event p token | _ -> ()))
