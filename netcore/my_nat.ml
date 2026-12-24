@@ -17,7 +17,7 @@ type side = Nat.side = Client | Uplink
 (* [table]: as the clients' packets see it, [uplink]: as the uplink's do.
    [udp_dns]: the ports of our own queries, with the server and its port each
    has asked. [last_resort_port] is for the queries for which no other port was
-   found, and never a connection's. *)
+   found, and never that of a client's UDP. *)
 type t = {
   table : Nat.t;
   uplink : Nat.t;
@@ -39,7 +39,7 @@ let pick_port () = 1024 + (String.get_uint16_be (random 2) 0 mod (0xffff - 1024)
 (* One connection takes two entries (request and response keys). This is
    the whole system's table: every client qube sits behind one firewall
    qube, so one address. A full table takes from the client that has the
-   most, here always that firewall. *)
+   most. *)
 let create ~max_entries =
   let tcp_size = 3 * max_entries / 4 in
   let udp_size = max_entries - tcp_size in
@@ -121,10 +121,9 @@ let add_new_flow t ~xl_host action packet =
         (fun _ -> "No NAT entry, even after adding one!")
         (translate t ~from:Client packet)
 
-(* [Nat.add] is only for a flow the table does not know. One it knows
-   already has its port; [Nat.add] would draw others for it, refuse each
-   that is free, and take the first that another flow to the same server
-   has, whose answers would then come here. *)
+(* [Nat.add] is only for a flow the table does not know: it refuses one that
+   has its port already, whichever it draws. The flow may have been added
+   while this packet waited for what the rules say. *)
 let add_nat_rule_and_translate t ~xl_host action packet =
   match Nat.translate t.table packet with
   | Ok packet -> Ok packet
