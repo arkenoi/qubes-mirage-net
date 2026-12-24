@@ -33,9 +33,10 @@ case $dir in
       $P/mirage-net-xen-2.1.9-write-now.patch \
       $P/mirage-net-xen-2.1.9-again.patch
     # New sleeps armed on every main-loop iteration; several grant copies
-    # in one hypercall.
+    # in one hypercall; no loop for a grant the peer has just taken.
     p mirage-xen $P/mirage-xen-9.0.1-sleepers.patch \
-      $P/mirage-xen-9.0.1-copy-batch.patch
+      $P/mirage-xen-9.0.1-copy-batch.patch \
+      $P/mirage-xen-9.0.1-end-access.patch
     # Bounded, wrapping ring indices; requests taken without re-arming
     # req_event.
     p shared-memory-ring $P/shared-memory-ring-3.2.1-indices.patch \
