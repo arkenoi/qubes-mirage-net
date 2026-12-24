@@ -327,6 +327,7 @@ let start () =
            Log.info (fun f -> f "GC space_overhead %d" o));
           Command.status := status uplink router nat notifier;
           Memory_pressure.init ();
+          Igc.Nic.on_out_of_memory nic (fun () -> ignore (Memory_pressure.status ()));
           Lwt.async (fun () ->
               every 300 (fun () -> Log.info (fun f -> f "status %s" (status uplink router nat notifier ()))));
           let* () =

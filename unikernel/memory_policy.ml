@@ -17,18 +17,26 @@
    than a point doubles the wait for the next, up to [max_interval_ns]:
    on the hardware, with the NAT table full, free memory stayed at 16% for
    hours, and a collection every 5 s freed nothing (OCaml 5 keeps the heap
-   it frees for itself; only Gc.compact, not used, gives it back). One
-   that frees a point or more, or memory above [ok_above], sets it back to
-   [interval_ns].
+   it frees for itself). One that frees a point or more, or memory above
+   [ok_above], sets it back to [interval_ns].
+
+   What OCaml keeps is not free here, and only a compaction gives it back:
+   without one, a heap that had once grown so far that [critical_below] was
+   left had every packet dropped from then on, though it was all but empty
+   again. So where a collection does not bring memory above [ok_above], a
+   compaction follows, at most once per [compact_interval_ns]. Not only
+   where it stays below [critical_below]: a heap that ends just above that
+   lets a few packets pass after each collection and no more.
 
    The limit is time, not packets. On real hardware, after hours of
    torrent traffic, the free fraction stayed at the threshold (25%)
    however often it collected: the heap had grown, and a collection frees
-   blocks inside it without shrinking it, as far as can be told (Gc.compact
-   is not used, see memory_pressure.ml). Counted in packets (once per
+   blocks inside it without shrinking it. Counted in packets (once per
    256, as this was first written), that was a full collection many times
    a second under load: 70% of a vCPU then, and the receive ring not
-   refilled in time (no_desc and missed in bursts). *)
+   refilled in time (no_desc and missed in bursts). The time counts from the
+   end of the last collection, which with a compaction can take most of
+   [urgent_interval_ns]. *)
 
 type state = [ `Ok | `Memory_critical ]
 
@@ -39,10 +47,13 @@ type t = {
   critical_interval_ns : int64;
   urgent_interval_ns : int64;
   max_interval_ns : int64;
+  compact_interval_ns : int64;
   mutable wait_ns : int64;  (* the wait for the next one between the thresholds, while ok *)
   mutable state : state;
-  mutable last : int64 option;  (* when the last forced collection began *)
+  mutable last : int64 option;  (* when the last forced collection ended *)
+  mutable compacted : int64 option;  (* when the last compaction ended *)
   mutable forced : int;
+  mutable compactions : int;  (* so many of them with a compaction *)
   mutable forced_ns : int64;  (* time spent in them *)
   mutable before : float;  (* the last one's free fraction before and after *)
   mutable after : float;
@@ -50,14 +61,15 @@ type t = {
 
 let create ?(ok_above = 0.25) ?(critical_below = 0.12) ?(interval_ns = 5_000_000_000L)
     ?(critical_interval_ns = 1_000_000_000L) ?(urgent_interval_ns = 100_000_000L)
-    ?(max_interval_ns = 60_000_000_000L) () =
+    ?(max_interval_ns = 60_000_000_000L) ?(compact_interval_ns = 1_000_000_000L) () =
   { ok_above; critical_below; interval_ns; critical_interval_ns; urgent_interval_ns; max_interval_ns;
-    wait_ns = interval_ns; state = `Ok; last = None;
-    forced = 0; forced_ns = 0L; before = 0.; after = 0. }
+    compact_interval_ns; wait_ns = interval_ns; state = `Ok; last = None; compacted = None;
+    forced = 0; compactions = 0; forced_ns = 0L; before = 0.; after = 0. }
 
 (* [free ()] is the free fraction now; [collect ()] collects and returns
-   it after; [now ()] is a monotonic clock in ns. *)
-let status t ~now ~free ~collect =
+   it after, [compact ()] compacts and does the same; [now ()] is a
+   monotonic clock in ns. *)
+let status t ~now ~free ~collect ~compact =
   let f = free () in
   if f > t.ok_above then begin
     t.state <- `Ok;
@@ -71,12 +83,19 @@ let status t ~now ~free ~collect =
       else match t.state with `Memory_critical -> t.critical_interval_ns | `Ok -> t.wait_ns
     in
     let t0 = now () in
-    let due = match t.last with None -> true | Some l -> Int64.sub t0 l >= wait in
-    if due then begin
-      t.last <- Some t0;
+    let due last wait = match last with None -> true | Some l -> Int64.sub t0 l >= wait in
+    if due t.last wait then begin
       let after = collect () in
+      let compacts = after <= t.ok_above && due t.compacted t.compact_interval_ns in
+      let after = if compacts then compact () else after in
+      let t1 = now () in
+      t.last <- Some t1;
+      if compacts then begin
+        t.compacted <- Some t1;
+        t.compactions <- t.compactions + 1
+      end;
       t.forced <- t.forced + 1;
-      t.forced_ns <- Int64.add t.forced_ns (Int64.sub (now ()) t0);
+      t.forced_ns <- Int64.add t.forced_ns (Int64.sub t1 t0);
       t.before <- f;
       t.after <- after;
       t.state <- (if after < t.critical_below then `Memory_critical else `Ok);
