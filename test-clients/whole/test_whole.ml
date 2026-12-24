@@ -101,6 +101,21 @@ let one_client () =
   let r = connect 5 in
   let p = port_on_the_lan 5 r in
   check "it comes back" (p <> None && receiver () = 5) "%s; its answers to dom%d" (shown p) (receiver ());
+  (* What NAT knows of its flows is dropped, which costs a look at all of
+     the table, when its rules are others, not each time it comes back *)
+  let again ?rules () =
+    close 5;
+    Option.iter (rule 0) rules;
+    let r = connect 5 in
+    (r, port_on_the_lan 5 r)
+  in
+  let _, same = again () in
+  check "under the same rules, with the flows that it had" (same <> None && same = p) "%s, then %s" (shown p) (shown same);
+  let r, other = again ~rules:"action=accept proto=udp" () in
+  check "under others, with none" (other <> None && other <> same) "%s, then %s" (shown same) (shown other);
+  rule 0 "action=accept";
+  let last = port_on_the_lan 5 r in
+  check "changed while it is connected: with none" (last <> None && last <> other) "%s, then %s" (shown other) (shown last);
   r
 
 (* An HVM's stub domain (5) and the HVM itself (6) *)

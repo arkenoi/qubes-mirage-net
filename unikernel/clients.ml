@@ -135,31 +135,35 @@ class client_iface eth backend ~domid ~(gateway_ip : Ipaddr.V4.t) ~client_ip cli
   end
 
 (* Listen on a new client's interface, and follow its firewall rules, until
-   the connection ends. *)
-let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qubesDB =
+   the connection ends. [applied]: the rules under which each address has its
+   connections in the NAT table, whichever vif they were made over. *)
+let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~applied ~cleanup_tasks qubesDB =
   let { Dao.ClientVif.domid; device_id } = vif in
   Log.info (fun f -> f "Client %d:%d (IP: %a) ready" domid device_id Ipaddr.V4.pp client_ip);
   let link = (iface :> Netcore.Fw_utils.client_link) in
   let qubesdb_updater =
     Lwt.catch
       (fun () ->
-        let rec update current_db current_rules =
+        let rec update current_db =
           Qubes.DB.got_new_commit qubesDB (Dao.db_root client_ip) current_db >>= fun new_db ->
           iface#set_rules new_db;
           let new_rules = iface#get_rules in
-          if current_rules = new_rules then
+          if Ipaddr.V4.Map.find_opt client_ip !applied = Some new_rules then
             Log.info (fun m -> m "Rules did not change for %a" Ipaddr.V4.pp client_ip)
           else begin
             Log.info (fun m ->
                 m "New firewall rules for %a@.%a" Ipaddr.V4.pp client_ip
                   Fmt.(list ~sep:(any "@.") Pf_qubes.Parse_qubes.pp_rule)
                   new_rules);
-            (* the new rules might deny connections the old ones allowed *)
-            Netcore.My_nat.remove_connections router.Router.nat client_ip
+            (* the new rules might deny connections the old ones allowed.
+               This goes through the whole table: not for a client that only
+               closes and comes back, as often as it likes. *)
+            Netcore.My_nat.remove_connections router.Router.nat client_ip;
+            applied := Ipaddr.V4.Map.add client_ip new_rules !applied
           end;
-          update new_db new_rules
+          update new_db
         in
-        update Qubes.DB.KeyMap.empty [])
+        update Qubes.DB.KeyMap.empty)
       (function Lwt.Canceled -> Lwt.return_unit | e -> Lwt.fail e)
   in
   Cleanup.on_cleanup cleanup_tasks (fun () -> Lwt.cancel qubesdb_updater);
@@ -215,7 +219,7 @@ let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qube
   Lwt.pick [ qubesdb_updater; listener ]
 
 (* A client vif's frontend has connected (Client_vif) *)
-let add_client ~router ~resolver ~addresses vif client_ip qubesDB backend ~cleanup_tasks =
+let add_client ~router ~resolver ~addresses ~applied vif client_ip qubesDB backend ~cleanup_tasks =
   let domid = vif.Dao.ClientVif.domid in
   ClientEth.connect backend >>= fun eth ->
   let client_mac = Netback.frontend_mac backend in
@@ -233,12 +237,13 @@ let add_client ~router ~resolver ~addresses vif client_ip qubesDB backend ~clean
   in
   let holder = Address.take addresses client_ip ~name:iface#log_header ~gain ~lose in
   Cleanup.on_cleanup cleanup_tasks (fun () -> Address.release addresses client_ip holder);
-  conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qubesDB
+  conf_vif vif backend ~client_ip ~iface ~router ~resolver ~applied ~cleanup_tasks qubesDB
 
 (* Watch XenStore for clients coming and going. *)
 let wait_clients ~router ~resolver qubesDB =
   let clients : Client_vif.t Dao.VifMap.t ref = ref Dao.VifMap.empty in
   let addresses = Address.create () in
+  let applied = ref Ipaddr.V4.Map.empty in
   Dao.watch_clients @@ fun new_set ->
   Dao.VifMap.iter
     (fun key client ->
@@ -253,11 +258,13 @@ let wait_clients ~router ~resolver qubesDB =
       if not (Dao.VifMap.mem key !clients) then begin
         Log.info (fun f -> f "add client vif %a with IP %a" Dao.ClientVif.pp key Ipaddr.V4.pp ipaddr);
         let client, served =
-          Client_vif.serve key ~accept_gso:(client_gso ()) (add_client ~router ~resolver ~addresses key ipaddr qubesDB)
+          Client_vif.serve key ~accept_gso:(client_gso ())
+            (add_client ~router ~resolver ~addresses ~applied key ipaddr qubesDB)
         in
         clients := Dao.VifMap.add key client !clients;
         (* dom0 can make the vif again before we have seen that it was gone *)
         Lwt.on_termination served (fun () ->
+            applied := Ipaddr.V4.Map.remove ipaddr !applied;
             match Dao.VifMap.find key !clients with
             | Some current when current == client -> clients := Dao.VifMap.remove key !clients
             | _ -> ())

@@ -822,7 +822,9 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   vif is gone) the one connected last has it, to send and to receive; when
   it ends, the one connected last of the others (`unikernel/address.ml`).
   The Qubes firewall rules for each client come from QubesDB
-  (`/qubes-firewall/<ip>`) and are re-read on change.
+  (`/qubes-firewall/<ip>`) and are re-read on change; the client's
+  connections in the NAT table are dropped when its rules are no longer
+  those they were made under, not when it only closes and comes back.
   NAT uses the uplink address. DNS sent to the virtual resolvers
   (`/qubes-netvm-primary-dns`, `-secondary-dns`) is redirected to the
   uplink's resolver, and other ports on those addresses are dropped.
@@ -1324,8 +1326,10 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   several vifs come with (`unikernel/address.ml`): 8 checks. Then the
   client side as a whole: `unikernel/clients.ml` with the real `netcore/`
   on a card whose wire the test holds. A client's datagram goes to the
-  LAN, a connection that ends leaves nothing in the router, and of two
-  vifs with one address the one that has it is heard and answered.
+  LAN, a connection that ends leaves nothing in the router, one that
+  follows it finds its flows in the NAT table unless the rules have
+  changed, and of two vifs with one address the one that has it is heard
+  and answered.
 - **netback** (`test-netback.sh`): the vendored netback as patched
   (mirage-net-xen's library, with the patched ring) built natively, with
   stand-ins for mirage-xen (grant copy and mapping, event channels) and
