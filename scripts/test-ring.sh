@@ -1,6 +1,6 @@
 #!/bin/bash
 # The vendored shared-memory-ring's back end as patched
-# (patches/shared-memory-ring-3.2.1-indices.patch), built natively with the
+# (patches/shared-memory-ring-3.2.1-*.patch), built natively with the
 # build switch's cstruct and run against the req_prod a client writes
 # (scripts/test_ring.ml). Needs unikernel/duniverse (make pull, or a build).
 set -euo pipefail

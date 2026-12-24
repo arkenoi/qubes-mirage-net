@@ -40,9 +40,10 @@ case $dir in
       $P/mirage-xen-9.0.1-copy-batch.patch \
       $P/mirage-xen-9.0.1-end-access.patch
     # Bounded, wrapping ring indices; requests taken without re-arming
-    # req_event.
+    # req_event; a back end that begins where the last one stopped.
     p shared-memory-ring $P/shared-memory-ring-3.2.1-indices.patch \
-      $P/shared-memory-ring-3.2.1-take-requests.patch
+      $P/shared-memory-ring-3.2.1-take-requests.patch \
+      $P/shared-memory-ring-3.2.1-attach.patch
     # The XenStore client forgets a watch event once it is delivered.
     p ocaml-xenstore $P/xenstore-2.4.0-watch-events.patch
     # charrua-client 2.1.1 named the OFFER's siaddr as the server of its

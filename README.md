@@ -220,9 +220,11 @@ main-loop iteration), `patches/mirage-xen-9.0.1-copy-batch.patch`
 hypercall, a status each), `patches/mirage-xen-9.0.1-end-access.patch`
 (the end of a grant does not wait in a loop for a peer that has just taken
 the page), `patches/shared-memory-ring-3.2.1-indices.patch`
-(ring indices bounded and wrapped) and
+(ring indices bounded and wrapped),
 `patches/shared-memory-ring-3.2.1-take-requests.patch` (requests taken
-without re-arming req_event) and
+without re-arming req_event),
+`patches/shared-memory-ring-3.2.1-attach.patch` (a ring that a back end has
+served before is taken over where that one stopped) and
 `patches/xenstore-2.4.0-watch-events.patch` (a delivered watch event is
 forgotten; a client can cause as many as it likes);
 `test-virtio/Makefile.user` applies
@@ -1358,8 +1360,10 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   32-bit wrap) and its notification check against Xen's macro (the
   frontend's `rsp_event` inside, ahead, just past the wrap); `take_requests`
   taking what `ack_requests` takes, within the same bounds, and leaving
-  `req_event` alone: 16 checks; unpatched, 8 of the first 12 fail (the
-  other 4 need `take_requests`).
+  `req_event` alone; and a ring that another back end has served before,
+  taken over where that one stopped, what it left unanswered first: 26
+  checks; unpatched, 8 of the first 12 fail (the next 4 need
+  `take_requests`), and 8 of the last 10 without `-attach`.
 - **igc** (`test-igc.sh`): the driver built natively against a simulated
   I226-V (`test-igc/card.ml`: registers, PHY, both rings) and a clock the
   test moves on. A NIC that stands still is restarted after 5 s, then sends
@@ -2308,7 +2312,7 @@ changes that break them.
   `patches/mirage-xen-9.0.1-sleepers.patch`,
   `patches/mirage-xen-9.0.1-end-access.patch`,
   `patches/mirage-solo5-0.10.0-sleepers.patch`,
-  `patches/shared-memory-ring-3.2.1-indices.patch`,
+  `patches/shared-memory-ring-3.2.1-*.patch`,
   `patches/charrua-client-2.1.1-server-id.patch`: changes to
   mirage-net-xen 2.1.9, mirage-xen 9.0.1, mirage-solo5 0.10.0,
   shared-memory-ring 3.2.1 and charrua-client 2.1.1, all ISC, under the

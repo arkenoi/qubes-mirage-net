@@ -1,9 +1,10 @@
 (* New for qubes-mirage-net (run by scripts/test-ring.sh). A native check
    of the vendored shared-memory-ring's back end, as patched
-   (patches/shared-memory-ring-3.2.1-indices.patch, -take-requests.patch), on a ring of the
-   netback's size (256): Ring.Rpc.Back's request loop against the req_prod a
-   client writes (honest use, hostile values, the room bound, the 32-bit
-   wrap) and its notification check against Xen's
+   (patches/shared-memory-ring-3.2.1-indices.patch, -take-requests.patch,
+   -attach.patch), on a ring of the netback's size (256): Ring.Rpc.Back's
+   request loop against the req_prod a client writes (honest use, hostile
+   values, the room bound, the 32-bit wrap), a ring that another back end has
+   served before, and its notification check against Xen's
    RING_PUSH_RESPONSES_AND_CHECK_NOTIFY. Every case starts from a fresh
    ring. *)
 let failed = ref false
@@ -86,6 +87,30 @@ let () =
    set32 buf 0 7;
    expect "ack_requests after take_requests: the 2 new ones" t 2;
    check (Printf.sprintf "ack_requests arms req_event at req_cons + 1 (%d)" (req_event ())) (req_event () = 8));
+  (* init (patches/shared-memory-ring-3.2.1-attach.patch): 10 requests, 6 of
+     them answered by the back end before *)
+  List.iter
+    (fun start ->
+      let at n = (start + n) land mask in
+      let name = Printf.sprintf "a ring served before, from %d" start in
+      let buf, _ = fresh () in
+      set32 buf 0 (at 10);
+      set32 buf 8 (at 6);
+      let t = Ring.Rpc.Back.init ~sring:(Ring.Rpc.of_buf_no_init ~buf ~idx_size:12 ~name:"t") in
+      expect (name ^ ", what was not answered") t 4;
+      let slot = Ring.Rpc.Back.next_res_id t in
+      Ring.Rpc.Back.push_responses t;
+      let rsp_prod = Int32.to_int (Cstruct.LE.get_uint32 buf 8) land mask in
+      check (Printf.sprintf "%s: the next answer is in slot %d, rsp_prod %d" name (slot land 255) rsp_prod)
+        (slot land 255 = at 6 land 255 && rsp_prod = at 7);
+      set32 buf 0 (at 13);
+      expect (name ^ ", 3 more") t 3)
+    [ 0; 1000; mask - 7 ];
+  (let buf, _ = fresh () in
+   set32 buf 0 5;
+   set32 buf 8 0x7fff_0000;
+   let t = Ring.Rpc.Back.init ~sring:(Ring.Rpc.of_buf_no_init ~buf ~idx_size:12 ~name:"t") in
+   expect "a rsp_prod that its client made up" t 0);
   notify "rsp_event inside (old, new]" ~old_idx:0 ~new_idx:5 ~rsp_event:3;
   notify "rsp_event ahead of new" ~old_idx:0 ~new_idx:1 ~rsp_event:10;
   notify "rsp_event just past the wrap" ~old_idx:((1 lsl 32) - 2) ~new_idx:((1 lsl 32) + 1) ~rsp_event:1;

@@ -1,0 +1,37 @@
+shared-memory-ring 3.2.1 (as patched by shared-memory-ring-3.2.1-indices.patch
+and -take-requests.patch): Ring.Rpc.Back.init begins where the last back end
+stopped.
+
+For qubes-mirage-net (EXPERIMENTAL), applied by unikernel/Makefile.user
+after the other two. A back end began at index 0. mirage-net-xen's netback can
+connect a vif again (mirage-net-xen-2.1.9-again.patch), and a frontend that
+stayed connected over the end of the last connection, as Windows' does, has
+the same ring still, with its indices where they were: all that it asked for
+from then on was taken for nonsense or answered in the wrong slot. Now the
+back end begins at the page's rsp_prod, as Linux's does (BACK_RING_ATTACH):
+what was taken and not answered is taken again, and a new ring begins at 0. A
+frontend that writes nonsense there harms itself alone: requests are counted
+modulo 2^32 from that point, and never more than a ring of them.
+scripts/test-ring.sh and scripts/test-clients.sh check it.
+
+diff -ruN a/lib/ring.ml b/lib/ring.ml
+--- a/lib/ring.ml
++++ b/lib/ring.ml
+@@ -209,10 +209,14 @@
+       sring: sring;
+     }
+ 
++    (* Patched for qubes-mirage-net: where the last backend stopped, as
++       Linux's (BACK_RING_ATTACH at the page's rsp_prod). A frontend that
++       stayed connected over the end of our last connection, as Windows'
++       does, goes on with the ring it has, and its indexes are not 0. What
++       was taken and not answered is taken again. A new ring begins at 0. *)
+     let init ~sring =
+-      let rsp_prod_pvt = 0 in
+-      let req_cons = 0 in
+-      { rsp_prod_pvt; req_cons; sring }
++      let at = sring_rsp_prod sring in
++      { rsp_prod_pvt = at; req_cons = at; sring }
+ 
+     let slot t idx = slot t.sring idx
+ 
