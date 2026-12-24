@@ -567,8 +567,8 @@ LQ_MIRAGE_NET_NAME=$(qvm-run --no-gui -u root --pass-io core-tor 'cat /rw/config
 ```
 
 That puts `--net-name=NAME` in kernelopts, in place of any there (a name
-that is not 1 to 31 of `A-Z a-z 0-9 _ - .` is refused, shown without its
-control characters). dom0's popups then show NAME too ("Connected to
+that is not 1 to 31 of `A-Z a-z 0-9 _ - .`, or that is `.` or `..`, is refused,
+shown without its control characters). dom0's popups then show NAME too ("Connected to
 eth0"; without `--net-name`, "Connected to Ethernet").
 
 `install` also writes the qrexec policy for core-net-u's connection

@@ -96,7 +96,7 @@ let net_name =
          this option does the Tor qube get liteqube.TorSetAP+NAME. liteqube's core-tor deletes Tor's state \
          (guards, cached directory) when NAME differs from the name it has stored (/rw/config/tor/ap; \
          liteqube's wired core-net stores its interface, such as eth0), so give that name. 1 to 31 of \
-         A-Z a-z 0-9 _ - ."
+         A-Z a-z 0-9 _ - ., and not . or .."
       [ "net-name" ]
   in
   Mirage_runtime.register_arg Arg.(value & opt (some string) None doc)
@@ -113,7 +113,7 @@ let notify_config () =
     let tor = match tor_qube () with "" -> Ok None | q when Notify.valid_qube q -> Ok (Some q) | q -> Error q in
     match (net_name (), tor) with
     | Some name, _ when not (Notify.valid_name name) ->
-        Error (Fmt.str "--net-name %S: 1 to 31 of A-Z a-z 0-9 _ - ." name)
+        Error (Fmt.str "--net-name %S: 1 to 31 of A-Z a-z 0-9 _ - ., and not . or .." name)
     | _, Error q -> Error (Fmt.str "--tor-qube %S: not a qube name" q)
     | None, Ok _ -> Ok (Some { Notify.default_config with tor = None })
     | Some name, Ok tor -> Ok (Some { Notify.default_config with name; tor })
@@ -260,7 +260,12 @@ let start () =
   let* config = Dao.read_netvm_config qubesDB in
   Dao.print_netvm_config config;
   match notify_config () with
-  | Error e -> degraded ~agent_listener ~shutdown_rq (Notify.bad_options e)
+  | Error e ->
+      (* dom0 is told, without the name and the qube that are refused *)
+      let notifier =
+        Notify.create ~config:{ Notify.default_config with tor = None } ~send:(qrexec_call qrexec) ~link:false ~bound:false ()
+      in
+      degraded ~notifier ~agent_listener ~shutdown_rq (Notify.bad_options e)
   | Ok notify_config -> (
   (match notify_config with
    | Some { Notify.tor = Some q; name; _ } ->
