@@ -666,7 +666,8 @@ it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
 `--tor-qube=QUBE` (default `core-tor`; empty: none), `--notify=false`,
 `--idle-poll-ms=N` (1 to 1000, default 10; see Polling below),
 `--tx-watchdog=false` (never restart a NIC that has stopped sending, see
-below), `--client-gso=true` and `--client-gro=true` (EXPERIMENTAL, below).
+below), `--flow-control=false` (go on sending when the router asks for a
+pause, see below), `--client-gso=true` and `--client-gro=true` (EXPERIMENTAL, below).
 
 ### Trying the offloads (after the plain image works)
 
@@ -1022,6 +1023,18 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   again: true here only because every packet the router forwards has
   been verified, from either side, and the packets it makes itself are
   built with full checksums.
+- **PAUSE frames** (802.3x flow control) are obeyed, as Linux's igc does by
+  default: the driver advertises flow control, and while the router or
+  switch asks for it the NIC holds, its ring fills and clients wait in
+  their own rings. We send no PAUSE frames ourselves. `xoff` in
+  `hw=[...]` of `liteqube.NetStatus` counts those that asked us to stop;
+  `--flow-control=false` ignores them and does not advertise it. Until
+  2026-12-29 it was so for good, and on the hardware uploads were slower
+  and uneven (14 to 26 MB/s instead of 25, just under 1% of the segments
+  sent again) with no frame lost in core-net-u; Linux's core-net had
+  agreed `Flow Control: RX/TX` with the same router. That this is the
+  cause is not proven until an image with it has run there. Tested
+  against the simulated card; QEMU's igb has no flow control.
 - **EEE** (Energy Efficient Ethernet) is turned off on the I225/I226, as
   FreeBSD's igc does by default: no EEE in the autonegotiation
   advertisement, no low-power idle (the boot log shows IPCNFG and EEER
@@ -1434,7 +1447,8 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   received before it is forgotten. A frame for which there is no memory is
   dropped and the next ones received; while memory is short, 3000 are
   dropped without a buffer for any; and at the end the card is quiet and
-  given back to the firmware. 39 checks; the driver without the watchdog
+  given back to the firmware; PAUSE frames advertised, obeyed and counted,
+  also after a restart, and not on a half-duplex link. 47 checks; the driver without the watchdog
   fails 13 of the first 31.
 - **xenstore** (`test-xenstore.sh`): the vendored XenStore client as
   patched, built natively, against a xenstored in memory

@@ -54,6 +54,16 @@ let idle_poll_ms =
   in
   Mirage_runtime.register_arg Arg.(value & opt int Igc.Nic.default_idle_poll_ms doc)
 
+let flow_control =
+  let doc =
+    Arg.info
+      ~doc:
+        "Stop sending for a while when the router or switch asks for it with an Ethernet PAUSE frame, as Linux does \
+         (--flow-control=false: go on sending). Counted as xoff in NetStatus."
+      [ "flow-control" ]
+  in
+  Mirage_runtime.register_arg Arg.(value & opt bool true doc)
+
 let tx_watchdog =
   let doc =
     Arg.info
@@ -284,7 +294,7 @@ let start () =
   | Ok static -> (
       let* uplink =
         Lwt.catch
-          (fun () -> Lwt.map Result.ok (Uplink.connect ~idle_poll_ms:idle_ms ()))
+          (fun () -> Lwt.map Result.ok (Uplink.connect ~idle_poll_ms:idle_ms ~flow_control:(flow_control ()) ()))
           (fun e -> Lwt.return (Error (Notify.no_uplink e)))
       in
       match uplink with

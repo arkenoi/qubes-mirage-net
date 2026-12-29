@@ -75,11 +75,12 @@ let resets () = List.length !Card.resets
 (* The driver on a card as good as new, its receive loop running *)
 type driver = { nic : N.t; received : int ref; links : string list ref }
 
-let start ?accept () =
+let start ?accept ?flow_control ?(half_duplex = false) () =
+  Card.half_duplex := half_duplex;
   Card.(cable := true; stuck := false; reset_helps := true; paused := false; phy_dead := false; nvm := true; flapped := false; xoffs := 0);
   Card.power_on ();
   let nic = ref None in
-  Lwt.async (fun () -> N.connect () >|= fun n -> nic := Some n);
+  Lwt.async (fun () -> N.connect ?flow_control () >|= fun n -> nic := Some n);
   while !nic = None do step () done;
   let nic = Option.get !nic in
   let received = ref 0 and links = ref [] in
@@ -227,6 +228,56 @@ let held_back () =
     (resets ()) (List.length (sent ()));
   stop d
 
+(* What the card is told about PAUSE frames, and what it tells the router *)
+let flow_control () =
+  let both = Regs.(nway_ar_pause lor nway_ar_asm_dir) in
+  let advertised () = Card.phy.(Regs.phy_autoneg_adv) land both in
+  let obeys () = Card.on Regs.ctrl Regs.ctrl_rfce and sends () = Card.on Regs.ctrl Regs.ctrl_tfce in
+  let shown () = Printf.sprintf "advertised %#x, obeyed %b, sent %b" (advertised ()) (obeys ()) (sends ()) in
+  let as_linux () = advertised () = both && obeys () && not (sends ()) in
+  (* one second of a router that asks for it all the time *)
+  let paused_second d =
+    Card.paused := true;
+    let r = write d.nic 1 in
+    run 1.;
+    let n = List.length (sent ()) in
+    Card.paused := false;
+    Card.transmit ();
+    run 1.;
+    (!r = Some (Ok ()), n, List.length (sent ()))
+  in
+  let d = start () in
+  check "PAUSE frames" (as_linux () && Card.(get Regs.fct = 0x8808 && get Regs.fcal = 0xC28001 && get Regs.fcah = 0x100))
+    "%s" (shown ());
+  check "a router that asks us to wait" (paused_second d = (true, 0, 1)) "nothing sent until it is over";
+  (* the count is the status line's as well as the watchdog's *)
+  Card.xoff (); Card.xoff ();
+  let n = (N.hw_counters d.nic).xoff in
+  Card.xoff ();
+  check "they are counted" (n = 2 && (N.hw_counters d.nic).xoff = 3) "%d, then one more" n;
+  Card.(cable := false); run 3.;
+  Card.(cable := true; set Regs.ctrl (get Regs.ctrl land lnot Regs.ctrl_rfce)); run 5.;
+  check "after the link has gone and come" (as_linux ()) "%s" (shown ());
+  Card.stuck := true;
+  ignore (write d.nic 2);
+  run 12.;
+  check "after a restart of the card" (resets () = 1 && as_linux ()) "%s" (shown ());
+  stop d;
+  let d = start ~flow_control:false () in
+  let off = advertised () = 0 && not (obeys () || sends ()) in
+  check "switched off" (off && paused_second d = (true, 1, 1)) "%s, a frame sent all the same" (shown ());
+  stop d;
+  let d = start ~half_duplex:true () in
+  check "a half-duplex link" (not (obeys () || sends ())) "%s" (shown ());
+  stop d;
+  (* the status is read all the time: the watchdog must still see the pauses *)
+  let d = start () in
+  Card.stuck := true;
+  ignore (write d.nic 1);
+  run 60. ~f:(fun () -> Card.xoff (); ignore (N.hw_counters d.nic));
+  check "the watchdog sees a pause that the status line has counted" (resets () = 0) "%d restarts in a minute" (resets ());
+  stop d
+
 (* ---- A card that stands still ---- *)
 
 let stands_still () =
@@ -350,6 +401,7 @@ let () =
   link_flaps ();
   without_link ();
   held_back ();
+  flow_control ();
   stands_still ();
   full_ring ();
   no_help ();

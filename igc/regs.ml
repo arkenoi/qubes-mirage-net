@@ -70,6 +70,8 @@ let ctrl_slu = 0x00000040
 let ctrl_frcspd = 0x00000800
 let ctrl_frcdpx = 0x00001000
 let ctrl_rst = 0x04000000 (* 82576 global reset *)
+let ctrl_rfce = 0x08000000 (* obey PAUSE frames *)
+let ctrl_tfce = 0x10000000 (* send them *)
 let ctrl_dev_rst = 0x20000000 (* I225 device reset *)
 let ctrl_phy_rst = 0x80000000
 
@@ -203,6 +205,14 @@ let txd_popts_txsm = 0x02
 let dtxtcpflgl = 0x0359C
 let dtxtcpflgh = 0x035A0
 let txd_stat_dd = 0x1
+
+(* What a PAUSE frame looks like (igc_setup_link): its address and type *)
+let fcal = 0x00028
+let fcah = 0x0002C
+let fct = 0x00030
+let flow_control_address_low = 0x00C28001
+let flow_control_address_high = 0x00000100
+let flow_control_type = 0x8808
 
 (* Statistics (clear on read) and long-packet limit, igc_regs.h *)
 let crcerrs = 0x04000

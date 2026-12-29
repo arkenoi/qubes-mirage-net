@@ -14,7 +14,8 @@ let now () = !Mirage_sleep.now
 let cable = ref true
 let stuck = ref false (* sends nothing any more *)
 let reset_helps = ref true (* against that *)
-let paused = ref false (* by the other end, which the card obeys here *)
+let paused = ref false (* asked for by the other end, once and for all *)
+let half_duplex = ref false
 let phy_dead = ref false (* answers with errors *)
 let nvm = ref true (* its address and settings are loaded after a reset; if not, all is zero *)
 
@@ -64,6 +65,7 @@ let flapped = ref false
 let autonegotiations = ref 0 (* asked for since the last reset *)
 let taken () = on Regs.ctrl_ext Regs.ctrl_ext_drv_load (* by the driver, from the firmware *)
 let xoffs = ref 0
+let holds () = !paused && on Regs.ctrl Regs.ctrl_rfce
 
 let mac_low = String.get_int32_le mac 0 |> Int32.to_int |> ( land ) 0xffff_ffff
 let mac_high = String.get_uint16_le mac 4 lor 0x8000_0000
@@ -85,7 +87,7 @@ let part = Buffer.create 2048
 
 (* What the transmitter does by itself: the frames up to the tail *)
 let transmit () =
-  if sending () && link () && (not !stuck) && not !paused then
+  if sending () && link () && (not !stuck) && not (holds ()) then
     while get Regs.tdh <> get Regs.tdt do
       let i = get Regs.tdh in
       let d = memory (get Regs.tdbal lor (get Regs.tdbah lsl 32) + (16 * i)) 16 in
@@ -153,8 +155,8 @@ let watch r = if now () < !quiet_until then fault "register %#x touched within 3
 let read r =
   watch r;
   if r = Regs.status then
-    (if link () then Regs.status_lu lor Regs.status_fd lor Regs.status_speed_2500 else 0)
-    lor (if !paused then Regs.status_txoff else 0)
+    (if link () then Regs.status_lu lor (if !half_duplex then 0 else Regs.status_fd) lor Regs.status_speed_2500 else 0)
+    lor (if holds () then Regs.status_txoff else 0)
     lor if bus_master () && not (on Regs.ctrl Regs.ctrl_gio_master_disable) then Regs.status_gio_master_enable else 0
   else if r = Regs.icr then begin
     let changed = !flapped || link () <> !last_link in

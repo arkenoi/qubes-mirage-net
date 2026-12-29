@@ -207,9 +207,10 @@ let phy_power_up hw =
   Lwt.return (Ok ())
 
 (* igc_phy_setup_autoneg + igc_copper_link_autoneg: advertise every speed
-   the family supports, full duplex only at 1G/2.5G, no PAUSE (flow control
-   off). *)
-let phy_autoneg hw =
+   the family supports, full duplex only at 1G/2.5G. With [flow_control]
+   both PAUSE bits, as there is no way to say that we obey PAUSE frames but
+   send none; without it neither. *)
+let phy_autoneg hw ~flow_control =
   let*? adv = phy_read hw Regs.phy_autoneg_adv in
   let*? t1000 = phy_read hw Regs.phy_1000t_ctrl in
   let adv =
@@ -217,6 +218,7 @@ let phy_autoneg hw =
     land lnot (Regs.nway_ar_100tx_fd lor Regs.nway_ar_100tx_hd lor Regs.nway_ar_10t_fd
                lor Regs.nway_ar_10t_hd lor Regs.nway_ar_asm_dir lor Regs.nway_ar_pause)
     lor Regs.nway_ar_10t_hd lor Regs.nway_ar_10t_fd lor Regs.nway_ar_100tx_hd lor Regs.nway_ar_100tx_fd
+    lor (if flow_control then Regs.nway_ar_pause lor Regs.nway_ar_asm_dir else 0)
   in
   let t1000 = t1000 land lnot (Regs.cr_1000t_hd lor Regs.cr_1000t_fd) lor Regs.cr_1000t_fd in
   let*? () = phy_write hw Regs.phy_autoneg_adv adv in
@@ -319,6 +321,7 @@ type counters = {
   mutable rnbc : int; (* arrived with no free descriptor *)
   mutable ruc : int;  (* undersize *)
   mutable roc : int;  (* oversize, dropped by the MAC *)
+  mutable xoff : int; (* PAUSE frames that asked us to stop *)
 }
 
 type t = {
@@ -358,6 +361,8 @@ type t = {
   mutable tx_watchdog : bool; (* restart a card whose transmitter stands still *)
   watchdog : Watchdog.t;
   mutable tx_moved : bool; (* a frame sent and taken back since the last link sample *)
+  flow_control : bool; (* obey PAUSE frames, see [obey_pause] *)
+  mutable xoff_seen : int; (* [hwc.xoff] when [tx_stands_still] last looked *)
   mutable resetting : bool; (* its registers must not be touched, see [reset] *)
   tx_eop : int array; (* the packet starting at descriptor i ends at tx_eop.(i) *)
   mutable tso_frames : int;
@@ -414,12 +419,13 @@ let hw_counters t =
     c.mpc <- c.mpc + r Regs.mpc;
     c.rnbc <- c.rnbc + r Regs.rnbc;
     c.ruc <- c.ruc + r Regs.ruc;
-    c.roc <- c.roc + r Regs.roc
+    c.roc <- c.roc + r Regs.roc;
+    c.xoff <- c.xoff + r Regs.xoffrxc
   end;
   c
 
 let pp_counters ppf c =
-  Fmt.pf ppf "crcerrs=%d missed=%d no_desc=%d undersize=%d oversize=%d" c.crcerrs c.mpc c.rnbc c.ruc c.roc
+  Fmt.pf ppf "crcerrs=%d missed=%d no_desc=%d undersize=%d oversize=%d xoff=%d" c.crcerrs c.mpc c.rnbc c.ruc c.roc c.xoff
 
 (* What the offloads did: the NIC's checksum verdicts on received TCP/UDP
    ([rx_l4_ok]) and the frames and segments of [write_tso] *)
@@ -900,12 +906,32 @@ let pp_state ppf t =
     pp_counters
     (hw_counters t)
 
+(* Stop sending when the other end asks for it with a PAUSE frame, as Linux
+   and FreeBSD do unless told otherwise. A router whose line is slower than
+   our link asks for it when its buffer fills; to a card that goes on
+   sending it loses frames, which TCP takes for congestion: uploads on the
+   hardware were a third slower than with Linux's core-net (2026-12-29).
+   While the card holds, the TX ring fills and clients wait in their own
+   rings ([wait_room]).
+   We send no PAUSE frames ourselves. For such a card
+   igc_config_fc_after_link_up ends with RFCE set whatever the other end
+   has advertised (one that did not ask for flow control sends no PAUSE),
+   but on a half-duplex link, which has none: so the PHY is not asked. *)
+let obey_pause t =
+  let hw = t.hw in
+  let on = t.flow_control && rd hw Regs.status land Regs.status_fd <> 0 in
+  let ctrl = rd hw Regs.ctrl land lnot (Regs.ctrl_rfce lor Regs.ctrl_tfce) in
+  wr hw Regs.ctrl (if on then ctrl lor Regs.ctrl_rfce else ctrl);
+  on
+
 (* The link's new state, for [write] and for the hooks *)
 let set_link t l =
   t.link <- l;
   Watchdog.start_over t.watchdog;
   (match l with
-   | Some s -> Log.info (fun m -> m "link up, %s" s)
+   | Some s ->
+       let on = obey_pause t in
+       Log.info (fun m -> m "link up, %s, PAUSE frames %s" s (if on then "obeyed" else "ignored"))
    | None -> Log.warn (fun m -> m "link down"));
   List.iter
     (fun f -> try f l with e -> Log.warn (fun m -> m "link hook raised %s" (Printexc.to_string e)))
@@ -945,14 +971,19 @@ let check_link t =
 
 (* Whether the transmitter stands still and the card is to be restarted for
    it (watchdog.ml). Once a second, after [check_link]; the registers are
-   read only while frames wait. We advertise no PAUSE and the card is told
-   to ignore it ([init_hw]), but if the other end's PAUSE frames hold it all
-   the same, there is nothing to repair. *)
+   read only while frames wait. If the other end's PAUSE frames hold it,
+   there is nothing to repair. *)
 let tx_stands_still t now =
   let hw = t.hw in
   let waits = t.tx_clean <> t.tx_tail && t.link <> None in
   let held =
-    (not waits) || rd hw Regs.status land Regs.status_txoff <> 0 || rd hw Regs.xoffrxc <> 0
+    (not waits)
+    || rd hw Regs.status land Regs.status_txoff <> 0
+    ||
+    let n = (hw_counters t).xoff in
+    let asked = n <> t.xoff_seen in
+    t.xoff_seen <- n;
+    asked
   in
   let head = if held then 0 else rd hw Regs.tdh in
   let moved = t.tx_moved in
@@ -986,7 +1017,7 @@ let quiesce hw =
 
 (* After a reset: our address alone, no multicast or VLAN filters, the link
    (igc_init_hw_i225, igc_setup_copper_link_i225). An error names the step. *)
-let init_hw hw mac =
+let init_hw hw ~flow_control mac =
   write_rar0 hw mac;
   for i = 1 to 15 do
     wr hw (Regs.ral i) 0;
@@ -998,7 +1029,11 @@ let init_hw hw mac =
   let ctrl = rd hw Regs.ctrl in
   wr hw Regs.ctrl
     (ctrl lor Regs.ctrl_slu
-    land lnot (Regs.ctrl_frcspd lor Regs.ctrl_frcdpx lor 0x0800_0000 (* RFCE *) lor 0x1000_0000 (* TFCE *)));
+    land lnot (Regs.ctrl_frcspd lor Regs.ctrl_frcdpx lor Regs.ctrl_rfce lor Regs.ctrl_tfce));
+  (* igc_setup_link; RFCE waits for the link ([obey_pause]) *)
+  wr hw Regs.fct Regs.flow_control_type;
+  wr hw Regs.fcah Regs.flow_control_address_high;
+  wr hw Regs.fcal Regs.flow_control_address_low;
   if hw.family = I225 then begin
     wr hw Regs.i225_phpm (rd hw Regs.i225_phpm land lnot Regs.phpm_go_linkd);
     (* igc_set_eee_i225 as FreeBSD runs it by default
@@ -1015,7 +1050,7 @@ let init_hw hw mac =
   end;
   let at where = Lwt_result.map_error (fun e -> (where, e)) in
   let*? () = at "PHY power-up" (phy_power_up hw) in
-  at "autonegotiation" (phy_autoneg hw)
+  at "autonegotiation" (phy_autoneg hw ~flow_control)
 
 (* Stop the card, reset it and set it up again, as Linux's igc does for a
    transmitter that hangs (igc_reset_task): the link goes down, and comes
@@ -1032,7 +1067,7 @@ let restart t =
   let* () = reset hw in
   t.resetting <- false;
   wr hw Regs.wuc 0;
-  let* r = init_hw hw t.mac in
+  let* r = init_hw hw ~flow_control:t.flow_control t.mac in
   (* the PHY was not reset: the link may well come back as it was *)
   (match r with Ok () -> () | Error (where, e) -> Log.err (fun m -> m "restart: %s: %s" where e));
   (* nothing yields from here on; [disconnect] may have come meanwhile *)
@@ -1158,7 +1193,7 @@ let find ~qemu_igb =
   List.iter (fun d -> Log.info (fun m -> m "PCI %a" Pci.pp d)) devs;
   List.find_map (fun d -> Option.map (fun f -> (d, f)) (family_of ~qemu_igb d)) devs
 
-let connect ?(qemu_igb = false) ?rx_test ?(idle_poll_ms = default_idle_poll_ms) () =
+let connect ?(qemu_igb = false) ?rx_test ?(idle_poll_ms = default_idle_poll_ms) ?(flow_control = true) () =
   if idle_poll_ms < 1 || idle_poll_ms > 1000 then
     Lwt.fail (Invalid_argument "Igc.Nic.connect: idle_poll_ms must be 1 to 1000")
   else
@@ -1229,7 +1264,7 @@ let connect ?(qemu_igb = false) ?rx_test ?(idle_poll_ms = default_idle_poll_ms) 
               if valid mac then Lwt.return_unit
               else fail "MAC address" (Fmt.str "invalid address %a in RAR0 after reset" Macaddr.pp mac)
             in
-            let* r = init_hw hw mac in
+            let* r = init_hw hw ~flow_control mac in
             let* () = match r with Ok () -> Lwt.return_unit | Error (where, e) -> fail where e in
             let t =
               { hw; model; mac;
@@ -1246,9 +1281,10 @@ let connect ?(qemu_igb = false) ?rx_test ?(idle_poll_ms = default_idle_poll_ms) 
                 idle_poll_us = idle_poll_ms * 1000; traffic = false; waker = None;
                 sleeps = 0; woken = 0; link_checks = 0; link_flaps = 0;
                 tx_watchdog = true; watchdog = Watchdog.create (); tx_moved = false; resetting = false;
+                flow_control; xoff_seen = 0;
                 tx_eop = Array.make n_tx 0; tso_frames = 0; tso_segments = 0; tso_refused = 0;
                 csum_good = 0; csum_ip = 0; csum_bad = 0; csum_none = 0;
-                hwc = { crcerrs = 0; mpc = 0; rnbc = 0; ruc = 0; roc = 0 } }
+                hwc = { crcerrs = 0; mpc = 0; rnbc = 0; ruc = 0; roc = 0; xoff = 0 } }
             in
             setup_rings t;
             (* igc_if_init ends by taking control from firmware again (igc_get_hw_control). *)
