@@ -155,8 +155,10 @@ let conf_vif vif backend ~client_ip ~iface ~router ~resolver ~cleanup_tasks qube
                 m "New firewall rules for %a@.%a" Ipaddr.V4.pp client_ip
                   Fmt.(list ~sep:(any "@.") Pf_qubes.Parse_qubes.pp_rule)
                   new_rules);
-            (* the new rules might deny connections the old ones allowed *)
-            Netcore.My_nat.remove_connections router.Router.nat client_ip
+            (* The new rules might deny connections the old ones allowed. Without
+               the address, they are the connections of the vif that has it: it
+               follows the rules itself. *)
+            if iface#has_address then Netcore.My_nat.remove_connections router.Router.nat client_ip
           end;
           update new_db new_rules
         in

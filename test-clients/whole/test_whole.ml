@@ -140,9 +140,15 @@ let two_vifs r5 =
     "the new one %s, the old one %s; the answers to dom%d" (shown p6) (shown p5) (receiver ());
   close 5;
   let r5 = connect 5 in
+  let before = p6 in
   let p5 = port_on_the_lan 5 r5 and p6 = port_on_the_lan 6 r6 in
   check "the first closes and comes back: that takes nothing from the second" (p6 <> None && p5 = None && receiver () = 6)
     "the new one %s, the old one %s; the answers to dom%d" (shown p6) (shown p5) (receiver ());
+  check "nor its flows" (p6 = before) "%s, then %s" (shown before) (shown p6);
+  rule 0 "action=accept proto=udp";
+  let after = port_on_the_lan 6 r6 in
+  check "new rules end the second's flows, with the first there too" (after <> None && after <> p6) "%s, then %s" (shown p6)
+    (shown after);
   close 6;
   let p5 = port_on_the_lan 5 r5 in
   check "it closes: the first has it again" (p5 <> None && receiver () = 5) "%s; the answers to dom%d" (shown p5) (receiver ())

@@ -1486,8 +1486,9 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   client side as a whole: `unikernel/clients.ml` with the real `netcore/`
   on a card whose wire the test holds. A client's datagram goes to the
   LAN, a connection that ends leaves nothing in the router, of two vifs
-  with one address the one that has it is heard and answered, and while
-  memory is short a packet is refused before it is copied.
+  with one address the one that has it is heard and answered, and keeps its
+  flows when the other connects again, and while memory is short a packet
+  is refused before it is copied.
 - **netback** (`test-netback.sh`): the vendored netback as patched
   (mirage-net-xen's library, with the patched ring) built natively, with
   stand-ins for mirage-xen (grant copy and mapping, event channels) and
@@ -1715,7 +1716,7 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   debounce and rate limit, 11 of the first 13 failed; the 4 added with the
   fixes below fail against the notifier before them (91a8df6).
 - **memory** (`test-memory.sh`, a native build): `unikernel/memory_policy.ml`
-  against a fake clock and a fake heap, 35 checks: nothing forced above 25%
+  against a fake clock and a fake heap, 37 checks: nothing forced above 25%
   free; at 25%, one collection, then none for 5 s (100000 packets), the
   next at 5 s, one per 5 s over 6 minutes stuck there; below 20% after
   one, critical (traffic dropped); while critical between 20% and 25%,
@@ -1728,8 +1729,8 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   The backoff: stuck at 25% with nothing freed, waits of 10, 20, 40, then
   60 s over 6 minutes; a collection that frees 2 points, the next 5 s
   later; memory above 25% for a moment, back to 5 s. Without the backoff,
-  7 fail; without its cap, 5; without either reset, 1 or 2 (of the first
-  26 checks). The compaction: only where a collection leaves 25% or less,
+  8 fail; without its cap, 6; without either reset, 1 or 2.
+  The compaction: only where a collection leaves 25% or less,
   one a second at most, as rare as the collections where it frees nothing,
   and the time counts from its end; without it, 9 fail. And
   `unikernel/forced_gc.ml` against OCaml's own collector, 3 checks: at least
