@@ -274,6 +274,10 @@ scripts/test-all.sh          # builds unikernel/, test-virtio/ and hvmboot/, the
 make -C hvmboot kernel-dir   # hvmboot/kernel/: vmlinuz, initramfs, modules.img, SHA256SUMS
 ```
 
+Do not change a file of `hvmboot/kernel/` by hand: the qube boots the copies
+inside `modules.img`. `hvmboot/check-kernel-dir.sh DIR` says whether a
+directory is one whole (`kernel-dir` runs it).
+
 Never run `make depend` and never omit `--no-depexts`: opam's depext step
 runs `sudo dnf`. `make build` in `unikernel/` alone gives
 `dist/qubes-net.xen`. The tests also need QEMU 8.0 or later (for

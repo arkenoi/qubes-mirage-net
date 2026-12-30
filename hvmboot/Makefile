@@ -44,6 +44,7 @@ kernel-dir: vmlinuz
 	$(MKFS_EXT4) -q -F -L hvmboot -d kernel.stage kernel/modules.img
 	rm -rf kernel.stage
 	cd kernel && sha256sum vmlinuz initramfs modules.img > SHA256SUMS
+	./check-kernel-dir.sh kernel $(IMG)
 
 clean:
 	rm -rf *.o *.bin *.elf vmlinuz kernel kernel.stage
