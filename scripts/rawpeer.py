@@ -184,9 +184,20 @@ class Wire:
         self.bad = []  # (what, hex) for frames that broke a wire rule
         self.lock = threading.Lock()
         self.guest_mac = None
+        self.paced, self.sent = False, 0
         threading.Thread(target=self._rx, daemon=True).start()
 
     def send(self, frame):
+        # QEMU's socket holds about 90 full frames (an ACK takes nearly as
+        # much of it as they do), and a peer that sends nothing twice must
+        # not lose any there: paced looks for room before every 8th frame
+        if self.paced:
+            self.sent += 1
+            if self.sent % 8 == 0:
+                for _ in range(5000):
+                    if udp_queue(self.qemu[1])[0] < 64 << 10:
+                        break
+                    time.sleep(0.001)
         self.s.sendto(frame, self.qemu)
 
     def _violation(self, what, frame):
@@ -404,7 +415,8 @@ class Dhcp:
     """Enough of a DHCP server: OFFER/ACK; renewal #1 ACKed, renewal #2 NAKed,
     then a new address. Leases are short so renewals happen during the run."""
 
-    def __init__(self, wire, my_mac, server_ip, first_ip, second_ip, lease):
+    def __init__(self, wire, my_mac, server_ip, first_ip, second_ip, lease, steady=False):
+        self.steady = steady  # every renewal ACKed
         self.w, self.mac, self.sip = wire, my_mac, server_ip
         self.addr = first_ip
         self.second = second_ip
@@ -499,7 +511,7 @@ class Dhcp:
                 self.nak_next -= 1
                 self.reply(xid, chaddr, self.addr, 6, 0)
                 self.events.append((now, "nak"))
-            elif n == 3:  # second renewal: refuse, then hand out another address
+            elif n == 3 and not self.steady:  # second renewal: refuse, then hand out another address
                 self.reply(xid, chaddr, self.addr, 6, 0)
                 self.events.append((now, "nak"))
                 self.addr, self.lease = self.second, 3600
@@ -1706,7 +1718,10 @@ def gro_suite(a):
     LMAC, LGW, GUEST, GUEST2 = "02:00:00:00:00:01", "10.9.0.1", "10.9.0.15", "10.9.0.16"
     SERVER, SPORT = "198.51.100.7", 5001
     CMAC, CIP, GW = "00:16:3e:5e:6c:00", "10.137.0.50", "10.137.0.1"
-    Dhcp(u, LMAC, LGW, GUEST, GUEST2, lease=3600)
+    # (a new address clears the NAT table, and with it the download under way)
+    Dhcp(u, LMAC, LGW, GUEST, GUEST2, lease=3600, steady=bool(a.soak))
+    if a.soak and not a.soak_unpaced:
+        w.paced = u.paced = True
 
     def arp_responder(p):  # the gateway answers for itself, and for nothing else
         if p.arp and p.arp[0] == 1 and p.arp[4] == LGW:
@@ -1776,14 +1791,7 @@ def gro_suite(a):
                 frames.append(eth(c["mac"], LMAC, 0x0800, ipv4(SERVER, GUEST, 6, seg, df=df, ttl=52, ident=ident)))
                 ident = (ident + 1) & 0xFFFF
                 off += len(chunk)
-            for i, f in enumerate(frames):
-                # QEMU's socket holds about 90 full frames, and this server
-                # sends nothing twice: no more than it can take
-                if a.soak and i % 16 == 0 and not a.soak_unpaced:
-                    for _ in range(5000):
-                        if udp_queue(a.up_qemu_port)[0] < 64 << 10:
-                            break
-                        time.sleep(0.001)
+            for f in frames:
                 u.send(f)
             # the client takes what came and acknowledges it
             end = time.time() + gap

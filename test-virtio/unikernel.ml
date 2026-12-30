@@ -647,9 +647,20 @@ module Main (Client : Mirage_net.S) = struct
       method log_header = "test-client"
 
       method writev proto fill =
-        let* r = CE.write eth client_mac proto fill in
-        (match r with Ok () -> () | Error e -> Log.warn (fun m -> m "client write: %a" CE.pp_error e));
-        Lwt.return_unit
+        (* Solo5's virtio refuses a frame while its ring is full; the netback
+           that this stands in for waits until there is room *)
+        let rec go tries =
+          let* r = CE.write eth client_mac proto fill in
+          match r with
+          | Ok () -> Lwt.return_unit
+          | Error _ when tries > 0 ->
+              let* () = Mirage_sleep.ns 200_000L in
+              go (tries - 1)
+          | Error e ->
+              Log.warn (fun m -> m "client write: %a" CE.pp_error e);
+              Lwt.return_unit
+        in
+        go 5000
 
       (* as a netfront with feature-gso-tcpv4 *)
       method max_ipv4 = 0xffff
