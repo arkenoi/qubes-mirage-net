@@ -20,6 +20,7 @@
 #                                         aggregated frames, as
 #                                         qubes-mirage-firewall's netfront
 #                                         wrote them, cut by the NIC (TSO)
+# SOAK=MINUTES: router-gro and router-gather go on with random downloads.
 # QMN_EXTRA_ARGS: more unikernel arguments, QMN_IMG another image (for
 # negative controls).
 # Frames travel between QEMU and the peer as UDP datagrams on 127.0.0.1.
@@ -60,7 +61,7 @@ ARGS="$ARGS ${QMN_EXTRA_ARGS:-}"
 # the peer must be listening before the guest's first DHCP DISCOVER
 python3 "$Q/rawpeer.py" "$SUITE" --qemu-port "$QP" --my-port "$HP" --console console.log \
   --rx-test "$RXT" --inbound-port "$INBOUND" --monitor "$PWD/mon.sock" \
-  --up-qemu-port "$UQP" --up-my-port "$UHP" > peer.log 2>&1 &
+  --up-qemu-port "$UQP" --up-my-port "$UHP" ${SOAK:+--soak "$SOAK"} > peer.log 2>&1 &
 PEERPID=$!
 sleep 0.5
 # shellcheck disable=SC2086

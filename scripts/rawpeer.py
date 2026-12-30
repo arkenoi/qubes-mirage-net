@@ -1740,7 +1740,7 @@ def gro_suite(a):
         with open(a.console, errors="replace") as f:
             return re.findall(r"TEST gro-frame len=(\d+) segments=(\d+) ip=(\w+) tcp=(\w+) flags=(\w+) gso=(\d+)", f.read())
 
-    def download(bursts, per_burst, mss=1448, df=True, psh_each=False, gap=0.15):
+    def download(bursts, per_burst, mss=1448, df=True, psh_each=False, gap=0.15, count=True):
         """One connection: [bursts] bursts of [per_burst] segments of [mss]
         bytes, PSH on each burst's last (or on every one); the client's
         bytes, and the counters' and the console's changes."""
@@ -1750,7 +1750,7 @@ def gro_suite(a):
             return None
         nat_port = next((sp for sp in conns), None)
         c = conns.pop(nat_port)
-        before, lines0 = counters(), len(gro_lines())
+        before, lines0 = (counters(), len(gro_lines())) if count else ({}, 0)
         data = bytes(random.getrandbits(8) for _ in range(bursts * per_burst * mss))
         ident = random.randint(0, 0xFFFF)
         off = 0
@@ -1777,10 +1777,10 @@ def gro_suite(a):
             q = w.wait(t.mine, 0.5)
             if q is not None:
                 t.handle(q)
-        after = counters()
+        after = counters() if count else {}
         delta = {k: after[k] - before[k] for k in after if after.get(k) is not None and before.get(k) is not None}
         return dict(ok=t.received == data, got=len(t.received), want=len(data), delta=delta,
-                    lines=gro_lines()[lines0:])
+                    lines=gro_lines()[lines0:] if count else [])
 
     # 1. without DF: nothing coalesced, every byte there
     r1 = download(8, 16, df=False)
@@ -1814,6 +1814,27 @@ def gro_suite(a):
           "GRO on, 1380-byte segments with DF: coalesced with a gso_size of 1380, every byte in order",
           "no connection" if r4 is None else "%d of %d bytes, %s, gso sizes %s" % (r4["got"], r4["want"], r4["delta"],
                                                                                  sorted({x[5] for x in r4["lines"]})))
+    # 5. --soak: downloads of every shape, one after the other, for that long
+    if a.soak:
+        n = failed = sent = 0
+        first, start, said = "", time.time(), time.time()
+        while time.time() - start < a.soak * 60:
+            shape = dict(bursts=random.randint(1, 40), per_burst=random.choice([1, 2, 3, 8, 32, 47, 48, 60]),
+                         mss=random.choice([1448, 1448, 1380, 536, 100]), df=random.random() < 0.9,
+                         psh_each=random.random() < 0.1, gap=random.choice([0.002, 0.02, 0.1]))
+            r = download(count=False, **shape)
+            n += 1
+            sent += r["want"] if r else 0
+            if r is None or not r["ok"]:
+                failed += 1
+                first = first or "%s: %s" % (shape, "no connection" if r is None else "%d of %d bytes" % (r["got"], r["want"]))
+            if time.time() - said > 300:
+                said = time.time()
+                line = (debug_lines(a.console) or [""])[-1]
+                info("soak", "%d min, %d downloads, %d MB, %d failed; %s" % (
+                    (said - start) / 60, n, sent >> 20, failed, line.strip()[-900:]))
+        check(n > 0 and not failed, "soak: %d downloads of random shapes in %g minutes, %d MB, every byte in order"
+              % (n, a.soak, sent >> 20), "%d failed, the first: %s" % (failed, first))
     check(not w.bad, "all %d frames to the client: valid checksums, zero padding" % w.frames,
           "; ".join("%s [%s]" % b for b in w.bad[:3]))
     check(not u.bad, "all %d frames on the uplink: valid checksums, zero padding" % u.frames,
@@ -2093,6 +2114,7 @@ def main():
     ap.add_argument("--monitor", help="QEMU HMP unix socket (link-flap test)")
     ap.add_argument("--up-qemu-port", type=int, help="router-gro, router-gso: the uplink's QEMU port")
     ap.add_argument("--up-my-port", type=int, help="router-gro, router-gso: the uplink's port here")
+    ap.add_argument("--soak", type=float, default=0, help="router-gro, router-gather: minutes of random downloads after the checks")
     ap.add_argument("--capture", help="router-gso: the transmit slots to replay",
                     default=os.path.join(os.path.dirname(os.path.realpath(__file__)), "../test-netback/data/fwnet-tx.cap"))
     a = ap.parse_args()
