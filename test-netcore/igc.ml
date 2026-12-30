@@ -24,7 +24,7 @@ module Nic = struct
   let get_stats_counters t = t.stats
   let reset_stats_counters t = Mirage_net.Stats.reset t.stats
 
-  let connect ?qemu_igb:_ ?rx_test:_ ?idle_poll_ms:_ ?flow_control:_ () =
+  let connect ?qemu_igb:_ ?rx_test:_ ?idle_poll_ms:_ ?rx_gather_us:_ ?flow_control:_ () =
     Lwt.return
       { mac = Macaddr.of_string_exn "02:00:00:00:00:01"; link = Some "up"; link_hooks = [];
         receive = (fun _ _ -> Lwt.return_unit); accept = (fun () -> true); sent = Queue.create (); stats = Mirage_net.Stats.create () }

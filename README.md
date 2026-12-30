@@ -665,6 +665,8 @@ non-empty; the `--` lets qvm-prefs take a value that starts with `--`):
 it; with it core-tor gets `liteqube.TorSetAP+NAME`, see above),
 `--tor-qube=QUBE` (default `core-tor`; empty: none), `--notify=false`,
 `--idle-poll-ms=N` (1 to 1000, default 10; see Polling below),
+`--rx-gather-us=N` (0 to 1000, default 0: off; with `--client-gro=true`,
+fewer and larger packets in a download, see Polling below),
 `--tx-watchdog=false` (never restart a NIC that has stopped sending, see
 below), `--flow-control=false` (go on sending when the router asks for a
 pause, see below), `--client-gso=true` and `--client-gro=true` (EXPERIMENTAL, below).
@@ -1028,13 +1030,14 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   switch asks for it the NIC holds, its ring fills and clients wait in
   their own rings. We send no PAUSE frames ourselves. `xoff` in
   `hw=[...]` of `liteqube.NetStatus` counts those that asked us to stop;
-  `--flow-control=false` ignores them and does not advertise it. Until
-  2026-12-29 it was so for good, and on the hardware uploads were slower
-  and uneven (14 to 26 MB/s instead of 25, just under 1% of the segments
-  sent again) with no frame lost in core-net-u; Linux's core-net had
-  agreed `Flow Control: RX/TX` with the same router. That this is the
-  cause is not proven until an image with it has run there. Tested
-  against the simulated card; QEMU's igb has no flow control.
+  `--flow-control=false` ignores them and does not advertise it, as it
+  was for good until 2026-12-29. It was added because uploads on the
+  hardware were slower and uneven (14 to 26 MB/s instead of 25) and
+  Linux's core-net had agreed `Flow Control: RX/TX` with the same router,
+  but it was not the cause: with it, on 2026-12-30, uploads went at 34 to
+  40 MB/s and `xoff` stayed 0, so the router never asked for a pause. The
+  slow uploads have not come back and are not explained. Tested against
+  the simulated card; QEMU's igb has no flow control.
 - **EEE** (Energy Efficient Ethernet) is turned off on the I225/I226, as
   FreeBSD's igc does by default: no EEE in the autonegotiation
   advertisement, no low-power idle (the boot log shows IPCNFG and EEER
@@ -1177,6 +1180,17 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   `liteqube.NetStatus` shows `poll=[sleeps=N woken=N idle_ms=N]`: the
   rate of `sleeps` is the driver's wake-ups per second, `woken` counts the
   long sleeps a write ended.
+- **Collecting frames** (`--rx-gather-us=N`, off by default, not yet run on
+  Xen): `--client-gro` joins only segments met in one batch, and a poller
+  that looks again at once finds few: on the hardware (2026-12-30, about
+  65 MB/s) 4 to 5 segments a packet, where Linux's netvm with its interrupt
+  throttle gave the firewall 13 to 15 KB. With N set, the driver sleeps N
+  µs after a batch of 2 to 47 frames before it looks again. A batch of one
+  frame (a ping, a key stroke) is followed by a look at once, as before,
+  and so is one of 48 or more. The cost: up to N µs more on the way in for
+  a stream's frames. At 1 Gbit/s 250 µs are about 20 full-size frames, at
+  2.5 Gbit/s 51, of the RX ring's 1024. `gathers=N` in `poll=[...]` counts
+  these sleeps.
 - **A NIC that stops sending is started again** (`igc/watchdog.ml`), as
   Linux's igc does: with the link sample, the driver looks whether frames
   wait in the TX ring and, for 5 s, none was finished and the NIC's head
@@ -1448,8 +1462,10 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   dropped and the next ones received; while memory is short, 3000 are
   dropped without a buffer for any; and at the end the card is quiet and
   given back to the firmware; PAUSE frames advertised, obeyed and counted,
-  also after a restart, and not on a half-duplex link. 47 checks; the driver without the watchdog
-  fails 13 of the first 31.
+  also after a restart, and not on a half-duplex link; with
+  `rx_gather_us`, a stream's frames collected into larger batches with none
+  lost at 1 Gbit/s, a single frame and a large batch not held up. 54
+  checks; the driver without the watchdog fails 13 of the first 31.
 - **xenstore** (`test-xenstore.sh`): the vendored XenStore client as
   patched, built natively, against a xenstored in memory
   (`test-xenstore/xs_store.ml`): 20000 writes of a client's frontend state,
@@ -1773,6 +1789,8 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   links with right checksums and zero padding. It proves Gro, the router
   and the driver's batching in the image, not the Xen ring (`gro` and
   the firewall's replay of its output are that). 9 checks.
+- **router-gather** (`test-peer.sh router-gather`): the same checks with
+  `--rx-gather-us=250` as well.
 - **router-gso** (`test-peer.sh router-gso`, wired as router-gro): the
   other direction. The frames that qubes-mirage-firewall's netfront wrote
   for this netvm (`test-netback/data/fwnet-tx.cap`, which the netback

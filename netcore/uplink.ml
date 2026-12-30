@@ -78,8 +78,8 @@ let write_errors t = t.write_errors
    is forwarded. *)
 let wait_room t = match t.stack with None -> Lwt.return_unit | Some _ -> N.wait_room t.nic
 
-let connect ?qemu_igb ?rx_test ?idle_poll_ms ?flow_control () =
-  let* nic = N.connect ?qemu_igb ?rx_test ?idle_poll_ms ?flow_control () in
+let connect ?qemu_igb ?rx_test ?idle_poll_ms ?rx_gather_us ?flow_control () =
+  let* nic = N.connect ?qemu_igb ?rx_test ?idle_poll_ms ?rx_gather_us ?flow_control () in
   let* eth = E.connect nic in
   let* arp = A.connect eth in
   let send_errors = ref 0 in

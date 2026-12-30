@@ -37,6 +37,7 @@ suite router-plain "$Q/test-peer.sh" router-plain
 suite router-hostile "$Q/test-peer.sh" router-hostile
 suite router-idle "$Q/test-peer.sh" router-idle
 suite router-gro "$Q/test-peer.sh" router-gro
+suite router-gather "$Q/test-peer.sh" router-gather
 suite router-gso "$Q/test-peer.sh" router-gso
 suite ring "$Q/test-ring.sh"
 suite xenstore "$Q/test-xenstore.sh"

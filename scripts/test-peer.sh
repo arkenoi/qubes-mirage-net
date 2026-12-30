@@ -15,6 +15,7 @@
 #                                         the peer too (UQP, UHP), which plays
 #                                         the LAN and a server sending a
 #                                         download with DF in bursts
+#   test-peer.sh router-gather            router-gro with --rx-gather-us=250
 #   test-peer.sh router-gso               wired as router-gro: an upload in
 #                                         aggregated frames, as
 #                                         qubes-mirage-firewall's netfront
@@ -40,11 +41,12 @@ VNET="disable-legacy=off,disable-modern=on"
 if [ "$SUITE" = raw ]; then
   NET="$PEER -device igb,netdev=peer -netdev user,id=n1,restrict=on -device virtio-net-pci,netdev=n1,$VNET"
   ARGS="--mode=raw --rx-test=$RXT"
-elif [ "$SUITE" = router-gro ] || [ "$SUITE" = router-gso ]; then
+elif [ "$SUITE" = router-gro ] || [ "$SUITE" = router-gather ] || [ "$SUITE" = router-gso ]; then
   UP="-netdev dgram,id=up,local.type=inet,local.host=127.0.0.1,local.port=$UQP,remote.type=inet,remote.host=127.0.0.1,remote.port=$UHP"
   NET="$UP -device igb,netdev=up $PEER -device virtio-net-pci,netdev=peer,$VNET"
   ARGS="--mode=router --logs=*:info"
   [ "$SUITE" = router-gro ] && ARGS="$ARGS --client-gro=true"
+  [ "$SUITE" = router-gather ] && ARGS="$ARGS --client-gro=true --rx-gather-us=250"
   # the client that the captured frames came from
   [ "$SUITE" = router-gso ] && ARGS="$ARGS --client-ip=10.137.0.5 --client-mac=00:16:3e:5e:6c:05"
 else

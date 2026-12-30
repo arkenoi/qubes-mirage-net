@@ -2084,7 +2084,7 @@ def gso_suite(a):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("suite", choices=["raw", "router", "router-plain", "router-hostile", "router-idle", "router-gro",
-                                      "router-gso"])
+                                      "router-gather", "router-gso"])
     ap.add_argument("--qemu-port", type=int, required=True)
     ap.add_argument("--my-port", type=int, required=True)
     ap.add_argument("--console", required=True)
@@ -2097,7 +2097,7 @@ def main():
                     default=os.path.join(os.path.dirname(os.path.realpath(__file__)), "../test-netback/data/fwnet-tx.cap"))
     a = ap.parse_args()
     random.seed()
-    {"raw": raw_suite, "router-gro": gro_suite, "router-gso": gso_suite}.get(a.suite, router_suite)(a)
+    {"raw": raw_suite, "router-gro": gro_suite, "router-gather": gro_suite, "router-gso": gso_suite}.get(a.suite, router_suite)(a)
     # the unikernel must not have hit an exception or abort
     text = open(a.console, errors="replace").read()
     raised = len(re.findall(r"listener raised", text))

@@ -45,6 +45,10 @@ let idle_poll_ms =
   let doc = Arg.info ~doc:"the uplink's poll interval after a second without traffic" [ "idle-poll-ms" ] in
   Mirage_runtime.register_arg Arg.(value & opt int Igc.Nic.default_idle_poll_ms doc)
 
+let rx_gather_us =
+  let doc = Arg.info ~doc:"how long the uplink lets a stream's frames collect between two looks" [ "rx-gather-us" ] in
+  Mirage_runtime.register_arg Arg.(value & opt int 0 doc)
+
 let alloc_profile =
   let doc =
     Arg.info
@@ -450,7 +454,7 @@ let notify_unit () =
 (* The plain stack used by the slirp and raw modes; [on_nic] sees the NIC
    before its receive loop starts. *)
 let plain_stack ?(on_nic = ignore) () =
-  let* nic = N.connect ~qemu_igb:true ?rx_test:(rx_test_mode ()) ~idle_poll_ms:(idle_poll_ms ()) () in
+  let* nic = N.connect ~qemu_igb:true ?rx_test:(rx_test_mode ()) ~idle_poll_ms:(idle_poll_ms ()) ~rx_gather_us:(rx_gather_us ()) () in
   on_nic nic;
   let* eth = E.connect nic in
   let* arp = A.connect eth in
@@ -1377,7 +1381,7 @@ module Main (Client : Mirage_net.S) = struct
 
   let router client_net =
     let open Netcore in
-    let* uplink = Uplink.connect ~qemu_igb:true ?rx_test:(rx_test_mode ()) ~idle_poll_ms:(idle_poll_ms ()) () in
+    let* uplink = Uplink.connect ~qemu_igb:true ?rx_test:(rx_test_mode ()) ~idle_poll_ms:(idle_poll_ms ()) ~rx_gather_us:(rx_gather_us ()) () in
     let nat = My_nat.create ~max_entries:5000 in
     let config =
       {

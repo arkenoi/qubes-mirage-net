@@ -54,6 +54,17 @@ let idle_poll_ms =
   in
   Mirage_runtime.register_arg Arg.(value & opt int Igc.Nic.default_idle_poll_ms doc)
 
+let rx_gather_us =
+  let doc =
+    Arg.info
+      ~doc:
+        "While a stream of frames comes in, let the uplink NIC collect them for $(docv) microseconds before they are \
+         taken (0 to 1000; 0: take them at once). Larger batches let --client-gro join more packets, for less CPU time \
+         here and in the clients; each packet of a stream comes up to that much later. EXPERIMENTAL."
+      ~docv:"US" [ "rx-gather-us" ]
+  in
+  Mirage_runtime.register_arg Arg.(value & opt int 0 doc)
+
 let flow_control =
   let doc =
     Arg.info
@@ -288,13 +299,17 @@ let start () =
   let notifier ~link =
     Option.map (fun config -> Notify.create ~config ~send:(qrexec_call qrexec) ~link ~bound:false ()) notify_config
   in
-  let idle_ms = idle_poll_ms () in
-  match if idle_ms < 1 || idle_ms > 1000 then Error "--idle-poll-ms: 1 to 1000" else static_addr () with
+  let idle_ms = idle_poll_ms () and gather_us = rx_gather_us () in
+  match
+    if idle_ms < 1 || idle_ms > 1000 then Error "--idle-poll-ms: 1 to 1000"
+    else if gather_us < 0 || gather_us > Igc.Nic.max_gather_us then Error "--rx-gather-us: 0 to 1000"
+    else static_addr ()
+  with
   | Error e -> degraded ?notifier:(notifier ~link:false) ~agent_listener ~shutdown_rq (Notify.bad_options e)
   | Ok static -> (
       let* uplink =
         Lwt.catch
-          (fun () -> Lwt.map Result.ok (Uplink.connect ~idle_poll_ms:idle_ms ~flow_control:(flow_control ()) ()))
+          (fun () -> Lwt.map Result.ok (Uplink.connect ~idle_poll_ms:idle_ms ~rx_gather_us:gather_us ~flow_control:(flow_control ()) ()))
           (fun e -> Lwt.return (Error (Notify.no_uplink e)))
       in
       match uplink with

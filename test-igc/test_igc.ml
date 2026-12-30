@@ -75,17 +75,17 @@ let resets () = List.length !Card.resets
 (* The driver on a card as good as new, its receive loop running *)
 type driver = { nic : N.t; received : int ref; links : string list ref }
 
-let start ?accept ?flow_control ?(half_duplex = false) () =
+let start ?accept ?rx_batch ?rx_gather_us ?flow_control ?(half_duplex = false) () =
   Card.half_duplex := half_duplex;
   Card.(cable := true; stuck := false; reset_helps := true; paused := false; phy_dead := false; nvm := true; flapped := false; xoffs := 0);
   Card.power_on ();
   let nic = ref None in
-  Lwt.async (fun () -> N.connect ?flow_control () >|= fun n -> nic := Some n);
+  Lwt.async (fun () -> N.connect ?rx_gather_us ?flow_control () >|= fun n -> nic := Some n);
   while !nic = None do step () done;
   let nic = Option.get !nic in
   let received = ref 0 and links = ref [] in
   N.on_link_change nic (fun l -> links := (match l with None -> "down" | Some _ -> "up") :: !links);
-  Lwt.async (fun () -> N.listen_csum ?accept nic (fun _ _ -> incr received; Lwt.return_unit) >|= ignore);
+  Lwt.async (fun () -> N.listen_csum ?rx_batch ?accept nic (fun _ _ -> incr received; Lwt.return_unit) >|= ignore);
   run 2.;
   Card.(sent := []; resets := []; faults := []; lost := 0);
   errors := [];
@@ -393,6 +393,62 @@ let ends_meanwhile ms =
     (resets () = 1 && at_once && (not (Card.bus_master () || Card.receiving ())) && !Card.faults = [])
     "bus mastering %s %s" (if Card.bus_master () then "on" else "off") (faults ())
 
+(* A stream of frames is collected, a single one is not *)
+let gathering () =
+  let batches = ref [] in
+  let rx_batch poll = let n = poll () in if n > 0 then batches := n :: !batches; n in
+  let settle () = while Lwt.paused_count () > 0 do Lwt.wakeup_paused () done in
+  let us n = for _ = 1 to n / 10 do Mirage_sleep.pass 10_000L; settle () done in
+  let frames n = for i = 1 to n do Card.receive (frame i) done in
+  let shown () = String.concat "," (List.rev_map string_of_int !batches) in
+  (* [first] frames, and 100 us after they were taken 3 more: the batches
+     150 us later, and in the end *)
+  let two d first =
+    run 0.1;
+    batches := [];
+    frames first;
+    let n = ref 0 in
+    while !batches = [] && !n < 1000 do us 10; incr n done;
+    us 100;
+    frames 3;
+    us 100;
+    let early = shown () in
+    us 200;
+    (early, shown ())
+  in
+  let gathers d = Scanf.sscanf (Format.asprintf "%a" N.pp_poller d.nic) "sleeps=%_d woken=%_d idle_ms=%_d gathers=%d" Fun.id in
+  let d = start ~rx_batch () in
+  let r = two d 5 in
+  check "frames are taken as they come" (r = ("5,3", "5,3") && gathers d = 0) "%s, then %s" (fst r) (snd r);
+  stop d;
+  let d = start ~rx_batch ~rx_gather_us:250 () in
+  let g = gathers d in
+  let r = two d 5 in
+  check "a stream is collected for 250 us" (r = ("5", "5,3") && gathers d = g + 2) "%s, then %s" (fst r) (snd r);
+  let g = gathers d in
+  let r = two d 1 in
+  check "a single frame holds up nothing" (r = ("1,3", "1,3") && gathers d = g + 1) "%s, then %s" (fst r) (snd r);
+  let g = gathers d in
+  let r = two d 48 in
+  check "nor does a large batch" (r = ("48,3", "48,3") && gathers d = g + 1) "%s, then %s" (fst r) (snd r);
+  batches := [];
+  let before = !(d.received) in
+  (* 1 Gbit/s for 0.1 s: a frame every 12 us or so *)
+  for i = 1 to 8000 do Card.receive (frame i); if i mod 5 = 0 then us 60 done;
+  run 0.1;
+  let n = List.length !batches in
+  check "1 Gbit/s of them" (!(d.received) - before = 8000 && !Card.lost = 0 && n < 450 && n > 300) "8000 frames in %d batches, %d lost" n !Card.lost;
+  let r = write d.nic 1 in
+  check "sending meanwhile" (!r = Some (Ok ())) "%s" (match !r with Some (Ok ()) -> "sent" | _ -> "not sent");
+  stop d;
+  let refused us =
+    let r = ref None in
+    Lwt.async (fun () -> Lwt.catch (fun () -> N.connect ~rx_gather_us:us () >|= fun _ -> r := Some false)
+      (function Invalid_argument _ -> r := Some true; Lwt.return_unit | e -> Lwt.fail e));
+    !r = Some true
+  in
+  check "a time out of bounds" (refused (-1) && refused 1001) "refused"
+
 let () =
   decision ();
   healthy ();
@@ -402,6 +458,7 @@ let () =
   without_link ();
   held_back ();
   flow_control ();
+  gathering ();
   stands_still ();
   full_ring ();
   no_help ();

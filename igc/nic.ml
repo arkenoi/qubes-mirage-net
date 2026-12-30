@@ -285,6 +285,18 @@ let deep_idle_after = 1_000_000_000L
 let default_idle_poll_ms = 10
 let link_check_ns = 1_000_000_000L
 
+(* Gathering ([connect]'s [rx_gather_us], off by default): a batch of
+   [gather_from] frames or more says that a stream comes in; the poller then
+   sleeps [rx_gather_us] before it looks again, so that the next batch is
+   larger, as an interrupt throttle does. Without it a poller that keeps up
+   finds a few frames each time, and coalescing toward the clients
+   (netcore/gro.ml), which holds nothing past a batch, joins only those. A
+   batch of [gather_enough] shows frames coming fast enough. One frame alone
+   (a ping, a key stroke) is not made to wait, nor is the one after it. *)
+let gather_from = 2
+let gather_enough = 48
+let max_gather_us = 1000
+
 (* Bounds on work queued behind a slow consumer: frames whose handler has
    not finished (it may wait on ARP, a full client ring, ...), and writers
    waiting for a TX descriptor. Beyond them, frames are dropped. *)
@@ -352,6 +364,8 @@ type t = {
   mutable tx_holds : int; (* waits in [wait_room] *)
   mutable tx_hold_timeouts : int; (* of them, ended by the time limit, not by room *)
   idle_poll_us : int; (* the poller's sleep after [deep_idle_after] without traffic *)
+  rx_gather_us : int; (* see [gather_from]; 0: never *)
+  mutable gathers : int; (* sleeps for that *)
   mutable traffic : bool; (* a unicast frame delivered or any frame written since the poller last looked *)
   mutable waker : unit Lwt.u option; (* set while the poller is in that long sleep: [wake] ends it *)
   mutable sleeps : int; (* the poller's sleeps; each ends in a wake-up *)
@@ -409,7 +423,7 @@ let tx_restarts t = t.watchdog.Watchdog.restarts
 
 (* The poller's sleeps (their rate is the driver's wake-ups per second when
    idle), the long ones a write ended early, and the long sleep's length. *)
-let pp_poller ppf t = Fmt.pf ppf "sleeps=%d woken=%d idle_ms=%d" t.sleeps t.woken (t.idle_poll_us / 1000)
+let pp_poller ppf t = Fmt.pf ppf "sleeps=%d woken=%d idle_ms=%d gathers=%d" t.sleeps t.woken (t.idle_poll_us / 1000) t.gathers
 
 (* Fold the clear-on-read hardware drop counters into [t.hwc]. *)
 let hw_counters t =
@@ -1102,7 +1116,8 @@ let long_sleep t =
       t.woken <- t.woken + 1;
       Lwt.pause ()
 
-(* With frames in the ring, look again at once. Otherwise, by the time since
+(* With frames in the ring, look again at once, or after [rx_gather_us]
+   (see [gather_from]). Otherwise, by the time since
    the last traffic (a unicast frame received, any frame written):
    [fast_polls] rounds [fast_poll_us] apart, then every [poll_us] until
    [deep_idle_after], then [long_sleep]. The link is sampled by the clock,
@@ -1142,7 +1157,13 @@ let listen_csum ?(rx_batch = fun poll -> poll ()) ?(accept = fun () -> true) t f
         else fast
       in
       if n > 0 then
-        let* () = Lwt.pause () in
+        let* () =
+          if t.rx_gather_us > 0 && n >= gather_from && n < gather_enough then begin
+            t.gathers <- t.gathers + 1;
+            sleep t t.rx_gather_us
+          end
+          else Lwt.pause ()
+        in
         loop fast
       else if fast < fast_polls then
         let* () = sleep t fast_poll_us in
@@ -1193,8 +1214,10 @@ let find ~qemu_igb =
   List.iter (fun d -> Log.info (fun m -> m "PCI %a" Pci.pp d)) devs;
   List.find_map (fun d -> Option.map (fun f -> (d, f)) (family_of ~qemu_igb d)) devs
 
-let connect ?(qemu_igb = false) ?rx_test ?(idle_poll_ms = default_idle_poll_ms) ?(flow_control = true) () =
-  if idle_poll_ms < 1 || idle_poll_ms > 1000 then
+let connect ?(qemu_igb = false) ?rx_test ?(idle_poll_ms = default_idle_poll_ms) ?(rx_gather_us = 0) ?(flow_control = true) () =
+  if rx_gather_us < 0 || rx_gather_us > max_gather_us then
+    Lwt.fail (Invalid_argument "Igc.Nic.connect: rx_gather_us must be 0 to 1000")
+  else if idle_poll_ms < 1 || idle_poll_ms > 1000 then
     Lwt.fail (Invalid_argument "Igc.Nic.connect: idle_poll_ms must be 1 to 1000")
   else
   match find ~qemu_igb with
@@ -1278,7 +1301,7 @@ let connect ?(qemu_igb = false) ?rx_test ?(idle_poll_ms = default_idle_poll_ms) 
                 rx_test; rx_limit = (if rx_test = Some `Split then 1024 else buf_size);
                 rx_discard = false; rx_errors = 0; rx_multi = 0;
                 rx_inflight = 0; rx_busy_drops = 0; rx_oom_drops = 0; rx_oom_gc = 0L; free_memory = Gc.full_major; tx_waiters = 0; tx_holds = 0; tx_hold_timeouts = 0; link_hooks = [];
-                idle_poll_us = idle_poll_ms * 1000; traffic = false; waker = None;
+                idle_poll_us = idle_poll_ms * 1000; rx_gather_us; gathers = 0; traffic = false; waker = None;
                 sleeps = 0; woken = 0; link_checks = 0; link_flaps = 0;
                 tx_watchdog = true; watchdog = Watchdog.create (); tx_moved = false; resetting = false;
                 flow_control; xoff_seen = 0;
