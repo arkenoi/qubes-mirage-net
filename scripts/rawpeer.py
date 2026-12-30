@@ -156,6 +156,18 @@ def info(name, detail=""):
 
 # ---------------------------------------------------------------- the wire
 
+def udp_queue(port):
+    """(bytes waiting, datagrams dropped) at the UDP socket of 127.0.0.1:port:
+    what the kernel, not the guest, held back or lost."""
+    want = "0100007F:%04X" % port
+    with open("/proc/net/udp") as f:
+        for line in f:
+            w = line.split()
+            if w[1] == want:
+                return int(w[4].split(":")[1], 16), int(w[-1])
+    return 0, 0
+
+
 class Wire:
     """UDP socket to QEMU; a receive thread that checks every frame from the
     guest, answers ARP/DHCP as configured, and queues the rest."""
@@ -1764,7 +1776,14 @@ def gro_suite(a):
                 frames.append(eth(c["mac"], LMAC, 0x0800, ipv4(SERVER, GUEST, 6, seg, df=df, ttl=52, ident=ident)))
                 ident = (ident + 1) & 0xFFFF
                 off += len(chunk)
-            for f in frames:
+            for i, f in enumerate(frames):
+                # QEMU's socket holds about 90 full frames, and this server
+                # sends nothing twice: no more than it can take
+                if a.soak and i % 16 == 0 and not a.soak_unpaced:
+                    for _ in range(5000):
+                        if udp_queue(a.up_qemu_port)[0] < 64 << 10:
+                            break
+                        time.sleep(0.001)
                 u.send(f)
             # the client takes what came and acknowledges it
             end = time.time() + gap
@@ -1816,25 +1835,32 @@ def gro_suite(a):
                                                                                  sorted({x[5] for x in r4["lines"]})))
     # 5. --soak: downloads of every shape, one after the other, for that long
     if a.soak:
-        n = failed = sent = 0
+        n = failed = sent = lost = 0
+        ports = (a.up_qemu_port, a.up_my_port, a.qemu_port, a.my_port)
         first, start, said = "", time.time(), time.time()
         while time.time() - start < a.soak * 60:
             shape = dict(bursts=random.randint(1, 40), per_burst=random.choice([1, 2, 3, 8, 32, 47, 48, 60]),
                          mss=random.choice([1448, 1448, 1380, 536, 100]), df=random.random() < 0.9,
                          psh_each=random.random() < 0.1, gap=random.choice([0.002, 0.02, 0.1]))
+            before = [udp_queue(p)[1] for p in ports]
             r = download(count=False, **shape)
+            drops = [udp_queue(p)[1] - b for p, b in zip(ports, before)]
             n += 1
             sent += r["want"] if r else 0
             if r is None or not r["ok"]:
                 failed += 1
-                first = first or "%s: %s" % (shape, "no connection" if r is None else "%d of %d bytes" % (r["got"], r["want"]))
+                lost += any(drops)
+                why = "%s: %s; datagrams dropped between QEMU and here %s" % (
+                    shape, "no connection" if r is None else "%d of %d bytes" % (r["got"], r["want"]), drops)
+                first = first or why
+                info("soak: failed", why)
             if time.time() - said > 300:
                 said = time.time()
                 line = (debug_lines(a.console) or [""])[-1]
                 info("soak", "%d min, %d downloads, %d MB, %d failed; %s" % (
                     (said - start) / 60, n, sent >> 20, failed, line.strip()[-900:]))
         check(n > 0 and not failed, "soak: %d downloads of random shapes in %g minutes, %d MB, every byte in order"
-              % (n, a.soak, sent >> 20), "%d failed, the first: %s" % (failed, first))
+              % (n, a.soak, sent >> 20), "%d failed (%d of them with datagrams dropped by the socket, not the guest), the first: %s" % (failed, lost, first))
     check(not w.bad, "all %d frames to the client: valid checksums, zero padding" % w.frames,
           "; ".join("%s [%s]" % b for b in w.bad[:3]))
     check(not u.bad, "all %d frames on the uplink: valid checksums, zero padding" % u.frames,
@@ -2114,6 +2140,7 @@ def main():
     ap.add_argument("--monitor", help="QEMU HMP unix socket (link-flap test)")
     ap.add_argument("--up-qemu-port", type=int, help="router-gro, router-gso: the uplink's QEMU port")
     ap.add_argument("--up-my-port", type=int, help="router-gro, router-gso: the uplink's port here")
+    ap.add_argument("--soak-unpaced", action="store_true", help="do not wait for QEMU's socket: it drops datagrams")
     ap.add_argument("--soak", type=float, default=0, help="router-gro, router-gather: minutes of random downloads after the checks")
     ap.add_argument("--capture", help="router-gso: the transmit slots to replay",
                     default=os.path.join(os.path.dirname(os.path.realpath(__file__)), "../test-netback/data/fwnet-tx.cap"))

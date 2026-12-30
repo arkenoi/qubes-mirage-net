@@ -61,7 +61,7 @@ ARGS="$ARGS ${QMN_EXTRA_ARGS:-}"
 # the peer must be listening before the guest's first DHCP DISCOVER
 python3 "$Q/rawpeer.py" "$SUITE" --qemu-port "$QP" --my-port "$HP" --console console.log \
   --rx-test "$RXT" --inbound-port "$INBOUND" --monitor "$PWD/mon.sock" \
-  --up-qemu-port "$UQP" --up-my-port "$UHP" ${SOAK:+--soak "$SOAK"} > peer.log 2>&1 &
+  --up-qemu-port "$UQP" --up-my-port "$UHP" ${SOAK:+--soak "$SOAK"} ${SOAK_UNPACED:+--soak-unpaced} > peer.log 2>&1 &
 PEERPID=$!
 sleep 0.5
 # shellcheck disable=SC2086
