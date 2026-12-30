@@ -99,7 +99,15 @@
 # ends, a child of qvm-run (as its qrexec-client) holding the pipe, its PID
 # in $SIM/client; interrupt_in_copy: the same, and Ctrl-C. timeout is the
 # real one, but install's 600 seconds are 1 with copy_hangs.
+# For the guard: $SIM/events is what qubesd tells its listeners (qvm-start,
+# qvm-shutdown and qvm-kill of core-net-u write there, once it exists), and
+# python3 is the guard's listener: "connected", then those lines (no
+# connection with no_events; no qubesadmin with no_qubesadmin). systemctl
+# disable --now ends the guard, whose pid is in $SIM/guard_pid; is-active is
+# whether that runs. hush_NAME (a count): NetStatus of core-net-u gives no
+# answer that many times.
 cmd=$(basename "$0")
+event() { [ "$2" != core-net-u ] || [ ! -e "$SIM/events" ] || echo "$1" >> "$SIM/events"; }
 log() { echo "$cmd $*" >> "$SIM/log"; }
 ctrl_c() { kill -"${1:-INT}" -- "-$(ps -o pgid= -p $$ | tr -d ' ')"; }
 r43() { [ -e "$SIM/r43" ]; }
@@ -232,7 +240,7 @@ qvm-kill)
   vm=${@: -1}; log "$*"
   [ -e "$SIM/running/$vm" ] || { echo "fake: $vm is not running" >&2; exit 1; }
   [ ! -e "$SIM/fail_kill_$vm" ] || { echo "fake: cannot kill $vm" >&2; exit 1; }
-  rm -f "$SIM/running/$vm" "$SIM/halting/$vm"
+  rm -f "$SIM/running/$vm" "$SIM/halting/$vm"; event stop "$vm"
   if [ "$(cat "$SIM/prefs/$vm/auto_cleanup" 2>/dev/null)" = True ]; then
     rm -rf "$SIM/vms/$vm" "$SIM/prefs/$vm" "$SIM/netvm/$vm" "$SIM/features/$vm"; fi ;;
 qvm-remove)
@@ -333,7 +341,7 @@ qvm-start)
   nv=$(cat "$SIM/netvm/$vm" 2>/dev/null)
   if [ -n "$nv" ] && [ ! -e "$SIM/running/$nv" ]; then log "autostart $nv (netvm of $vm)"; touch "$SIM/running/$nv"; fi
   echo $(($(cat "$SIM/xid_$vm" 2>/dev/null || echo 1) + 1)) > "$SIM/xid_$vm"
-  touch "$SIM/running/$vm" ;;
+  touch "$SIM/running/$vm"; event start "$vm" ;;
 qvm-shutdown)
   vm=${@: -1}; log "$*"
   force=0; to=60; prev=""; for a in "$@"; do [ "$a" = --force ] && force=1; [ "$prev" != --timeout ] || to=$a; prev=$a; done
@@ -345,6 +353,7 @@ qvm-shutdown)
     else rm -f "$SIM/qubesd_down_on_force_$vm"; touch "$SIM/qubesd_down"; fi; echo "fake: qubesd does not answer" >&2; exit 1; fi
   if [ $force = 1 ] && [ -e "$SIM/interrupt_in_rollback" ]; then rm -f "$SIM/interrupt_in_rollback"; ctrl_c; fi
   if [ $force = 1 ] && [ -e "$SIM/hup_in_rollback" ]; then rm -f "$SIM/hup_in_rollback"; ctrl_c HUP; fi
+  event pre "$vm"
   [ ! -e "$SIM/stuck_shutdown_$vm" ] || { echo "fake: $vm did not shut down" >&2; exit 1; }
   if [ -e "$SIM/halting/$vm" ]; then   # going down already
     [ ! -e "$SIM/refuse_halting" ] || { echo "fake: Failed to shut down: $vm" >&2; exit 1; }
@@ -364,7 +373,7 @@ qvm-shutdown)
     if [ "$(cat "$SIM/netvm/$n" 2>/dev/null)" = "$vm" ] && [ -e "$SIM/running/$n" ] && [ $force = 0 ]; then
       echo "fake: $n still connected to $vm" >&2; exit 1; fi
   done
-  rm -f "$SIM/running/$vm"
+  rm -f "$SIM/running/$vm"; event stop "$vm"
   if [ -e "$SIM/interrupt_on_halt_$vm" ]; then
     mv "$SIM/interrupt_on_halt_$vm" "$SIM/qubesd_down_calls"; kill -INT -- "-$(ps -o sid= -p $$ | tr -d ' ')"; exec /usr/bin/sleep 5; fi ;;
 qvm-pci)
@@ -438,6 +447,7 @@ qvm-run)
     [ $auto = 1 ] && [ -e "$SIM/vms/$vm" ] && [ ! -e "$SIM/fail_start_$vm" ] || exit 1
     log "autostart $vm"; touch "$SIM/running/$vm"
   fi
+  ! { [ -s "$SIM/hush_$vm" ] && still "$SIM/hush_$vm"; } || exit 1
   [ ! -e "$SIM/hang_status" ] || exec /usr/bin/sleep 60
   n=$(cat "$SIM/status_n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$SIM/status_n"
   line=$(sed -n "${n}p" "$SIM/status"); [ -n "$line" ] || line=$(tail -n 1 "$SIM/status")
@@ -478,9 +488,16 @@ sudo)
   if [ -e "$SIM/interrupt_on_done" ] && [ "${1-}" = rm ] && [ "${3-}" = "$SIM/lqstate/clients" ]; then
     rm -f "$SIM/interrupt_on_done"; ctrl_c; fi
   "$@" ;;
+python3)
+  case "$*" in *"import qubesadmin.events'"*|*"-c import qubesadmin.events") [ ! -e "$SIM/no_qubesadmin" ]; exit ;; esac
+  [ ! -e "$SIM/no_events" ] || { echo "fake: no qubesd"; exit 1; }
+  touch "$SIM/events"; echo connected; exec tail -n 0 -f "$SIM/events" ;;
 systemctl)
+  if [ "${1-}" = is-active ]; then kill -0 "$(cat "$SIM/guard_pid" 2>/dev/null || echo x)" 2>/dev/null; exit; fi
   [ -n "${FAKE_ROOT-}" ] || { echo "systemctl: must be run as root" >&2; exit 1; }
-  log "$*" ;;
+  log "$*"
+  if [ "$*" = "disable --now lq-mirage-net-guard.service" ] && [ -s "$SIM/guard_pid" ]; then kill "$(cat "$SIM/guard_pid")" 2>/dev/null; fi
+  exit 0 ;;
 qubes-policy-lint)
   [ "$*" = - ] || { echo "fake lint: want the policy on stdin" >&2; exit 2; }
   cat > "$SIM/linted"

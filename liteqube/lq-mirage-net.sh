@@ -10,6 +10,8 @@
 #   lq-mirage-net.sh status                     # qrexec liteqube.NetStatus (never starts the qube)
 #   lq-mirage-net.sh logs                       # consoles and the boot shim's lines
 #   lq-mirage-net.sh aspm                       # ASPM L1.2 off on the NIC's link (switch does it)
+#   lq-mirage-net.sh guard on|off|status        # a dom0 service that brings the network back after
+#                                               # core-net-u crashes (off unless turned on; see below)
 #   lq-mirage-net.sh rollback                   # clients back to core-net
 #   lq-mirage-net.sh uninstall [--yes]          # remove core-net-u, its kernel, its policy and the
 #                                               # saved state (reports too); after rollback only
@@ -154,6 +156,16 @@
 # hook stays (check says so). LQ_MIRAGE_NET_SUSPEND=none: no such hook.
 # rollback removes it. Not yet run on the hardware.
 #
+# guard on: lq-mirage-net-guard.service. If core-net-u, once kept (or
+# switched to), crashes or stops answering, it is started again, and the
+# mirage firewalls behind it restarted; if it does not come back, or crashes
+# again within 10 minutes, or a fourth time in a day, the network goes back
+# to core-net, once, as rollback does, and the guard is off. It leaves
+# core-net-u alone after a qvm-shutdown, a rollback, for a suspend, in a
+# trial and at dom0's shutdown, and after a stop that shows no mark of a
+# crash (a qvm-kill): of that it only tells the desktop. A core-net-u that
+# answers but carries no traffic is not noticed.
+#
 # EXPERIMENTAL. Written in an AppVM; NOT YET RUN on a real dom0.
 set -euo pipefail
 
@@ -219,6 +231,19 @@ DROPIN=${DROPIN_DIR}/30-lq-mirage-net-aspm.conf
 # the suspend hook (suspend_hook)
 SLEEP_UNIT_NAME=lq-mirage-net-suspend.service
 SLEEP_UNIT=${SYSTEMD_DIR}/${SLEEP_UNIT_NAME}
+# the recovery service (guard): seconds between two looks at VM, and after a
+# look that found something wrong; how many in a row without an answer are a
+# hang; seconds after the guard's start before it acts; and when it goes
+# back to OLD: a second crash within WINDOW seconds, or more than DAY a day
+GUARD_UNIT_NAME=lq-mirage-net-guard.service
+GUARD_UNIT=${SYSTEMD_DIR}/${GUARD_UNIT_NAME}
+GUARD_LOG=${STATE}/guard-restarts
+GUARD_POLL_S=${LQ_MIRAGE_NET_GUARD_POLL:-30}
+GUARD_SOON_S=${LQ_MIRAGE_NET_GUARD_SOON:-5}
+GUARD_MISSES=${LQ_MIRAGE_NET_GUARD_MISSES:-5}
+GUARD_SETTLE_S=${LQ_MIRAGE_NET_GUARD_SETTLE:-120}
+GUARD_WINDOW_S=600
+GUARD_DAY=3
 LOGDIR=${LQ_MIRAGE_NET_LOGDIR:-/var/log/xen/console}
 TRIALF=${STATE}/trial
 # the mirage firewalls being restarted (restart_mirage_fws), one a line
@@ -973,6 +998,10 @@ cmd_install() {
     echo "installed ${KDIR}; qube ${VM} (HVM, ${MEM} MB, stubdomain ${STUBDOM_MEM} MiB, kernelopts '${KOPTS}')"
     # the suspend hook runs a copy of this script: the new one from now on
     [ ! -e "${SLEEP_UNIT}" ] || suspend_hook
+    if [ -e "${GUARD_UNIT}" ]; then   # so does the guard
+        [ "$(realpath -m -- "${STATE}/lq-mirage-net.sh")" = "${SELF}" ] || run sudo install -m 0755 "${SELF}" "${STATE}/lq-mirage-net.sh" || true
+        sudo systemctl try-restart "${GUARD_UNIT_NAME}" > /dev/null 2>&1 || true
+    fi
     has_net_name "${KOPTS}" \
         || echo "no --net-name: ${VM} sends ${TOR} no liteqube.TorSetAP, and Tor keeps its state as it is" \
                 "(LQ_MIRAGE_NET_NAME=the name in ${TOR}'s /rw/config/tor/ap sends it)"
@@ -1892,6 +1921,7 @@ trial_report() {
 cmd_status() {
     trial_report
     warn_switched
+    [ ! -e "${GUARD_UNIT}" ] || guard_report
     local s r=0
     is_running "${VM}" || r=$?
     [ "${r}" != 1 ] || { echo "${VM} is not running"; return 0; }
@@ -2157,6 +2187,7 @@ cmd_rollback() {
     aspm_boot_unhook || true
     # not from the hook itself (it stays, and does nothing with VM down)
     [ -n "${IN_SLEEP_HOOK}" ] || suspend_unhook || true
+    guard_unhook || true
     # the firewalls that are back, also when a step above failed: the next
     # attempt leaves out what is on OLD already
     [ -z "${failed}${auto_failed}" ] || restart_mirage_fws ${clients}
@@ -2174,6 +2205,310 @@ cmd_rollback() {
     echo "back on ${OLD}; ${VM} keeps its NIC assignment (it can only start while ${OLD} is down)"
     [ ! -e "${POLICY}" ] || echo "${VM}, its kernel and its policy (${POLICY}) stay: $0 uninstall removes them"
     restart_mirage_fws ${clients}
+}
+
+# The recovery service (guard on; off unless asked for): a dom0 unit, run as
+# the user who turned it on, that watches VM once it has been kept (or
+# switched to) and brings the network back if VM crashes or hangs. It never
+# touches the NIC's assignment. It acts only if
+#   - VM stands in for OLD for good: it autostarts, OLD does not run, and no
+#     trial, unfinished switch or suspend is under way; and
+#   - it has seen VM answer liteqube.NetStatus since VM last started; and
+#   - nobody asked VM to stop: qubesd tells its listeners of every
+#     qvm-shutdown before it begins (domain-pre-shutdown; dom0's own shutdown
+#     is one too); and
+#   - VM stopped and left a mark of a crash (the unikernel's abort, trap or
+#     non-zero exit on its console, or Xen's own line for that domain), or it
+#     runs and did not answer NetStatus GUARD_MISSES times in a row.
+# A stop without such a mark may be a qvm-kill, of which qubesd tells
+# nobody: then it only says so on the desktop.
+# It starts VM again (and the mirage firewalls behind it, as after a resume).
+# If that fails, or it has done so in the last GUARD_WINDOW_S seconds, or
+# GUARD_DAY times in 24 hours, it goes back to OLD as rollback does, which
+# turns the guard off: it cannot go round in circles.
+GUARD_LISTEN='
+import asyncio, sys
+import qubesadmin, qubesadmin.events
+WORDS = {"domain-pre-shutdown": "pre", "domain-shutdown-failed": "failed", "domain-start": "start",
+         "domain-stopped": "stop", "domain-shutdown": "stop"}
+def handle(subject, event, **kwargs):
+    if event == "connection-established":
+        print("connected", flush=True)
+    elif subject is not None and str(subject) == sys.argv[1] and event in WORDS:
+        print(WORDS[event], flush=True)
+app = qubesadmin.Qubes()
+events = qubesadmin.events.EventsDispatcher(app, enable_cache=False)
+events.add_handler("*", handle)
+asyncio.run(events.listen_for_events(vm=app.domains.get_blind(sys.argv[1]), reconnect=False))
+'
+IN_GUARD=""
+G_ARMED="" G_ASKED="" G_SINCE=0 G_MISSES=0 G_XID=-
+glog() { echo "$(date '+%F %T') $*" || true; }
+
+# Does VM stand in for OLD, with nothing under way? Files only: cheap
+guard_quiet() { [ ! -e "${TRIALF}" ] && [ ! -e "${STATE}/clients" ] && [ ! -e "${SLEEP_MARK}" ]; }
+# and qubesd says that it was kept (no answer: no)
+guard_kept() {
+    local r=0
+    [ "$(ask qvm-prefs -- "${VM}" autostart || true)" = True ] || return 1
+    is_running "${OLD}" || r=$?
+    [ "${r}" = 1 ]
+}
+
+# One word from the listener
+guard_event() {
+    case "$1" in
+        # what was asked of VM before is not known: a while must pass first
+        connected) G_ARMED=""; G_ASKED=""; G_SINCE=$(($(uptime_s) + GUARD_SETTLE_S)) ;;
+        pre) G_ARMED=""; G_ASKED=1; glog "${VM} was asked to stop: left alone until it has started again" ;;
+        failed) G_ASKED=""; G_SINCE=$(($(uptime_s) + GUARD_SETTLE_S)) ;;
+        start) G_ARMED=""; G_ASKED=""; G_SINCE=0; G_MISSES=0; glog "${VM} was started" ;;
+    esac
+}
+# what it has said until now (qubesd tells of a request before it carries it
+# out, so it is there once VM has stopped)
+guard_drain() {
+    local ev r
+    while :; do
+        r=0; IFS= read -r -t 1 ev <&8 || r=$?
+        [ "${r}" = 0 ] || break
+        guard_event "${ev}"
+    done
+    [ "${r}" -gt 128 ] || die "guard: the connection to qubesd ended"
+}
+
+# VM's state and xid, from one answer, in Q_STATE and Q_XID
+guard_look() {
+    local list
+    list=$(timeout 30 qvm-ls --raw-data --fields NAME,STATE,XID "${VM}" 2>/dev/null) || list=""
+    Q_STATE=$(awk -F'|' -v n="${VM}" '($1 "") == n {print $2}' <<< "${list}")
+    Q_XID=$(awk -F'|' -v n="${VM}" '($1 "") == n {print $3}' <<< "${list}")
+}
+
+# Why VM, which had the xid XID, stopped: the crash's line, or nothing
+guard_mark() {
+    local i m
+    for i in 1 2 3; do
+        [ "${i}" = 1 ] || command -p sleep 2   # its last lines may be on their way
+        m=$(log_tail 20000 "${LOGDIR}/guest-${VM}.log" | since_boot \
+            | grep -a -E 'Solo5: (ABORT: |trap: |solo5_abort\(\) called|solo5_exit\([1-9][0-9]*\) called)' | tail -n 1 || true)
+        [ -n "${m}" ] || [[ ! "$1" =~ ^[0-9]+$ ]] || m=$(sudo -n xl dmesg 2>/dev/null | printable \
+            | grep -a -E "d$1v[0-9]+ Triple fault|[Dd]omain $1 .*crashed|d$1v[0-9]+ .*domain_crash" | tail -n 1 || true)
+        [ -z "${m}" ] || { cut -c 1-300 <<< "${m}"; return 0; }
+    done
+}
+
+# Its restarts of VM, "BOOT_ID UPTIME" a line: how many in the last S seconds
+guard_count() {
+    awk -v b="$(boot_id)" -v t="$(($(uptime_s) - $1))" '$1 == b && $2 >= t {n++} END {print n + 0}' "${GUARD_LOG}" 2>/dev/null || echo 0
+}
+guard_note() {
+    { tail -n 50 "${GUARD_LOG}" 2>/dev/null; echo "$(boot_id) $(uptime_s)"; } | sudo tee "${GUARD_LOG}.new" > /dev/null \
+        && sudo mv -f "${GUARD_LOG}.new" "${GUARD_LOG}"
+}
+
+# VM up again: it answers, link and address or not (the cable may be out)
+guard_wait() {
+    local end=$((SECONDS + WAIT)) s
+    while [ "${SECONDS}" -lt "${end}" ]; do
+        s=$(netstatus)
+        case "${s}" in FAILED:*) glog "${VM}: ${s}"; return 1 ;; link=*) glog "${VM}: ${s}"; return 0 ;; esac
+        ! vm_stopped || return 1
+        command -p sleep 2
+    done
+    return 1
+}
+
+# WHY (crashed, or hung), under the lock and with everything looked at
+# again. 0: VM runs, or it was left alone; 1: back on OLD, or no way there
+guard_recover() {
+    local why=$1 mark=$2 nics d n rc bad=""
+    lock
+    guard_drain
+    if [ -z "${G_ARMED}" ] || ! guard_quiet || ! guard_kept; then
+        unlock; glog "${VM} ${why}, but it was asked to stop, or does not stand in for ${OLD} now: left alone"; return 0
+    fi
+    guard_look
+    case "${why} ${Q_STATE}" in
+        "crashed Halted") ;;
+        "hung Running") [ -z "$(ask_status 2>/dev/null)" ] || { unlock; G_MISSES=0; return 0; } ;;
+        *) unlock; glog "${VM} is ${Q_STATE:-not known to qubesd} now: left alone"; return 0 ;;
+    esac
+    # (asked just now, while NetStatus was awaited)
+    guard_drain
+    [ -n "${G_ARMED}" ] || { unlock; return 0; }
+    glog "${VM} ${why}: ${mark}"
+    collect "${why}" || glog "evidence not saved"
+    EVIDENCE_SAVED=1
+    if [ "$(guard_count "${GUARD_WINDOW_S}")" -gt 0 ]; then
+        bad="again, within $((GUARD_WINDOW_S / 60)) minutes"
+    elif [ "$(guard_count 86400)" -ge "${GUARD_DAY}" ]; then
+        bad="more than ${GUARD_DAY} times in a day"
+    elif ! guard_note; then
+        bad="and ${GUARD_LOG} could not be written"
+    else
+        all_netvms || glog "$(no_list): a mirage firewall behind ${VM} may stay without its restart"
+        note_fws "${QUBES}" $(clients_in "${QUBES}" "${VM}") || true
+        [ "${why}" != hung ] || run qvm-kill "${VM}" || true
+        if start_limited "${VM}"; then
+            if nics=$(find_nic 2>/dev/null); then
+                for d in ${nics}; do aspm_l12_off "$(sbdf_of "${d}")"; done
+            fi
+            if guard_wait; then
+                RESTART_WHY="${VM}'s restart"
+                restart_mirage_fws
+                RESTART_WHY=""
+                guard_drain
+                G_ARMED=1; G_MISSES=0; EVIDENCE_SAVED=""
+                [ -z "${G_ASKED}" ] || G_ARMED=""
+                guard_look; G_XID=${Q_XID}
+                n=$(halted_fws)
+                unlock
+                desktop "${VM} ${why} and was started again${n:+, but not running: ${n% }}. If it does so again soon, the network goes back to ${OLD}. (${REPORTS})"
+                glog "${VM} runs again"
+                return 0
+            fi
+        fi
+        bad="and did not come back"
+    fi
+    glog "${VM} ${why} ${bad}: back to ${OLD}"
+    # as when rollback is typed: nothing stops it half-way
+    trap '' INT TERM HUP PIPE
+    for n in 1 2 3; do
+        rc=0; ( set +e; ROLLBACK_REASON=${why}; IN_GUARD=1; cmd_rollback ) || rc=$?
+        [ "${rc}" != 0 ] || break
+        glog "rollback ended (${rc}), attempt ${n} of 3"
+        [ "${n}" = 3 ] || command -p sleep "${RETRY_S}"
+    done
+    # rollback turned the guard off, unless it failed
+    IN_GUARD=1 guard_unhook || true
+    if [ "${rc}" = 0 ]; then
+        n=$(halted_fws)
+        desktop "${VM} ${why} ${bad}: back on ${OLD}${n:+, but not running: ${n% }}. The guard is off. (${REPORTS})"
+    else
+        desktop "${VM} ${why} ${bad}, and the way back to ${OLD} FAILED: qubes may have no network. Run ${STATE}/lq-mirage-net.sh rollback"
+    fi
+    return 1
+}
+
+# One look at VM. Sets G_NEXT, the seconds until the next one; 1: it is over
+guard_tick() {
+    local mark
+    G_NEXT=${GUARD_POLL_S}
+    guard_quiet || { G_ARMED=""; G_MISSES=0; return 0; }
+    guard_look
+    case "${Q_STATE}" in
+        Running)
+            if [ -n "$(ask_status 2>/dev/null)" ]; then
+                G_MISSES=0; G_XID=${Q_XID}
+                if [ -z "${G_ARMED}${G_ASKED}" ] && [ "$(uptime_s)" -ge "${G_SINCE}" ]; then
+                    G_ARMED=1; glog "${VM} answers: watching it"
+                fi
+                return 0
+            fi
+            [ -n "${G_ARMED}" ] || return 0
+            G_MISSES=$((G_MISSES + 1)); G_NEXT=${GUARD_SOON_S}
+            glog "${VM} runs, but did not answer NetStatus (${G_MISSES} of ${GUARD_MISSES})"
+            [ "${G_MISSES}" -ge "${GUARD_MISSES}" ] || return 0
+            guard_recover hung "${G_MISSES} questions without an answer"
+            ;;
+        Halted)
+            G_MISSES=0
+            [ -n "${G_ARMED}" ] || return 0
+            guard_drain
+            [ -n "${G_ARMED}" ] || return 0
+            mark=$(guard_mark "${G_XID}")
+            if [ -n "${mark}" ]; then guard_recover crashed "${mark}"; return; fi
+            G_ARMED=""
+            guard_quiet && guard_kept || return 0
+            desktop "${VM} stopped, and not by a crash that I can see, so I left it alone. If that was not you: qvm-start ${VM}, or ${STATE}/lq-mirage-net.sh rollback"
+            glog "${VM} stopped, with no mark of a crash: left alone (qvm-kill, say)"
+            ;;
+        # going down, or no answer (qubesd restarting), or paused
+        *) G_MISSES=0; [ -z "${G_ARMED}" ] || G_NEXT=${GUARD_SOON_S} ;;
+    esac
+}
+
+cmd_guard_run() {
+    local ev r lpid
+    sudo -n true 2>/dev/null || die "guard: sudo asks for a password here (no terminal): it could not start ${VM} again"
+    exec 8< <(exec python3 -I -u -c "${GUARD_LISTEN}" "${VM}" 2>&1)
+    lpid=$!
+    # shellcheck disable=SC2064
+    trap "kill ${lpid} 2>/dev/null || true" EXIT
+    glog "guard of ${VM} (pid $$)"
+    r=0; IFS= read -r -t 60 ev <&8 || r=$?
+    [ "${r} ${ev}" = "0 connected" ] || die "guard: no events from qubesd: $(printable <<< "${ev}" | cut -c 1-300)"
+    guard_event connected
+    G_NEXT=1
+    while :; do
+        r=0; IFS= read -r -t "${G_NEXT}" ev <&8 || r=$?
+        if [ "${r}" = 0 ]; then
+            guard_event "${ev}"
+            [ "${ev}" = stop ] || continue
+        elif [ "${r}" -le 128 ]; then
+            die "guard: the connection to qubesd ended"   # systemd starts it again
+        fi
+        guard_tick || return 0
+    done
+}
+
+guard_on() {
+    local copy=${STATE}/lq-mirage-net.sh want uid
+    uid=$(id -u)
+    [ "${uid}" != 0 ] || die "guard on: as your own user, not as root (it tells your desktop what it did)"
+    ! [ -e "${TRIALF}" ] || die "a trial is under way, and its watcher looks after it: $0 keep first"
+    [ ! -e "${STATE}/clients" ] || die "a switch did not finish (${STATE}/clients): $0 rollback first"
+    guard_kept || die "${VM} does not stand in for ${OLD} for good (or qubesd does not say so): $0 keep, or switch, first"
+    sudo -n true 2>/dev/null || die "sudo asks for a password: the guard, which has no terminal, could not start ${VM} again"
+    python3 -I -c 'import qubesadmin.events' 2>/dev/null || die "python3's qubesadmin.events is missing: the guard could not tell a crash from a shutdown"
+    if [ "$(realpath -m -- "${copy}")" != "${SELF}" ]; then
+        run sudo install -m 0755 "${SELF}" "${copy}" || die "could not copy this script to ${copy}"
+    fi
+    want=$(printf '%s\n' \
+        "# lq-mirage-net.sh (qubes-mirage-net, EXPERIMENTAL): ${VM} started again after a crash, ${OLD} if that does not help (guard off, rollback and uninstall remove this)" \
+        "[Unit]" "Description=Recovery of ${VM} after a crash (lq-mirage-net)" \
+        "After=qubesd.service qubes-core.service qubes-vm@${VM}.service" \
+        "[Service]" "User=$(id -un)" "Restart=on-failure" "RestartSec=30" "TimeoutStopSec=120" \
+        "Environment=\"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus\" \"DISPLAY=${DISPLAY:-:0}\"" \
+        "Environment=\"LQ_MIRAGE_NET_VM=${VM}\" \"LQ_NET_VM=${OLD}\" \"LQ_MIRAGE_NET_STATE=${STATE}\" \"LQ_MIRAGE_NET_SYSTEMD_DIR=${SYSTEMD_DIR}\"" \
+        "Environment=\"LQ_MIRAGE_NET_SYSFS=${SYSFS}\" \"LQ_MIRAGE_NET_ASPM=${ASPM_MODE}\" \"LQ_MIRAGE_NET_RESTART_FW=${RESTART_FW}\" \"LQ_MIRAGE_NET_TOR=${TOR}\"" \
+        "Environment=\"LQ_MIRAGE_NET_KERNEL=${KERNEL}\" \"LQ_MIRAGE_NET_KDIR=${KDIR}\" \"LQ_MIRAGE_NET_LOGDIR=${LOGDIR}\" \"LQ_MIRAGE_NET_POLICY_DIR=${POLICY_DIR}\"" \
+        "Environment=\"LQ_MIRAGE_NET_HALT_TIME=${HALT_S}\" \"LQ_MIRAGE_NET_START_TIME=${START_S}\" \"LQ_MIRAGE_NET_WAIT=${WAIT}\" \"LQ_MIRAGE_NET_RETRY=${RETRY_S}\"" \
+        "ExecStart=/bin/bash ${copy} guard-run" \
+        "[Install]" "WantedBy=multi-user.target")
+    { sudo mkdir -p "${SYSTEMD_DIR}" && printf '%s\n' "${want}" | sudo tee "${GUARD_UNIT}" > /dev/null; } \
+        || { guard_unhook; die "could not write ${GUARD_UNIT}"; }
+    sudo rm -f "${GUARD_LOG}"
+    { sudo systemctl daemon-reload && sudo systemctl enable "${GUARD_UNIT_NAME}" && sudo systemctl restart "${GUARD_UNIT_NAME}"; } > /dev/null 2>&1 \
+        || { guard_unhook; die "could not start ${GUARD_UNIT_NAME}: the guard is off"; }
+    echo "guard on: if ${VM} crashes or hangs it is started again, and if that does not help the network goes back to ${OLD}"
+    echo "off: $0 guard off (rollback does that too); what it does: journalctl -u ${GUARD_UNIT_NAME}"
+}
+# also from rollback and uninstall. The guard itself must not wait for its
+# own end: it leaves once it is done
+guard_unhook() {
+    [ -e "${GUARD_UNIT}" ] || return 0
+    if [ -n "${IN_GUARD}" ]; then sudo systemctl disable "${GUARD_UNIT_NAME}" > /dev/null 2>&1 || true
+    else sudo systemctl disable --now "${GUARD_UNIT_NAME}" > /dev/null 2>&1 || true; fi
+    sudo rm -f "${GUARD_UNIT}" "${GUARD_LOG}" "${GUARD_LOG}.new" || return 1
+    sudo systemctl daemon-reload > /dev/null 2>&1 || true
+}
+guard_report() {
+    if [ ! -e "${GUARD_UNIT}" ]; then echo "guard: off"; return 0; fi
+    if systemctl is-active --quiet "${GUARD_UNIT_NAME}" 2>/dev/null; then echo "guard: on; it started ${VM} again $(guard_count 86400) times in 24 hours"
+    else echo "guard: on, but NOT running: journalctl -u ${GUARD_UNIT_NAME} says why"; fi
+}
+cmd_guard() {
+    case "${1:-status}" in
+        on) lock; guard_on ;;
+        off)
+            [ -e "${GUARD_UNIT}" ] || { echo "guard: off already"; return 0; }
+            lock; guard_unhook || die "could not remove ${GUARD_UNIT}"
+            echo "guard off: ${VM} is left as it is" ;;
+        status) guard_report ;;
+        *) die "guard on|off|status" ;;
+    esac
 }
 
 # For uninstall: every qube there is, in QUBES; none may be on VM, and VM may
@@ -2221,6 +2556,7 @@ cmd_uninstall() {
     sudo rm -f -- "${POLICY}" "${POLICY}.new" "${SWITCHED}" "${SWITCHED}.new"
     aspm_boot_unhook
     suspend_unhook
+    guard_unhook || true
     # another qube on this kernel would not start without it
     users=$(awk -F'|' -v n="${VM}" -v k="${KERNEL}" '$5 == k && $1 != n {print $1}' <<< "${QUBES}" | tr '\n' ' ')
     if [ -n "${users}" ]; then
@@ -2249,6 +2585,8 @@ case "${1:-}" in
     extend)   shift; lock; cmd_extend "$@" ;;
     test)     lock; cmd_test ;;
     status)   cmd_status ;;
+    guard)    shift; cmd_guard "$@" ;;
+    guard-run) cmd_guard_run ;;          # lq-mirage-net-guard.service
     logs)     cmd_logs ;;
     aspm)     cmd_aspm ;;
     collect)  lock; collect manual || die "could not save in ${REPORTS}" ;;

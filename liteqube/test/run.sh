@@ -9,7 +9,7 @@ S=${LQ_SCRIPT:-$T/../lq-mirage-net.sh}   # LQ_SCRIPT: another version, for negat
 W=${WORKDIR:-$(mktemp -d)}
 mkdir -p "$W/bin"
 for c in qvm-check qvm-ls qvm-create qvm-prefs qvm-start qvm-shutdown qvm-pci qvm-run qvm-features qubes-prefs \
-         lspci sudo xl sleep systemctl qubes-policy-lint qvm-kill qvm-remove qvm-tags qvm-copy-to-vm setsid notify-send timeout; do
+         lspci sudo xl sleep systemctl qubes-policy-lint qvm-kill qvm-remove qvm-tags qvm-copy-to-vm setsid notify-send timeout python3; do
     ln -sf "$T/fake" "$W/bin/$c"
 done
 export PATH="$W/bin:$PATH"
@@ -91,6 +91,10 @@ renamed() {
 rule() { sed 's/  */ /g' "$SIM/policy.d/$1" 2>/dev/null | grep -qxF -- "$2"; }
 SWITCHED=30-lq-mirage-net-switched.policy
 GOOD='link=1000 Mbps full duplex uplink=[192.168.1.5/24 gateway 192.168.1.1 dns [192.168.1.1]] mac=a8:a1:59:00:00:01'
+
+if [ -n "${GUARD_ONLY:-}" ]; then
+    . "$T/guard.sh"; echo "SUMMARY ${passes} passed, ${fails} failed"; exit $((fails > 0))
+fi
 
 fresh healthy NOAGENT 'link=down uplink=[none] mac=x' "${GOOD}"
 switch; r=$?
@@ -1739,6 +1743,8 @@ touch "$SIM/fail_get_core-net-u_kernelopts"
 bash "$S" install buildqube "$B" > "$SIM/out" 2>&1; r=$?; rm -f "$SIM/fail_get_core-net-u_kernelopts"
 ok '[ $r = 1 ] && [ "$(cat "$SIM/prefs/core-net-u/kernelopts")" = "$opts" ] && tail -n 1 "$SIM/out" | grep -q "could not read core-net-u.s kernelopts"' \
    "install again, its kernelopts cannot be read: a static address in them is not written over"
+
+. "$T/guard.sh"
 
 echo "SUMMARY ${passes} passed, ${fails} failed"
 exit $((fails > 0))

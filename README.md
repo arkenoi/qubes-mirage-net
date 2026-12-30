@@ -318,6 +318,7 @@ chmod +x lq-mirage-net.sh
 ./lq-mirage-net.sh status           # liteqube.NetStatus (10 s and 4 KB at most, each line
                                     # marked as core-net-u's); never starts core-net-u
 ./lq-mirage-net.sh logs             # the ends of its logs, cut short, its lines indented
+./lq-mirage-net.sh guard on         # optional: started again after a crash (below)
 ./lq-mirage-net.sh rollback         # back to core-net; core-net-u and its policy stay
 ./lq-mirage-net.sh uninstall        # after that: remove the qube, its kernel, its policy
                                     # and the saved state; asks first (--yes: does not)
@@ -577,6 +578,33 @@ EXPERIMENTAL: never run under real systemd. Before relying on it:
 `systemd-analyze verify /etc/systemd/system/lq-mirage-net-suspend.service`,
 then one deliberate suspend, and `journalctl -b -u lq-mirage-net-suspend
 -u qubes-suspend` for the order.
+
+**Recovery after a crash.** Off by default. `lq-mirage-net.sh guard on`,
+once core-net-u has been kept (or switched to), writes and starts
+`/etc/systemd/system/lq-mirage-net-guard.service`, which runs as your own
+user and asks core-net-u for its status every 30 s. If core-net-u crashes,
+or gives no answer five times in a row (about a minute and a half), the
+guard saves the evidence (as `collect` does), starts it again, turns ASPM
+L1.2 off again, restarts the mirage firewalls behind it, and tells the
+desktop. If it does not come back, crashes again within 10 minutes, or for
+a fourth time in 24 hours, the guard goes back to core-net as `rollback`
+does (at most three attempts), and that turns the guard off: it cannot go
+round in circles. `guard off`, `rollback` and `uninstall` remove it, and
+`status` and `guard status` show it.
+
+It leaves core-net-u alone when somebody meant it to stop. qubesd tells the
+guard of every `qvm-shutdown` before it begins, dom0's own shutdown
+included, and the guard then does nothing until core-net-u has been started
+again. A `qvm-kill` is told to nobody, so after a stop the guard acts only
+if there is a mark of a crash: the unikernel's abort, trap or non-zero exit
+on its console, or Xen's line about that domain. Without one it only says
+on the desktop that core-net-u has stopped. It also does nothing in a trial
+(the trial's watcher does that), during a suspend, while another
+lq-mirage-net command runs (it waits, then looks again), while core-net
+runs, or when qubesd gives no answer. It does not notice a core-net-u that
+answers but carries no traffic, nor one that failed to start with dom0.
+EXPERIMENTAL: tested against stand-in dom0 tools only, never run under a
+real qubesd. `journalctl -u lq-mirage-net-guard` shows what it does.
 
 Running `install` again, with a new build, updates core-net-u's kernel,
 memory and vcpus but keeps its kernelopts and autostart;
