@@ -59,6 +59,14 @@ case $dir in
     # charrua-client 2.1.1 named the OFFER's siaddr as the server of its
     # DHCPREQUEST, which servers that set siaddr otherwise never answer.
     p charrua $P/charrua-client-2.1.1-server-id.patch
+    # solo5 before 0.13.1 links .bss into a segment without flags, which
+    # Xen's loader does not clear (hvmboot's own does). dune does not link
+    # again for a changed linker script: a program linked with the old one
+    # is removed. build.sh and hvmboot's kernel-dir check the image.
+    "$Q/loader-clears-bss.sh" --fix-linker-script \
+      "${OPAM_SWITCH_PREFIX:-$(opam var prefix)}/lib/x86_64-solo5-none-static/solo5_xen.lds"
+    m=_build/solo5/main.exe
+    if [ -e $m ] && ! "$Q/loader-clears-bss.sh" $m > /dev/null 2>&1; then rm -f $m; fi
     ;;
   test-virtio)
     # The main-loop fix the Xen image carries, so the sleep-unit self-test

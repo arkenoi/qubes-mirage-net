@@ -278,6 +278,11 @@ Do not change a file of `hvmboot/kernel/` by hand: the qube boots the copies
 inside `modules.img`. `hvmboot/check-kernel-dir.sh DIR` says whether a
 directory is one whole (`kernel-dir` runs it).
 
+`scripts/loader-clears-bss.sh` corrects the linker script of solo5 before
+0.13.1, whose `.bss` segment has no flags: Xen's loader does not clear such a
+segment. `hvmboot`'s loader does, so the qube never depended on it; a build
+and `kernel-dir` still fail for an image that has one.
+
 Never run `make depend` and never omit `--no-depexts`: opam's depext step
 runs `sudo dnf`. `make build` in `unikernel/` alone gives
 `dist/qubes-net.xen`. The tests also need QEMU 8.0 or later (for

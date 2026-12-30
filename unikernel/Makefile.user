@@ -5,5 +5,7 @@
 # lists and why each patch is there: scripts/prepare-build.sh and each
 # patch's header. scripts/build.sh does the same and runs dune, without
 # make.
+# Not dune's shared cache: see scripts/build.sh.
+export DUNE_CACHE = disabled
 build::
 	@../scripts/prepare-build.sh unikernel

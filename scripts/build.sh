@@ -10,4 +10,8 @@ Q="$(dirname "$(realpath "$0")")"
 . "$Q/env.sh"
 "$Q/prepare-build.sh" "$1"
 cd "$Q/../$1"
+# Not dune's shared cache: it would bring back a program linked with the old
+# linker script (see prepare-build.sh)
+export DUNE_CACHE=disabled
 dune build --profile release --root . ./dist
+if [ "$1" = unikernel ]; then "$Q/loader-clears-bss.sh" dist/qubes-net.xen; fi
