@@ -8,7 +8,7 @@
 set -euo pipefail
 Q="$(dirname "$(realpath "$0")")"
 . "$Q/env.sh"
-W=${WORKDIR:-$(mktemp -d)}
+. "$(dirname "$(realpath "$0")")/workdir.sh"  # W
 D="$Q/../unikernel/duniverse"
 U=${UNIKERNEL_DIR:-$Q/../unikernel}
 V=${VCHAN_DIR:-$D/ocaml-vchan}

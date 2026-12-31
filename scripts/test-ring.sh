@@ -6,7 +6,7 @@
 set -euo pipefail
 Q="$(dirname "$(realpath "$0")")"
 . "$Q/env.sh"
-W=${WORKDIR:-$(mktemp -d)}
+. "$(dirname "$(realpath "$0")")/workdir.sh"  # W
 L="$Q/../unikernel/duniverse/shared-memory-ring/lib"
 cp "$L/ring.ml" "$L/ring.mli" "$L/barrier_stubs.c" "$L/barrier.h" "$Q/test_ring.ml" "$W/"
 cd "$W"

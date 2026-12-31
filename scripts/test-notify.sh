@@ -7,12 +7,12 @@
 set -uo pipefail
 Q="$(dirname "$(realpath "$0")")"
 IMG="$Q/../test-virtio/dist/igc-test.virtio"
-W="${WORKDIR:-$(mktemp -d)}"
+. "$(dirname "$(realpath "$0")")/workdir.sh"  # W
 cd "$W" || exit 1
 echo "workdir $W"
 rm -f console.log qemu.pid
 cleanup() { [ -f qemu.pid ] && kill "$(cat qemu.pid)" 2>/dev/null; }
-trap cleanup EXIT
+trap 'r=$?; cleanup; leave_workdir $r' EXIT
 
 qemu-system-x86_64 -M pc -m 128 -nodefaults -no-reboot -display none \
   -serial file:console.log -pidfile "$PWD/qemu.pid" -daemonize \

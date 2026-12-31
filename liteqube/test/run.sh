@@ -6,7 +6,7 @@
 set -uo pipefail
 T="$(dirname "$(realpath "$0")")"
 S=${LQ_SCRIPT:-$T/../lq-mirage-net.sh}   # LQ_SCRIPT: another version, for negative controls
-W=${WORKDIR:-$(mktemp -d)}
+. "$(dirname "$(realpath "$0")")/../../scripts/workdir.sh"  # W
 mkdir -p "$W/bin"
 for c in qvm-check qvm-ls qvm-create qvm-prefs qvm-start qvm-shutdown qvm-pci qvm-run qvm-features qubes-prefs \
          lspci sudo xl sleep systemctl qubes-policy-lint qvm-kill qvm-remove qvm-tags qvm-copy-to-vm setsid notify-send timeout python3; do
@@ -24,7 +24,7 @@ reap() {
     done
     return 0
 }
-trap reap EXIT
+trap 'r=$?; reap; leave_workdir $r' EXIT
 passes=0 fails=0
 ok() {  # condition, name
     if eval "$1"; then echo "PASS $2"; passes=$((passes + 1)); else echo "FAIL $2 [$1]"; fails=$((fails + 1)); fi

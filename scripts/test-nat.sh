@@ -10,7 +10,7 @@
 set -euo pipefail
 Q="$(dirname "$(realpath "$0")")"
 . "$Q/env.sh"
-W=${WORKDIR:-$(mktemp -d)}
+. "$(dirname "$(realpath "$0")")/workdir.sh"  # W
 N="$Q/../unikernel/duniverse/mirage-nat/lib"
 M=${MY_NAT_DIR:-$Q/../netcore}
 B="$W/nat-build"

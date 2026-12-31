@@ -9,7 +9,7 @@
 set -euo pipefail
 Q="$(dirname "$(realpath "$0")")"
 . "$Q/env.sh"
-W=${WORKDIR:-$(mktemp -d)}
+. "$(dirname "$(realpath "$0")")/workdir.sh"  # W
 D=${DUNIVERSE:-$Q/../unikernel/duniverse}
 B="$W/netcore-build"
 rm -rf "${B:?}"

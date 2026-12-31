@@ -10,7 +10,7 @@
 set -euo pipefail
 Q="$(dirname "$(realpath "$0")")"
 . "$Q/env.sh"
-W=${WORKDIR:-$(mktemp -d)}
+. "$(dirname "$(realpath "$0")")/workdir.sh"  # W
 NX=${NETXEN_DIR:-$Q/../unikernel/duniverse/mirage-net-xen}
 SR="$Q/../unikernel/duniverse/shared-memory-ring"
 T="$Q/../test-netback"

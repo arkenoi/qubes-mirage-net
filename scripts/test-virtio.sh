@@ -12,7 +12,7 @@ IMG="$Q/../test-virtio/dist/igc-test.virtio"
 MB=${1:-256}
 MACHINE=${2:-pc}
 ECHO_PORT=${ECHO_PORT:-9207}
-W="${WORKDIR:-$(mktemp -d)}"
+. "$(dirname "$(realpath "$0")")/workdir.sh"  # W
 cd "$W" || exit 1
 echo "workdir $W"
 
@@ -24,7 +24,7 @@ cleanup() {
   [ -f qemu.pid ] && kill "$(cat qemu.pid)" 2>/dev/null
   kill "$SERVER" 2>/dev/null
 }
-trap cleanup EXIT
+trap 'r=$?; cleanup; leave_workdir $r' EXIT
 
 qemu-system-x86_64 -M "$MACHINE" -m "$MB" -nodefaults -no-reboot -display none \
   -serial file:console.log -pidfile "$PWD/qemu.pid" -daemonize \

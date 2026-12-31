@@ -7,7 +7,7 @@
 set -euo pipefail
 Q="$(dirname "$(realpath "$0")")"
 . "$Q/env.sh"
-W=${WORKDIR:-$(mktemp -d)}
+. "$(dirname "$(realpath "$0")")/workdir.sh"  # W
 I=${NIC_DIR:-$Q/../igc}
 B="$W/igc-build"
 mkdir -p "$B"

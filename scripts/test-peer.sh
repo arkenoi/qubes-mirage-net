@@ -30,12 +30,12 @@ IMG="${QMN_IMG:-$Q/../test-virtio/dist/igc-test.virtio}"
 SUITE=${1:-raw}
 RXT=${2:-none}
 QP=${QP:-9301}; HP=${HP:-9302}; INBOUND=${INBOUND:-9208}; UQP=${UQP:-9303}; UHP=${UHP:-9304}
-W="${WORKDIR:-$(mktemp -d)}"
+. "$(dirname "$(realpath "$0")")/workdir.sh"  # W
 cd "$W" || exit 1
 echo "workdir $W"
 rm -f console.log qemu.pid
 cleanup() { [ -f qemu.pid ] && kill "$(cat qemu.pid)" 2>/dev/null; }
-trap cleanup EXIT
+trap 'r=$?; cleanup; leave_workdir $r' EXIT
 
 PEER="-netdev dgram,id=peer,local.type=inet,local.host=127.0.0.1,local.port=$QP,remote.type=inet,remote.host=127.0.0.1,remote.port=$HP"
 VNET="disable-legacy=off,disable-modern=on"

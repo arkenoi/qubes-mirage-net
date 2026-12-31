@@ -10,7 +10,7 @@
 set -euo pipefail
 Q="$(dirname "$(realpath "$0")")"
 . "$Q/env.sh"
-W=${WORKDIR:-$(mktemp -d)}
+. "$(dirname "$(realpath "$0")")/workdir.sh"  # W
 X=${BINDINGS:-"$Q/../unikernel/duniverse/mirage-xen/lib/bindings"}
 T="$Q/../test-netback/copy_batch"
 B="$W/copy-batch-build"

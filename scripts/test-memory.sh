@@ -6,7 +6,7 @@
 set -euo pipefail
 Q="$(dirname "$(realpath "$0")")"
 . "$Q/env.sh"
-W=${WORKDIR:-$(mktemp -d)}
+. "$(dirname "$(realpath "$0")")/workdir.sh"  # W
 cp "$Q"/../unikernel/{memory_policy,forced_gc}.ml "$Q/test_memory_policy.ml" "$W/"
 cd "$W"
 ocamlfind ocamlopt -package unix -linkpkg memory_policy.ml forced_gc.ml test_memory_policy.ml -o test_memory_policy

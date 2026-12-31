@@ -7,7 +7,7 @@
 set -euo pipefail
 Q="$(dirname "$(realpath "$0")")"
 . "$Q/env.sh"
-W=${WORKDIR:-$(mktemp -d)}
+. "$(dirname "$(realpath "$0")")/workdir.sh"  # W
 XS=${XENSTORE_DIR:-$Q/../unikernel/duniverse/ocaml-xenstore}
 T="$Q/../test-xenstore"
 B="$W/xenstore-build"

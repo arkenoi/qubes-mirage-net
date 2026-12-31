@@ -15,7 +15,7 @@
 set -uo pipefail
 Q="$(dirname "$(realpath "$0")")"
 . "$Q/env.sh"
-W=${WORKDIR:-$(mktemp -d)}
+. "$(dirname "$(realpath "$0")")/workdir.sh"  # W
 fail=0
 "$Q/build.sh" test-virtio >"$W/build-test.log" 2>&1 || { echo "FAIL build test-virtio"; exit 1; }
 "$Q/build.sh" unikernel >"$W/build-xen.log" 2>&1 || { echo "FAIL build unikernel"; exit 1; }
@@ -54,5 +54,4 @@ suite patches "$Q/test-patch-duniverse.sh"
 suite memory "$Q/test-memory.sh"
 suite hvmboot "$Q/../hvmboot/test/run.sh" "$Q/../unikernel/dist/qubes-net.xen"
 suite dom0-script "$Q/../liteqube/test/run.sh"
-echo "logs in $W"
 exit $fail

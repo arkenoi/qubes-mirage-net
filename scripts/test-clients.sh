@@ -14,7 +14,7 @@ set -euo pipefail
 failed=0
 Q="$(dirname "$(realpath "$0")")"
 . "$Q/env.sh"
-W=${WORKDIR:-$(mktemp -d)}
+. "$(dirname "$(realpath "$0")")/workdir.sh"  # W
 D="$Q/../unikernel/duniverse"
 U=${UNIKERNEL_DIR:-$Q/../unikernel}
 NX=${NETXEN_DIR:-$D/mirage-net-xen}

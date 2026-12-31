@@ -7,7 +7,7 @@
 set -uo pipefail
 cd "$(dirname "$(realpath "$0")")/.." || exit 1
 XEN=${1:-../unikernel/dist/qubes-net.xen}
-W=${WORKDIR:-$(mktemp -d)}
+. "$(dirname "$(realpath "$0")")/../../scripts/workdir.sh"  # W
 fail=0
 check() { if eval "$1"; then echo "PASS $2"; else echo "FAIL $2"; fail=1; fi; }
 gcc -c -o "$W/probe.o" test/probe.S && ld -m elf_x86_64 -Ttext=0x200000 -o "$W/probe.elf" "$W/probe.o" || exit 1
