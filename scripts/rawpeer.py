@@ -298,10 +298,10 @@ def tail(path, pattern, timeout):
         time.sleep(0.2)
     return None
 
-CONNECTED = ["dom0 liteqube.SignalWifi+AP-Ethernet", "dom0 liteqube.SignalWifi+ST-100",
-             "core-tor liteqube.TorSetAP+Ethernet"]
-DISCONNECTED = ["dom0 liteqube.SignalWifi+ST-0", "dom0 liteqube.SignalWifi+AP-"]
-CONNECTING = ["dom0 liteqube.SignalWifi+ST-30"]
+CONNECTED = ["dom0 liteqube.SignalWifi+LN-1", "dom0 liteqube.SignalWifi+AP-Ethernet",
+             "dom0 liteqube.SignalWifi+ST-100", "core-tor liteqube.TorSetAP+Ethernet"]
+DISCONNECTED = ["dom0 liteqube.SignalWifi+ST-0", "dom0 liteqube.SignalWifi+AP-", "dom0 liteqube.SignalWifi+LN-0"]
+CONNECTING = ["dom0 liteqube.SignalWifi+ST-30", "dom0 liteqube.SignalWifi+LN-0"]
 
 def notify_lines(path):
     """The connection notifier's calls ("NOTIFY vm service" lines), in order."""
@@ -567,7 +567,7 @@ def raw_suite(a):
     got, _ = wait_notify(a.console, 0, CONNECTED, 10)
     time.sleep(4)  # a second announcement would have come by now (3 s debounce)
     got = notify_lines(a.console)
-    check(got == CONNECTED, "notified at boot: connected, once (AP-Ethernet, ST-100, TorSetAP), nothing before",
+    check(got == CONNECTED, "notified at boot: connected, once (LN-1, AP-Ethernet, ST-100, TorSetAP), nothing before",
           "; ".join(got[:6]))
     gmac = w.guest_mac
     info("guest MAC", gmac)
@@ -986,12 +986,12 @@ def raw_suite(a):
         n2 = len(so_far)
         hmp(a.monitor, "set_link peer off")
         got, dt = wait_notify(a.console, n2, DISCONNECTED, 25)
-        check(got[:2] == DISCONNECTED, "link down 3 s and more: notified disconnected (ST-0, AP-)",
+        check(got[:3] == DISCONNECTED, "link down 3 s and more: notified disconnected (ST-0, AP-, LN-0)",
               "%.1f s; %s" % (dt, "; ".join(got[:3])))
         n3 = len(notify_lines(a.console))
         hmp(a.monitor, "set_link peer on")
         got, dt = wait_notify(a.console, n3, CONNECTED, 30)
-        check(got[:3] == CONNECTED, "link back, lease confirmed: notified connected",
+        check(got[:4] == CONNECTED, "link back, lease confirmed: notified connected",
               "%.1f s; %s" % (dt, "; ".join(got[:4])))
         n4 = len(notify_lines(a.console))
         hmp(a.monitor, "set_link peer off")
@@ -1000,10 +1000,10 @@ def raw_suite(a):
         dhcp.ignore = 1  # the confirming REQUEST: no answer, so no lease for 10 s
         hmp(a.monitor, "set_link peer on")
         got, dt = wait_notify(a.console, n5, CONNECTING, 25)
-        check(got[:1] == CONNECTING, "link back, lease not confirmed yet: notified connecting (ST-30)",
+        check(got[:2] == CONNECTING, "link back, lease not confirmed yet: notified connecting (ST-30, LN-0)",
               "%.1f s; %s" % (dt, "; ".join(got[:2])))
         got, dt = wait_notify(a.console, n5, CONNECTING + CONNECTED, 45)
-        check(got[:4] == CONNECTING + CONNECTED, "then the lease: notified connected",
+        check(got[:6] == CONNECTING + CONNECTED, "then the lease: notified connected",
               "%.1f s; %s" % (dt, "; ".join(got[:5])))
 
         # -- a NAK, then the DISCOVER after it lost: the client starts over

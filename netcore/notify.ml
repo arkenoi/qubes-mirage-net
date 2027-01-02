@@ -3,7 +3,9 @@
    liteqube.WifiMonitor, liteqube.WifiRequestAP). dom0's liteqube.SignalWifi
    gets ST-0 and AP- (no network) when the link goes down, ST-30 while
    there is a link but no lease, and AP-<name> then ST-100 once a lease (or
-   a static address) is held. Only if a name is given (--net-name) does the
+   a static address) is held. Those are liteqube's calls for WiFi; LN-1
+   before them and LN-0 after them say that it is a cable, which
+   liteqube's tray icon shows. Only if a name is given (--net-name) does the
    Tor qube's liteqube.TorSetAP get <name> then: liteqube's core-tor stops
    Tor and deletes its state (guards, cached directory) when the name
    differs from the one it has stored (/rw/config/tor/ap). It was meant to
@@ -183,9 +185,13 @@ let tor_set_ap t =
 let announce t ~tor = function
   | Disconnected ->
       let* () = signal t "ST-0" in
-      signal t "AP-"
-  | Connecting -> signal t "ST-30"
+      let* () = signal t "AP-" in
+      signal t "LN-0"
+  | Connecting ->
+      let* () = signal t "ST-30" in
+      signal t "LN-0"
   | Connected ->
+      let* () = signal t "LN-1" in
       let* () = signal t ("AP-" ^ t.config.name) in
       let* () = signal t "ST-100" in
       if tor then begin

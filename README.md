@@ -1250,7 +1250,9 @@ core-net, fw-net and core-tor; `lq-mirage-net.sh try` from d90a06f.
   down 3 s (liteqube's dom0 handler, written for WiFi, shows "WiFi
   Disconnected"); `ST-30` while there is a link but no lease ("WiFi
   Connecting"); `AP-Ethernet` and `ST-100` once a lease or the static
-  address is held ("Connected to Ethernet"). With `--net-name=NAME`,
+  address is held ("Connected to Ethernet"). `LN-1` before these two, and
+  `LN-0` after the others, say that the connection is a cable: liteqube's
+  tray icon shows that, its dom0 handler ignores it. With `--net-name=NAME`,
   `AP-NAME` instead, then `liteqube.TorSetAP+NAME` to core-tor (NAME must
   be the name core-tor has stored, see
   [Try it in dom0](#try-it-in-dom0-not-yet-run-on-real-qubes); without

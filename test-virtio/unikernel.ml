@@ -311,8 +311,8 @@ let notify_unit () =
   let exactly want got = (got = want, "want [" ^ String.concat "; " want ^ "]") in
   let sw t code = Fmt.str "%d dom0 liteqube.SignalWifi+%s" t code in
   let tor t = Fmt.str "%d core-tor liteqube.TorSetAP+Ethernet" t in
-  let connected t = [ sw t "AP-Ethernet"; sw t "ST-100"; tor t ] in
-  let disconnected t = [ sw t "ST-0"; sw t "AP-" ] in
+  let connected t = [ sw t "LN-1"; sw t "AP-Ethernet"; sw t "ST-100"; tor t ] in
+  let disconnected t = [ sw t "ST-0"; sw t "AP-"; sw t "LN-0" ] in
   let link b n = Notify.set_link n b and bound b n = Notify.set_bound n b in
   let toggles ~from ~every ~count =
     List.init count (fun i -> (from + (i * every), link (i mod 2 = 1)))
@@ -326,7 +326,7 @@ let notify_unit () =
   let* () =
     scenario "boot with a link but no lease: connecting at 15 s, then connected" ~until:60_000
       [ (1000, link true); (30_000, bound true) ]
-      (exactly ([ sw 15000 "ST-30" ] @ connected 33000))
+      (exactly ([ sw 15000 "ST-30"; sw 15000 "LN-0" ] @ connected 33000))
   in
   let* () =
     scenario "a 1 s link flap sends nothing" ~link:true ~bound:true ~until:60_000
@@ -363,12 +363,12 @@ let notify_unit () =
     scenario "refused SignalWifi: not called again, TorSetAP still is" ~send:refuse_signal ~link:true ~bound:true
       ~until:60_000
       [ (10_000, link false); (20_000, link true) ]
-      (exactly [ sw 3000 "AP-Ethernet"; tor 3000; tor 23000 ])
+      (exactly [ sw 3000 "LN-1"; tor 3000; tor 23000 ])
   in
   let* () =
     scenario "dom0 asks again (WifiMonitor): the state without TorSetAP" ~link:true ~bound:true ~until:30_000
       [ (10_000, Notify.refresh) ]
-      (exactly (connected 3000 @ [ sw 10000 "AP-Ethernet"; sw 10000 "ST-100" ]))
+      (exactly (connected 3000 @ [ sw 10000 "LN-1"; sw 10000 "AP-Ethernet"; sw 10000 "ST-100" ]))
   in
   let* () =
     scenario "asked (WifiRequestAP): answered once connected, at most every 10 s" ~until:30_000
@@ -415,7 +415,7 @@ let notify_unit () =
     scenario "no --net-name: no TorSetAP, not even when asked" ~config:Notify.default_config ~link:true
       ~bound:true ~until:30_000
       [ (10_000, Notify.request_ap) ]
-      (exactly [ sw 3000 "AP-Ethernet"; sw 3000 "ST-100" ])
+      (exactly [ sw 3000 "LN-1"; sw 3000 "AP-Ethernet"; sw 3000 "ST-100" ])
   in
   let* () =
     scenario "uplink failure: disconnected, and the reason" ~until:60_000
@@ -436,7 +436,7 @@ let notify_unit () =
     scenario "a call that hangs times out at 20 s, the rest still goes out" ~send:hang_first ~link:true
       ~bound:true ~until:60_000
       [ (10_000, link false) ]
-      (exactly [ sw 3000 "AP-Ethernet"; sw 23000 "ST-100"; tor 23000; sw 23000 "ST-0"; sw 23000 "AP-" ])
+      (exactly ([ sw 3000 "LN-1"; sw 23000 "AP-Ethernet"; sw 23000 "ST-100"; tor 23000 ] @ disconnected 23000))
   in
   let slow ~vm:_ ~service:_ =
     let* () = Clock.sleep (ms 5000) in
@@ -446,7 +446,7 @@ let notify_unit () =
     scenario "a change during slow calls goes out after them, in order" ~send:slow ~link:true ~bound:true
       ~until:60_000
       [ (4000, link false) ]
-      (exactly [ sw 3000 "AP-Ethernet"; sw 8000 "ST-100"; tor 13000; sw 18000 "ST-0"; sw 23000 "AP-" ])
+      (exactly [ sw 3000 "LN-1"; sw 8000 "AP-Ethernet"; sw 13000 "ST-100"; tor 18000; sw 23000 "ST-0"; sw 28000 "AP-"; sw 33000 "LN-0" ])
   in
   Log.info (fun m -> m "TEST notify-done failures=%d" !failures);
   fst (Lwt.wait ())
