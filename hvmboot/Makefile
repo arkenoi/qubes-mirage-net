@@ -36,6 +36,7 @@ IMG ?= ../unikernel/dist/qubes-net.xen
 MKFS_EXT4 ?= /usr/sbin/mkfs.ext4
 kernel-dir: vmlinuz
 	../scripts/loader-clears-bss.sh $(IMG)
+	../scripts/solo5-fninit.sh $(IMG)
 	rm -rf kernel kernel.stage && mkdir -p kernel kernel.stage
 	cp vmlinuz kernel.stage/vmlinuz
 	cp $(IMG) kernel.stage/initramfs

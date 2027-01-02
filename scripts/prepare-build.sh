@@ -65,8 +65,14 @@ case $dir in
     # is removed. build.sh and hvmboot's kernel-dir check the image.
     "$Q/loader-clears-bss.sh" --fix-linker-script \
       "${OPAM_SWITCH_PREFIX:-$(opam var prefix)}/lib/x86_64-solo5-none-static/solo5_xen.lds"
+    # solo5 does not initialise the x87 unit: with Xen 4.22 (Qubes 4.4) the
+    # image stops at its first x87 instruction. Its start code is built again
+    # with the fix.
+    "$Q/solo5-fninit.sh" --fix-bindings \
+      "${OPAM_SWITCH_PREFIX:-$(opam var prefix)}/lib/x86_64-solo5-none-static"
     m=_build/solo5/main.exe
-    if [ -e $m ] && ! "$Q/loader-clears-bss.sh" $m > /dev/null 2>&1; then rm -f $m; fi
+    if [ -e $m ] && ! { "$Q/loader-clears-bss.sh" $m && "$Q/solo5-fninit.sh" $m; } \
+      > /dev/null 2>&1; then rm -f $m; fi
     ;;
   test-virtio)
     # The main-loop fix the Xen image carries, so the sleep-unit self-test

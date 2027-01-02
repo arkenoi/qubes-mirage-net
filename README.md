@@ -283,6 +283,15 @@ directory is one whole (`kernel-dir` runs it).
 segment. `hvmboot`'s loader does, so the qube never depended on it; a build
 and `kernel-dir` still fail for an image that has one.
 
+`scripts/solo5-fninit.sh` corrects solo5's start code, which initialises SSE
+but not the x87 unit. Xen 4.22, which Qubes 4.4 has, starts a qube with that
+unit's registers marked as full: without the added `fninit` the image stops
+within a second with "Solo5: trap: type=#MF". Xen 4.19 (Qubes 4.3) marks them
+as empty, which hid it. A build and `kernel-dir` fail for an image without it.
+QEMU's own processor does not notice such a fault; to run an image's start
+code on the real one, from both of Xen's states:
+`cc -O1 -o t scripts/solo5-fninit-test.c && ./t unikernel/dist/qubes-net.xen`.
+
 Never run `make depend` and never omit `--no-depexts`: opam's depext step
 runs `sudo dnf`. `make build` in `unikernel/` alone gives
 `dist/qubes-net.xen`. The tests also need QEMU 8.0 or later (for

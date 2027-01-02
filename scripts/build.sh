@@ -14,4 +14,7 @@ cd "$Q/../$1"
 # linker script (see prepare-build.sh)
 export DUNE_CACHE=disabled
 dune build --profile release --root . ./dist
-if [ "$1" = unikernel ]; then "$Q/loader-clears-bss.sh" dist/qubes-net.xen; fi
+if [ "$1" = unikernel ]; then
+  "$Q/loader-clears-bss.sh" dist/qubes-net.xen
+  "$Q/solo5-fninit.sh" dist/qubes-net.xen
+fi
