@@ -45,7 +45,7 @@ let reasons =
 let failure () =
   List.iter
     (fun (why, told) ->
-      let want = [ "liteqube.SignalWifi+ST-0"; "liteqube.SignalWifi+AP-"; "liteqube.Error+" ^ told ] in
+      let want = [ "liteqube.SignalWifi+ST-0"; "liteqube.SignalWifi+AP-"; "liteqube.SignalWifi+LN-0"; "liteqube.Error+" ^ told ] in
       match calls (fun n -> Notify.failed n why) with
       | l when l = want -> ()
       | l -> bad "%S: %s" why (String.concat ", " l))
@@ -58,7 +58,7 @@ let long_name () =
   if not (Notify.valid_name name) then bad "no name of 31 characters";
   let config = { Notify.default_config with name; tor = Some "core-tor" } in
   match calls ~config ~up:true ignore with
-  | [ ap; "liteqube.SignalWifi+ST-100"; tor ]
+  | [ "liteqube.SignalWifi+LN-1"; ap; "liteqube.SignalWifi+ST-100"; tor ]
     when ap = "liteqube.SignalWifi+AP-" ^ name && tor = "liteqube.TorSetAP+" ^ name ->
       "goes out whole"
   | l -> bad "%s" (String.concat ", " l); ""
